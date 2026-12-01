@@ -1,9 +1,23 @@
-# Coppermind (`bonjoski/coppermind`)
+# Coppermind (`bonjoski/coppermind` v0.10.0)
 
-> Local-first AI memory system that gives your coding agents persistent, searchable, tamper-evident memory across sessions—with zero cloud dependencies.
+> Local-first AI memory system giving coding agents persistent, searchable, tamper-evident memory across sessions—zero cloud dependencies.
 
-- Core stack: Pure-Go SQLite WAL (Profile A) or optional PostgreSQL 17 + pgvector / Redis (Profile B), MCP STDIO/SSE server, hybrid vector/BM25 search, lightweight knowledge graph, working scratchpad, signed `.capsule` cartridges, and Stormcage prompt-injection/secret quarantine.
+- Stack: Pure-Go SQLite WAL (Profile A) or optional PostgreSQL 17 + pgvector / Redis (Profile B), hybrid vector+BM25, knowledge graph, hierarchical scopes (`.coppermind.yaml`), signed `.capsule` v2 cartridges, in-process `pkg/memguard` quarantine.
+- Exit codes: `0` OK, `1` runtime, `2` usage/non-TTY (`UB-CLI-v2` FixForwardError JSON on STDERR), `10` policy/quarantine/signature denial (`UB-MCP-v1`).
 
-## Paved-Road Integration (`2026-11-22`: Mentor Capsules, PO Requirements & `BLPR-v1`)
-- Passive ideation mentor & PO requirements: `coppermind recall --lens mentor [--json]`, `coppermind requirements [--triggers ...] [--json]`, `coppermind distill`
-- MCP (`UB-MCP-v1` & `BLPR-v1`): `coppermind_recall` supports `session_id` + `emit_receipt` to atomically write signed `ideation` `BLPR-v1` DSSE receipts under `FABRIAL_RECEIPT_DIR` (linking `CONJOINER_SIR_ID` lineage) and returns `UB-MCP-v1` `structuredContent` (`exit_code: 10`) on quarantine/policy denials.
+## Agent-Safe CLI Commands
+- **Core Daily**: `remember`, `recall`, `brief`, `status`, `doctor`, `scratchpad`
+- **Vaults & Scopes**: `project`, `scope`, `config`
+- **Knowledge Flow & Ingestion**: `seed`, `index`, `ingest-tinmind`, `graph`, `hook`, `inbox`, `observations`, `proposals`, `consolidate`, `dispatch`, `radar`
+- **Capsules & Security**: `capsule`, `export`, `verify`, `requirements`, `distill`
+- **Daemons & Maintenance**: `mcp`, `daemon`, `models`, `reindex-vectors`, `completion`, `version`
+- **Guards**: `tui`/`ui`/`watch` exit `2` non-TTY (`watch --once`, `ui --headless`); `import`/`vacuum`/`project delete`/`capsule merge` require `--yes` non-TTY (support `--dry-run`); `import` verifies signatures fail-closed (`exit 10`).
+
+## Live MCP Tools (`coppermind mcp`)
+- `coppermind_remember`, `coppermind_recall`, `coppermind_project`, `coppermind_scratchpad`, `coppermind_status`, `coppermind_dispatch_task`, `coppermind_lens_prepare`, `coppermind_lens_submit`, `coppermind_consolidate_prepare`, `coppermind_consolidate_submit`
+- `coppermind_recall` supports `scope`, `scope_mode`, `lens` (`mentor`/`requirements`), `emit_receipt` (`BLPR-v1`), and `UB-MCP-v1` denials (`exit_code: 10`).
+
+## Quick Recipes
+- `coppermind brief --json` | `coppermind status --json` | `coppermind doctor --json --strict`
+- `echo "fact" | coppermind remember --category architecture -` | `coppermind recall --json --why "<q>"`
+- `coppermind recall --lens mentor --json "<topic>"` | `coppermind requirements --json "<story>"` | `coppermind distill -`

@@ -22,8 +22,8 @@ When working in `coppermind`, you act as the **Lead AI Memory Systems Architect 
 3. **Multi-Agent Concurrency ($N=8$ Parallel Subagents)**:
    - SQLite writes must be serialized via in-memory single-writer ring channels in WAL mode (`PRAGMA journal_mode=WAL`).
    - SQLite readers must operate concurrently on shared connection pools without blocking.
-4. **Memory Firewall & Taint Defense (Stormcage Invariants)**:
-   - Normalize all inbound memory strings using NFKC Unicode decomposition.
+4. **Memory Firewall & Taint Defense (`pkg/memguard` Invariants)**:
+   - Normalize all inbound memory strings using NFKC Unicode decomposition via in-process `pkg/memguard`.
    - Strip invisible zero-width runes (`\u200b`–`\u200f`, `\ufeff`).
    - Tag memories with provenance classifications (`TRUST_LOCAL_WORKSPACE`, `TAINT_EXTERNAL_USER`, `TAINT_UNTRUSTED_WEB`).
 5. **Absolute Credential & Secret Quarantine (Fail-Closed)**:

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,9 @@ import (
 	"github.com/bonjoski/coppermind/pkg/scope"
 	_ "modernc.org/sqlite"
 )
+
+// CurrentSchemaVersion is persisted in SQLite PRAGMA user_version.
+const CurrentSchemaVersion = 10
 
 const sqliteMemoryColumns = "id, session_id, category, content, vector_blob, provenance, taint_score, metadata_json, created_at, updated_at, prev_hash, hash, expires_at, derived, source_lens, parent_ids_json, severity, status, dedup_hash, authority_tier, lifecycle_status, author_identity, author_role, superseded_by_id, supersedes_id, rationale, advisory_ref, embedding_model, embedding_dim, access_count, last_accessed_at, content_sha256, scope"
 
@@ -99,6 +103,9 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to initialize schema: %w", err)
 	}
+	if dbPath != "" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		_ = os.Chmod(dbPath, 0600)
+	}
 
 	store := &SQLiteStore{
 		db:       db,
@@ -114,6 +121,11 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 }
 
 func initSchema(db *sql.DB) error {
+	// Guarantee WAL concurrency mode immediately on clean vault initialization.
+	_, _ = db.Exec("PRAGMA journal_mode=WAL;")
+	_, _ = db.Exec("PRAGMA synchronous=NORMAL;")
+	_, _ = db.Exec("PRAGMA busy_timeout=5000;")
+
 	schema := `
 	CREATE TABLE IF NOT EXISTS memory_nodes (
 		id TEXT PRIMARY KEY,
@@ -313,6 +325,12 @@ func initSchema(db *sql.DB) error {
 	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_memory_lifecycle_status ON memory_nodes(lifecycle_status)")
 	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_memory_content_sha256 ON memory_nodes(content_sha256)")
 	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_memory_embedding_model ON memory_nodes(embedding_model)")
+
+	var userVer int
+	_ = db.QueryRow("PRAGMA user_version").Scan(&userVer)
+	if userVer < CurrentSchemaVersion {
+		_, _ = db.Exec(fmt.Sprintf("PRAGMA user_version = %d", CurrentSchemaVersion))
+	}
 
 	// Backfill FTS5 index if empty
 	var ftsCount int

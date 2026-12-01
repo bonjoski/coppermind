@@ -38,14 +38,18 @@ type Manager struct {
 	rootDataDir string
 }
 
-// NewManager creates a project manager operating within rootDataDir (defaults to ~/.coppermind).
+// NewManager creates a project manager operating within rootDataDir (defaults to $COPPERMIND_DATA_DIR or ~/.coppermind).
 func NewManager(rootDataDir string) *Manager {
 	if rootDataDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			rootDataDir = ".coppermind"
+		if envDir := strings.TrimSpace(os.Getenv("COPPERMIND_DATA_DIR")); envDir != "" {
+			rootDataDir = envDir
 		} else {
-			rootDataDir = filepath.Join(home, ".coppermind")
+			home, err := os.UserHomeDir()
+			if err != nil {
+				rootDataDir = ".coppermind"
+			} else {
+				rootDataDir = filepath.Join(home, ".coppermind")
+			}
 		}
 	}
 	_ = os.MkdirAll(rootDataDir, 0700)
@@ -58,8 +62,14 @@ func NewManager(rootDataDir string) *Manager {
 // 2. COPPERMIND_PROJECT environment variable
 // 3. Ambient Git context (if inside a git repository, defaults to "github")
 // 4. Configured active project in config.json
-// 5. Default project ("github")
+// 5. Existing legacy "github" vault if present on disk, otherwise clean-slate "default"
 func (m *Manager) ResolveProject(explicit string) (string, string, error) {
+	return m.ResolveProjectWithCwd(explicit, "")
+}
+
+// ResolveProjectWithCwd resolves the active project vault using an explicit working directory
+// for ambient git detection (defaults to process cwd when empty).
+func (m *Manager) ResolveProjectWithCwd(explicit, cwd string) (string, string, error) {
 	projectName := strings.TrimSpace(explicit)
 
 	if projectName == "" {
@@ -68,7 +78,7 @@ func (m *Manager) ResolveProject(explicit string) (string, string, error) {
 
 	if projectName == "" {
 		// Ambient Git context check
-		gitCtx := gitscope.Detect("")
+		gitCtx := gitscope.Detect(cwd)
 		if gitCtx.IsGit {
 			projectName = "github"
 		}
@@ -82,7 +92,19 @@ func (m *Manager) ResolveProject(explicit string) (string, string, error) {
 	}
 
 	if projectName == "" {
-		projectName = "github"
+		// Backward compatibility: if an existing user already has a github vault DB and no default DB,
+		// keep resolving github; clean-slate installs default to "default".
+		githubDB := filepath.Join(m.rootDataDir, "projects", "github", "coppermind.db")
+		defaultDB := filepath.Join(m.rootDataDir, "projects", "default", "coppermind.db")
+		if _, gErr := os.Stat(githubDB); gErr == nil {
+			if _, dErr := os.Stat(defaultDB); os.IsNotExist(dErr) {
+				projectName = "github"
+			}
+		}
+	}
+
+	if projectName == "" {
+		projectName = "default"
 	}
 
 	if !validProjectNameRegex.MatchString(projectName) {
@@ -93,7 +115,7 @@ func (m *Manager) ResolveProject(explicit string) (string, string, error) {
 	_ = os.MkdirAll(projectDir, 0700)
 
 	// Migration: If root coppermind.db exists and this is the "github" or "default" project,
-	// and projects/github/coppermind.db does not exist yet, migrate root database into the vault!
+	// and projects/<name>/coppermind.db does not exist yet, migrate root database into the vault.
 	m.migrateRootDBIfNeeded(projectName, projectDir)
 
 	return projectName, projectDir, nil
@@ -129,7 +151,16 @@ func (m *Manager) ListProjects() ([]ProjectInfo, error) {
 	cfg, _ := m.LoadConfig()
 	active := cfg.CurrentProject
 	if active == "" {
-		active = "github"
+		githubDB := filepath.Join(projectsDir, "github", "coppermind.db")
+		defaultDB := filepath.Join(projectsDir, "default", "coppermind.db")
+		if _, gErr := os.Stat(githubDB); gErr == nil {
+			if _, dErr := os.Stat(defaultDB); os.IsNotExist(dErr) {
+				active = "github"
+			}
+		}
+	}
+	if active == "" {
+		active = "default"
 	}
 
 	var list []ProjectInfo
@@ -225,10 +256,15 @@ func (m *Manager) LoadConfig() (Config, error) {
 	return cfg, err
 }
 
+// RootDataDir returns the resolved root data directory (e.g. ~/.coppermind).
+func (m *Manager) RootDataDir() string {
+	return m.rootDataDir
+}
+
 // DeleteProject deletes an isolated project vault.
 func (m *Manager) DeleteProject(name string) error {
 	name = strings.TrimSpace(name)
-	if name == "" || name == "github" {
+	if name == "" || name == "github" || name == "default" {
 		return fmt.Errorf("cannot delete protected default project %q", name)
 	}
 

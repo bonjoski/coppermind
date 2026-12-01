@@ -196,8 +196,23 @@ func (s *Server) handleInitialize(msg *JSONRPCMessage) *JSONRPCMessage {
 	return resp
 }
 
+// ToolNames returns the canonical ordered list of registered MCP tool names from the live server registry.
+func ToolNames() []string {
+	defs := registeredToolDefs()
+	names := make([]string, len(defs))
+	for i, d := range defs {
+		names[i] = d.Name
+	}
+	return names
+}
+
 func (s *Server) handleToolsList(msg *JSONRPCMessage) *JSONRPCMessage {
-	tools := []ToolDef{
+	resp, _ := NewSuccessResponse(msg.ID, map[string]interface{}{"tools": registeredToolDefs()})
+	return resp
+}
+
+func registeredToolDefs() []ToolDef {
+	return []ToolDef{
 		{
 			Name:        "coppermind_remember",
 			Description: "Persist an architectural invariant, decision, pattern, or finding into long-term agent memory.",
@@ -356,9 +371,6 @@ func (s *Server) handleToolsList(msg *JSONRPCMessage) *JSONRPCMessage {
 			}`),
 		},
 	}
-
-	resp, _ := NewSuccessResponse(msg.ID, map[string]interface{}{"tools": tools})
-	return resp
 }
 
 func (s *Server) handleToolsCall(ctx context.Context, msg *JSONRPCMessage) *JSONRPCMessage {

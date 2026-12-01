@@ -27,25 +27,38 @@ const (
 type BriefRequest struct {
 	RepoDir      string   `json:"repo_dir,omitempty"`
 	Scope        string   `json:"scope,omitempty"`
+	ScopeMode    string   `json:"scope_mode,omitempty"` // "ancestors" | "exact" | "subtree" | "lineage" | "all"
+	IncludeWhy   bool     `json:"include_why,omitempty"`
 	MaxTokens    int      `json:"max_tokens,omitempty"`
 	TouchedFiles []string `json:"touched_files,omitempty"`
 	Format       string   `json:"format,omitempty"` // "markdown" | "json"
 }
 
+// BriefProvenanceItem explains why a specific memory or alert was included in the compiled brief.
+type BriefProvenanceItem struct {
+	Slot          string `json:"slot"`
+	ID            string `json:"id,omitempty"`
+	Scope         string `json:"scope,omitempty"`
+	AuthorityTier string `json:"authority_tier,omitempty"`
+	Reason        string `json:"reason"`
+}
+
 // BriefResult captures the compiled token-budgeted project brief and latency metrics.
 type BriefResult struct {
-	Repo              string        `json:"repo"`
-	Branch            string        `json:"branch"`
-	Scope             string        `json:"scope,omitempty"`
-	TouchedFiles      []string      `json:"touched_files,omitempty"`
-	InvariantsCount   int           `json:"invariants_count"`
-	OpenAlertsCount   int           `json:"open_alerts_count"`
-	PendingInboxCount int           `json:"pending_inbox_count"`
-	DecisionsCount    int           `json:"decisions_count"`
-	MentorNudgesCount int           `json:"mentor_nudges_count"`
-	EstimatedTokens   int           `json:"estimated_tokens"`
-	Duration          time.Duration `json:"duration"`
-	Markdown          string        `json:"markdown"`
+	Repo              string                `json:"repo"`
+	Branch            string                `json:"branch"`
+	Scope             string                `json:"scope,omitempty"`
+	ScopeMode         string                `json:"scope_mode,omitempty"`
+	TouchedFiles      []string              `json:"touched_files,omitempty"`
+	InvariantsCount   int                   `json:"invariants_count"`
+	OpenAlertsCount   int                   `json:"open_alerts_count"`
+	PendingInboxCount int                   `json:"pending_inbox_count"`
+	DecisionsCount    int                   `json:"decisions_count"`
+	MentorNudgesCount int                   `json:"mentor_nudges_count"`
+	Provenance        []BriefProvenanceItem `json:"provenance,omitempty"`
+	EstimatedTokens   int                   `json:"estimated_tokens"`
+	Duration          time.Duration         `json:"duration"`
+	Markdown          string                `json:"markdown"`
 }
 
 // Compile deterministically assembles a <=800-token 4-slot live project brief in <8ms
@@ -77,6 +90,15 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 		return nil, err
 	}
 
+	effectiveScopeMode := scope.ModeAncestors
+	if strings.TrimSpace(req.ScopeMode) != "" {
+		parsedMode, mErr := scope.ParseMode(req.ScopeMode)
+		if mErr != nil {
+			return nil, mErr
+		}
+		effectiveScopeMode = parsedMode
+	}
+
 	touched := req.TouchedFiles
 	if len(touched) == 0 && gitCtx.IsGit {
 		touched = detectDirtyFiles(ctx, repoDir)
@@ -86,6 +108,7 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 		Repo:         repoName,
 		Branch:       branch,
 		Scope:        activeScope,
+		ScopeMode:    string(effectiveScopeMode),
 		TouchedFiles: touched,
 	}
 
@@ -118,11 +141,23 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 				if n.AuthorityTier != "TIER_0_SOVEREIGN" && n.AuthorityTier != "TIER_1_ARCHITECTURE" {
 					continue
 				}
-				if activeScope != "" && !scope.Matches(n.Scope, activeScope, scope.ModeAncestors) {
+				if activeScope != "" && !scope.Matches(n.Scope, activeScope, effectiveScopeMode) {
 					continue
 				}
 				seen[n.ID] = true
-				slot1Lines = append(slot1Lines, fmt.Sprintf("- [%s] (%s) %s", n.AuthorityTier, f, compactLine(n.Content, 160)))
+				whyTag := ""
+				if req.IncludeWhy {
+					reason := fmt.Sprintf("touched-file graph edge on %s (mode=%s)", f, effectiveScopeMode)
+					whyTag = fmt.Sprintf(" [why: %s]", reason)
+					res.Provenance = append(res.Provenance, BriefProvenanceItem{
+						Slot:          "invariants",
+						ID:            n.ID,
+						Scope:         n.Scope,
+						AuthorityTier: n.AuthorityTier,
+						Reason:        reason,
+					})
+				}
+				slot1Lines = append(slot1Lines, fmt.Sprintf("- [%s] (%s) %s%s", n.AuthorityTier, f, compactLine(n.Content, 160), whyTag))
 				res.InvariantsCount++
 				if len(slot1Lines) >= 5 {
 					break
@@ -134,7 +169,7 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 		}
 	}
 	if len(slot1Lines) == 0 && mgr != nil {
-		// Fallback to active TIER_0/TIER_1 invariants for current repo & ancestor scopes
+		// Fallback to active TIER_0/TIER_1 invariants for current repo & configured scope mode
 		q := repoName + " architecture invariant security policy"
 		if activeScope != "" {
 			q = activeScope + " " + q
@@ -145,7 +180,7 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 			ActiveRepo:    repoName,
 			ActiveBranch:  branch,
 			Scope:         activeScope,
-			ScopeMode:     scope.ModeAncestors,
+			ScopeMode:     effectiveScopeMode,
 			ActiveScope:   activeScope,
 			Hybrid:        true,
 			Limit:         3,
@@ -155,7 +190,19 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 			if r.Node.Scope != "" {
 				scopeTag = " (" + r.Node.Scope + ")"
 			}
-			slot1Lines = append(slot1Lines, fmt.Sprintf("- [%s]%s %s", r.Node.AuthorityTier, scopeTag, compactLine(r.Node.Content, 160)))
+			whyTag := ""
+			if req.IncludeWhy {
+				reason := fmt.Sprintf("hybrid recall score=%.2f scope_mode=%s", r.Score, effectiveScopeMode)
+				whyTag = fmt.Sprintf(" [why: %s]", reason)
+				res.Provenance = append(res.Provenance, BriefProvenanceItem{
+					Slot:          "invariants",
+					ID:            r.Node.ID,
+					Scope:         r.Node.Scope,
+					AuthorityTier: r.Node.AuthorityTier,
+					Reason:        reason,
+				})
+			}
+			slot1Lines = append(slot1Lines, fmt.Sprintf("- [%s]%s %s%s", r.Node.AuthorityTier, scopeTag, compactLine(r.Node.Content, 160), whyTag))
 			res.InvariantsCount++
 		}
 	}
@@ -188,14 +235,26 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 				ActiveRepo:   repoName,
 				ActiveBranch: branch,
 				Scope:        activeScope,
-				ScopeMode:    scope.ModeAncestors,
+				ScopeMode:    effectiveScopeMode,
 				ActiveScope:  activeScope,
 				Hybrid:       true,
 				Limit:        2,
 			})
 			for _, r := range recalled {
 				tag := strings.ToUpper(r.Node.Category)
-				slot3Lines = append(slot3Lines, fmt.Sprintf("- [%s] %s", tag, compactLine(r.Node.Content, 150)))
+				whyTag := ""
+				if req.IncludeWhy {
+					reason := fmt.Sprintf("recent %s recall score=%.2f scope_mode=%s", cat, r.Score, effectiveScopeMode)
+					whyTag = fmt.Sprintf(" [why: %s]", reason)
+					res.Provenance = append(res.Provenance, BriefProvenanceItem{
+						Slot:          "decisions",
+						ID:            r.Node.ID,
+						Scope:         r.Node.Scope,
+						AuthorityTier: r.Node.AuthorityTier,
+						Reason:        reason,
+					})
+				}
+				slot3Lines = append(slot3Lines, fmt.Sprintf("- [%s] %s%s", tag, compactLine(r.Node.Content, 150), whyTag))
 				res.DecisionsCount++
 				if len(slot3Lines) >= 3 {
 					break

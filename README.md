@@ -9,6 +9,30 @@
 
 ---
 
+## ⚡ Start Here (<60 Seconds)
+
+```bash
+# 1. Install via Homebrew
+brew install bonjoski/tap/coppermind
+
+# 2. Verify your local SQLite WAL vault (zero cloud config needed)
+coppermind doctor --strict && coppermind status
+
+# 3. Store and recall a durable architectural invariant (supports '-' stdin piping)
+coppermind remember --category architecture "Serialize SQLite WAL writes through a single-writer channel."
+coppermind recall --why "How are SQLite writes serialized?"
+
+# 4. Compile a <8ms, <=800-token deterministic brief for your coding agent
+coppermind brief --json
+
+# 5. Mount in Claude Code / Cursor / Antigravity over MCP STDIO
+coppermind mcp
+```
+
+> **Quick tips:** Run `coppermind --help` for the 5-tier workflow command guide, `coppermind <cmd> --help` for any subcommand, or `coppermind completion zsh` for shell completions.
+
+---
+
 ## Overview
 
 In Brandon Sanderson's *Mistborn*, Feruchemists store memories inside copper metalminds and tap them later with perfect fidelity.
@@ -238,11 +262,11 @@ Every primary developer use case is backed by dedicated, copy-pasteable recipes 
 | Use Case | Scenario & Quick Recipe | Full Guide |
 | :--- | :--- | :--- |
 | **Cross-Session Persistent Memory & Retrieval** | Store and query architectural facts via hybrid vector search:<br/>`coppermind remember` && `coppermind recall "<query>"` | [Guide](docs/use-cases/01-cross-session-memory.md) |
-| **Security Mentor Capsules for AI & Web Apps** | Zero-config 18 embedded v1.0 mentor cards (`<= 120`-token passive nudges out of the box), plus Ed25519 capsule signing and lesson distillation:<br/>`coppermind recall --lens mentor "RAG prompt"`<br/>`coppermind capsule keygen --out ./keys && coppermind capsule sign --in capsules/ai-app-and-rag-safety.mentor.json --key ./keys/ed25519.key`<br/>`coppermind distill --from-file lesson-to-capsule.md --out-dir ./distilled` | [Guide](docs/use-cases/02-security-mentor-capsules-for-ai-apps.md) |
-| **Product Owner Abuse-Case Acceptance Criteria** | Generate `<= 3` jargon-free `Given / When / Then` safety acceptance criteria (`<= 180` tokens, ephemeral) from a user story or 5-Q triggers:<br/>`coppermind requirements --story "AI refund assistant" --triggers ai_rag_context,ai_state_mutation` | [Guide](docs/use-cases/03-product-owner-abuse-case-criteria.md) |
-| **Automated Git Post-Commit Reflection** | Ingest commit diffs and flag architectural drifts automatically:<br/>`coppermind hook install` && `coppermind observations` | [Guide](docs/use-cases/02-git-hook-reflection.md) |
-| **Multi-Perspective Analytical Threat Lenses** | Stress-test RFCs with automated Devil's Advocate and Red Team lenses:<br/>`coppermind radar --lenses all --file <doc>` | [Guide](docs/use-cases/03-analytical-threat-lenses.md) |
-| **Zero-API-Key Host-Evaluated Lenses** | Run security, systems, and ADR drift audits using your active IDE AI subscription (0 extra API keys, 0 Ollama RAM):<br/>`/coppermind:security-audit` or `coppermind_lens_prepare` → `coppermind_lens_submit` | [Guide](docs/use-cases/03-zero-api-key-host-evaluated-lenses.md) |
+| **Security Mentor Capsules for AI & Web Apps** | Zero-config 18 embedded v1.0 mentor cards (`<= 120`-token passive nudges out of the box), plus Ed25519 capsule signing and lesson distillation:<br/>`coppermind recall --lens mentor "RAG prompt"`<br/>`coppermind capsule keygen --out ./keys && coppermind capsule sign --in capsules/ai-app-and-rag-safety.mentor.json --key ./keys/ed25519.key`<br/>`coppermind distill --from-file lesson-to-capsule.md --out-dir ./distilled` | [Guide](docs/use-cases/02a-security-mentor-capsules-for-ai-apps.md) |
+| **Product Owner Abuse-Case Acceptance Criteria** | Generate `<= 3` jargon-free `Given / When / Then` safety acceptance criteria (`<= 180` tokens, ephemeral) from a user story or 5-Q triggers:<br/>`coppermind requirements --story "AI refund assistant" --triggers ai_rag_context,ai_state_mutation` | [Guide](docs/use-cases/03a-product-owner-abuse-case-criteria.md) |
+| **Automated Git Post-Commit Reflection** | Ingest commit diffs and flag architectural drifts automatically:<br/>`coppermind hook install` && `coppermind observations` | [Guide](docs/use-cases/02b-git-hook-reflection.md) |
+| **Multi-Perspective Analytical Threat Lenses** | Stress-test RFCs with automated Devil's Advocate and Red Team lenses:<br/>`coppermind radar --lenses all --file <doc>` | [Guide](docs/use-cases/03b-analytical-threat-lenses.md) |
+| **Zero-API-Key Host-Evaluated Lenses** | Run security, systems, and ADR drift audits using your active IDE AI subscription (0 extra API keys, 0 Ollama RAM):<br/>`/coppermind:security-audit` or `coppermind_lens_prepare` → `coppermind_lens_submit` | [Guide](docs/use-cases/03c-zero-api-key-host-evaluated-lenses.md) |
 | **Exporting Signed Knowledge Capsules** | Create immutable, signed `.capsule` archives linking memory to release tags:<br/>`coppermind export-capsule --sign` | [Guide](docs/use-cases/04-signed-knowledge-capsules.md) |
 | **Episodic Scratchpad Integrity & Observation Quarantine** | Verify Ed25519 signatures, defang XML tool reflections, and quarantine untrusted observations:<br/>`coppermind remember` && `coppermind recall` | [Guide](docs/use-cases/05-episodic-scratchpad-integrity.md) |
 | **Pure-Go Static Neural Recall & Temporal Filtering** | Install offline `CMVEC1` embeddings, reindex in micro-batches, and run temporal recall with `--explain`:<br/>`coppermind models pull sovereign-dev-256 && coppermind reindex-vectors && coppermind recall --since 7d --explain "<query>"` | [Guide](docs/use-cases/06-static-neural-recall-and-reranking.md) |
@@ -251,6 +275,7 @@ Every primary developer use case is backed by dedicated, copy-pasteable recipes 
 | **Mergeable Cartridges & Local Memory Explorer (`tui`/`ui`)** | Export/merge selective Ed25519 `.capsule` v2 packs and inspect your memory vault locally on `127.0.0.1`:<br/>`coppermind capsule export --repo fabrial --tier TIER_1_ARCHITECTURE --out pack.capsule && coppermind capsule inspect pack.capsule && coppermind ui` | [Guide](docs/use-cases/09-mergeable-cartridges-and-brain-explorer.md) |
 | **Obsidian/ADR Vault Watcher, Git-Tag Recall & Flightdeck Post-Mortems** | Read-only hash-incremental Markdown/Obsidian `[[wikilink]]` sync, `--since v0.5.0` git-tag recall, Memory Explorer v2 timeline/lineage, and Flightdeck trace ingestion:<br/>`coppermind --project personal watch --once ~/Obsidian && coppermind recall --since v0.7.0 "<q>" && coppermind ingest-flightdeck trace.jsonl` | [Guide](docs/use-cases/10-obsidian-vault-sync-timeline-and-flightdeck.md) |
 | **Hierarchical Platform Scopes & Inherited Knowledge** | Layer platform-wide guidance (`platform`) with component specifics (`platform/payments/webhooks`) inside one vault with default ancestor inheritance, sibling exclusion, `.coppermind.yaml` auto-scoping, and Merkle v2 scope tamper detection:<br/>`coppermind remember --scope platform/payments/webhooks "..." && coppermind recall --scope platform/payments/webhooks "<q>" && coppermind scope list` | [Guide](docs/use-cases/11-hierarchical-platform-scopes.md) |
+| **Vault Diagnostics, Scope Modes, Watcher, Tinmind & Explorer Curation** | Unified `status`/`doctor` (`--fix`, `--strict`, `--json`), `--scope-mode` + `--why` provenance, CI-safe `watch --once`, bounded `ingest-tinmind`, and `tui`/`ui` curation:<br/>`coppermind status --json && coppermind doctor --strict --json && coppermind brief --scope-mode ancestors --why --json` | [Guide](docs/use-cases/12-vault-curation-scopes-and-diagnostics.md) |
 
 ---
 

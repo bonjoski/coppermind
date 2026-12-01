@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,27 @@ import (
 	"strings"
 	"time"
 )
+
+// MaxSnapshotDBBytes bounds snapshot SQLite DB extraction against gzip-bomb memory exhaustion (512 MiB).
+const MaxSnapshotDBBytes = 512 * 1024 * 1024
+
+var (
+	// ErrUnsignedCapsule indicates a snapshot archive lacked a cryptographic signature and --allow-unsigned was not set.
+	ErrUnsignedCapsule = errors.New("security policy violation: snapshot capsule is unsigned (pass --allow-unsigned to override)")
+	// ErrSignatureInvalid indicates Ed25519 signature verification failed on a snapshot capsule.
+	ErrSignatureInvalid = errors.New("security policy violation: cryptographic signature verification failed")
+	// ErrTamperedCapsule indicates SHA-256 integrity verification failed on a snapshot capsule.
+	ErrTamperedCapsule = errors.New("capsule integrity failure: checksum mismatch")
+	// ErrPathTraversal indicates a Zip-Slip or illegal path entry inside a snapshot capsule archive.
+	ErrPathTraversal = errors.New("security policy violation: illegal path traversal attempt in capsule")
+)
+
+// ImportOptions configures fail-closed verification and dry-run behavior for snapshot restoration.
+type ImportOptions struct {
+	RequiredPubKey ed25519.PublicKey
+	AllowUnsigned  bool
+	DryRun         bool
+}
 
 // Manifest contains integrity and provenance metadata for a portable brain capsule.
 type Manifest struct {
@@ -121,7 +143,18 @@ func ExportCapsule(ctx context.Context, dbPath, outputPath string, privKey ed255
 }
 
 // ImportCapsule verifies and restores a brain capsule into targetDBPath with strict path traversal defenses.
-func ImportCapsule(_ context.Context, capsulePath, targetDBPath string, requiredPubKey ed25519.PublicKey) (*Manifest, error) {
+// For CLI fail-closed enforcement (rejecting unsigned archives unless --allow-unsigned is explicitly set),
+// use ImportCapsuleWithOptions.
+func ImportCapsule(ctx context.Context, capsulePath, targetDBPath string, requiredPubKey ed25519.PublicKey) (*Manifest, error) {
+	return ImportCapsuleWithOptions(ctx, capsulePath, targetDBPath, ImportOptions{
+		RequiredPubKey: requiredPubKey,
+		AllowUnsigned:  len(requiredPubKey) == 0,
+	})
+}
+
+// ImportCapsuleWithOptions verifies path safety, SHA-256 checksum, and Ed25519 signatures fail-closed
+// before restoring a SQLite vault snapshot archive (or returning manifest metadata in DryRun mode).
+func ImportCapsuleWithOptions(_ context.Context, capsulePath, targetDBPath string, opts ImportOptions) (*Manifest, error) {
 	inFile, err := os.Open(capsulePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open capsule file: %w", err)
@@ -151,12 +184,12 @@ func ImportCapsule(_ context.Context, capsulePath, targetDBPath string, required
 		// Zip Slip / Path Traversal Defense: enforce clean relative paths without .. or /
 		cleanName := filepath.Clean(header.Name)
 		if strings.HasPrefix(cleanName, "..") || filepath.IsAbs(cleanName) || strings.Contains(cleanName, string(filepath.Separator)+"..") {
-			return nil, fmt.Errorf("security policy violation: illegal path traversal attempt in capsule (%s)", header.Name)
+			return nil, fmt.Errorf("%w (%s)", ErrPathTraversal, header.Name)
 		}
 
 		switch cleanName {
 		case "manifest.json":
-			data, err := io.ReadAll(tr)
+			data, err := io.ReadAll(io.LimitReader(tr, 1024*1024))
 			if err != nil {
 				return nil, err
 			}
@@ -165,9 +198,12 @@ func ImportCapsule(_ context.Context, capsulePath, targetDBPath string, required
 				return nil, fmt.Errorf("corrupted manifest in capsule: %w", err)
 			}
 		case "coppermind.db":
-			data, err := io.ReadAll(tr)
+			data, err := io.ReadAll(io.LimitReader(tr, MaxSnapshotDBBytes+1))
 			if err != nil {
 				return nil, err
+			}
+			if int64(len(data)) > MaxSnapshotDBBytes {
+				return nil, fmt.Errorf("security policy violation: capsule database payload exceeds %d byte cap", MaxSnapshotDBBytes)
 			}
 			dbBytes = data
 		}
@@ -184,31 +220,70 @@ func ImportCapsule(_ context.Context, capsulePath, targetDBPath string, required
 	actualSum := sha256.Sum256(dbBytes)
 	actualHex := hex.EncodeToString(actualSum[:])
 	if actualHex != manifest.DBChecksum {
-		return nil, fmt.Errorf("capsule integrity failure: checksum mismatch (expected %s, got %s)", manifest.DBChecksum, actualHex)
+		return nil, fmt.Errorf("%w (expected %s, got %s)", ErrTamperedCapsule, manifest.DBChecksum, actualHex)
 	}
 
-	// 2. Verify Cryptographic Signature if required or present
-	if len(requiredPubKey) == ed25519.PublicKeySize {
+	// 2. Verify Cryptographic Signature fail-closed unless AllowUnsigned is explicitly set
+	if len(opts.RequiredPubKey) == ed25519.PublicKeySize || !opts.AllowUnsigned {
 		if manifest.Signature == "" {
-			return nil, fmt.Errorf("security policy violation: capsule is unsigned, but verified public key is required")
+			return nil, ErrUnsignedCapsule
 		}
 		sigBytes, err := hex.DecodeString(manifest.Signature)
 		if err != nil {
-			return nil, fmt.Errorf("corrupted signature format: %w", err)
+			return nil, fmt.Errorf("%w: corrupted signature format: %v", ErrSignatureInvalid, err)
+		}
+		verifyKey := opts.RequiredPubKey
+		if len(verifyKey) != ed25519.PublicKeySize {
+			if manifest.PublicKey == "" {
+				return nil, fmt.Errorf("%w: manifest missing public_key (pass --pubkey to pin trusted signer)", ErrSignatureInvalid)
+			}
+			pubBytes, pErr := hex.DecodeString(manifest.PublicKey)
+			if pErr != nil || len(pubBytes) != ed25519.PublicKeySize {
+				return nil, fmt.Errorf("%w: invalid manifest public_key", ErrSignatureInvalid)
+			}
+			verifyKey = ed25519.PublicKey(pubBytes)
 		}
 		sigPayload := []byte(fmt.Sprintf("%s:%s:%d", manifest.Version, manifest.DBChecksum, manifest.TotalRecords))
-		if !ed25519.Verify(requiredPubKey, sigPayload, sigBytes) {
-			return nil, fmt.Errorf("security policy violation: cryptographic signature verification failed")
+		if !ed25519.Verify(verifyKey, sigPayload, sigBytes) {
+			return nil, ErrSignatureInvalid
 		}
 	}
 
-	// 3. Atomically restore into target database location
-	targetDir := filepath.Dir(targetDBPath)
-	_ = os.MkdirAll(targetDir, 0700)
+	if opts.DryRun {
+		return manifest, nil
+	}
 
-	tmpTarget := targetDBPath + ".tmp"
-	if err := os.WriteFile(tmpTarget, dbBytes, 0600); err != nil {
+	// 3. Atomically restore into target database location via O_CREATE|O_EXCL temp file (symlink-safe)
+	targetDir := filepath.Dir(targetDBPath)
+	if err := os.MkdirAll(targetDir, 0700); err != nil {
+		return nil, fmt.Errorf("failed to create target directory: %w", err)
+	}
+
+	tmpFile, err := os.CreateTemp(targetDir, ".coppermind-import-*.tmp")
+	if err != nil {
+		return nil, fmt.Errorf("failed to allocate temp database file: %w", err)
+	}
+	tmpTarget := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpTarget)
+		}
+	}()
+	if err := tmpFile.Chmod(0600); err != nil {
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("failed to secure temp database permissions: %w", err)
+	}
+	if _, err := tmpFile.Write(dbBytes); err != nil {
+		_ = tmpFile.Close()
 		return nil, fmt.Errorf("failed to write database: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("failed to sync database: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close temp database: %w", err)
 	}
 
 	// Remove any existing WAL / SHM files to prevent state collision
@@ -218,6 +293,7 @@ func ImportCapsule(_ context.Context, capsulePath, targetDBPath string, required
 	if err := os.Rename(tmpTarget, targetDBPath); err != nil {
 		return nil, fmt.Errorf("failed to replace database: %w", err)
 	}
+	cleanupTmp = false
 
 	return manifest, nil
 }

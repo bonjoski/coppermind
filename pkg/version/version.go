@@ -6,7 +6,10 @@ import "fmt"
 
 var (
 	// Version is the current semantic version of Coppermind.
-	Version = "0.9.5"
+	Version = "0.10.0"
+
+	// SchemaVersion is the current SQLite vault schema version (PRAGMA user_version).
+	SchemaVersion = 10
 
 	// Commit is the git commit SHA injected at build time via -ldflags.
 	Commit = "dev"

@@ -27,22 +27,25 @@ import (
 var zstdMagic = []byte{0x28, 0xB5, 0x2F, 0xFD}
 
 const (
-	// DefaultMaxTraceBytes caps Flightdeck JSONL ingestion at 16 MiB (anti-DoS).
+	// DefaultMaxTraceBytes caps raw trace file size at 16 MiB (anti-DoS).
 	DefaultMaxTraceBytes = 16 * 1024 * 1024
+	// DefaultMaxDecompressedTraceBytes caps decompressed .jsonl.zst stream size at 64 MiB (anti-zstd-bomb).
+	DefaultMaxDecompressedTraceBytes = 64 * 1024 * 1024
 )
 
 var (
 	// ErrTraceSymlinkRefused rejects symlinked trace files fail-closed.
 	ErrTraceSymlinkRefused = errors.New("flightdeck security violation: symlinked trace file refused fail-closed")
 	// ErrTraceTooLarge rejects oversized trace streams fail-closed.
-	ErrTraceTooLarge = errors.New("flightdeck security violation: trace exceeds 16 MiB size cap")
+	ErrTraceTooLarge = errors.New("flightdeck security violation: trace exceeds bounded decompression size cap")
 )
 
-// IngestOptions configures Flightdeck post-mortem ingestion.
+// IngestOptions configures Flightdeck/Tinmind post-mortem ingestion.
 type IngestOptions struct {
-	SessionID    string // Defaults to "flightdeck"
-	RepoName     string // Optional git_repo tag
-	MaxFileBytes int64  // Defaults to 16 MiB
+	SessionID            string // Defaults to "tinmind"
+	RepoName             string // Optional git_repo tag
+	MaxFileBytes         int64  // Defaults to 16 MiB
+	MaxDecompressedBytes int64  // Defaults to 64 MiB (or MaxFileBytes when explicitly set smaller)
 }
 
 // TraceEvent models a single structured command/tool execution line from a Flightdeck JSONL trace.
@@ -132,6 +135,15 @@ func IngestTrace(ctx context.Context, mgr *brain.Manager, tracePath string, opts
 		return nil, fmt.Errorf("%w (%d bytes > %d)", ErrTraceTooLarge, fi.Size(), maxBytes)
 	}
 
+	maxDecompressed := opts.MaxDecompressedBytes
+	if maxDecompressed <= 0 {
+		if opts.MaxFileBytes > 0 {
+			maxDecompressed = opts.MaxFileBytes
+		} else {
+			maxDecompressed = DefaultMaxDecompressedTraceBytes
+		}
+	}
+
 	f, err := os.Open(absPath)
 	if err != nil {
 		return nil, err
@@ -139,7 +151,7 @@ func IngestTrace(ctx context.Context, mgr *brain.Manager, tracePath string, opts
 	defer f.Close()
 
 	// Transparently support both uncompressed .jsonl and Zstandard .jsonl.zst traces
-	// while strictly enforcing maxBytes on the decompressed stream (anti-zstd-bomb).
+	// while strictly enforcing maxDecompressed (default 64 MiB) via io.LimitReader (anti-zstd-bomb).
 	br := bufio.NewReaderSize(f, 32*1024)
 	magic, peekErr := br.Peek(4)
 	if peekErr != nil && !errors.Is(peekErr, io.EOF) && !errors.Is(peekErr, bufio.ErrBufferFull) {
@@ -155,11 +167,11 @@ func IngestTrace(ctx context.Context, mgr *brain.Manager, tracePath string, opts
 		streamReader = dec
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(streamReader, maxBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(streamReader, maxDecompressed+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(raw)) > maxBytes {
+	if int64(len(raw)) > maxDecompressed {
 		return nil, ErrTraceTooLarge
 	}
 
@@ -284,7 +296,7 @@ func storeDeadEnd(ctx context.Context, mgr *brain.Manager, sessionID, repoOverri
 		SessionID:     sessionID,
 		Category:      "dead_end",
 		Content:       secRes.SanitizedText,
-		Provenance:    brain.ProvenanceLocalWorkspace,
+		Provenance:    brain.ProvenanceExternalUser,
 		AuthorityTier: authz.TierName2MentorCapsule,
 		Metadata:      meta,
 	})
@@ -324,7 +336,7 @@ func storeFix(ctx context.Context, mgr *brain.Manager, sessionID, repoOverride s
 		SessionID:     sessionID,
 		Category:      "troubleshooting",
 		Content:       secRes.SanitizedText,
-		Provenance:    brain.ProvenanceLocalWorkspace,
+		Provenance:    brain.ProvenanceExternalUser,
 		AuthorityTier: authz.TierName1Architecture,
 		Metadata:      meta,
 	})
