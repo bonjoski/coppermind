@@ -24,7 +24,7 @@ coppermind watch --once --category adr ./docs/adrs
 - **Read-Only Guarantee:** `coppermind watch` NEVER modifies, renames, or writes to any file inside your Markdown/Obsidian directory.
 - **Symlink Escape Refusal:** Uses Go's syscall-confined `os.OpenRoot` plus `os.Lstat` to refuse symlinked vault roots and symlinked files pointing outside your vault fail-closed.
 - **Wikilink Edge Flood Cap:** Strictly caps extracted `[[wikilink]]` graph edges at `32` per note (`graph.MaxEdgesPerNode`).
-- **Stormcage Quarantine:** Notes containing raw private keys or critical prompt-injection payloads are quarantined before hitting SQLite.
+- **Memory Guard Quarantine:** Notes containing raw private keys or critical prompt-injection payloads are quarantined before hitting SQLite.
 - **Session Isolation:** Notes live in `session_id="vault:<dir>"`, so modifying or deleting notes never corrupts your episodic Merkle hash chains.
 
 ---
@@ -103,7 +103,7 @@ Convert failed shell/agent command traces paired with their recovery commands in
 coppermind ingest-flightdeck --repo coppermind ./flightdeck-trace.jsonl
 ```
 
-Traces are capped at `16 MiB`, refuse symlinks fail-closed, and pass every stderr/command payload through secret redaction and Stormcage prompt-injection quarantine before storage.
+Traces are capped at `16 MiB`, refuse symlinks fail-closed, and pass every stderr/command payload through secret redaction and `pkg/memguard` prompt-injection quarantine before storage.
 
 ---
 

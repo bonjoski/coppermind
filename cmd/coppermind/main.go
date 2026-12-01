@@ -1813,7 +1813,7 @@ Actions:
 			printJSON(verdict)
 		} else {
 			fmt.Printf("✓ Diff verified by in-process pkg/memguard engine (decision=%s taint=%s score=%.2f quarantined=%t digest=%s)\n",
-				verdict.StormcageDecision, verdict.EffectiveTaint, verdict.TaintScore, verdict.Quarantined, verdict.IntegrityDigest[:12])
+				verdict.GuardDecision, verdict.EffectiveTaint, verdict.TaintScore, verdict.Quarantined, verdict.IntegrityDigest[:12])
 		}
 	case "check":
 		repoRoot := *repo

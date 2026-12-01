@@ -7,8 +7,8 @@ import (
 )
 
 func TestVersion_Format(t *testing.T) {
-	if Version != "0.10.0" {
-		t.Fatalf("expected Version 0.10.0, got %q", Version)
+	if Version != "0.10.1" {
+		t.Fatalf("expected Version 0.10.1, got %q", Version)
 	}
 	if SchemaVersion < 10 {
 		t.Fatalf("expected SchemaVersion >= 10, got %d", SchemaVersion)

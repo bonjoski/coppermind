@@ -1,6 +1,6 @@
 # 🗂️ Use Case 11: Hierarchical Platform Scopes & Inherited Knowledge
 
-> **RFC:** [`RFC-2026-11-24-58`](https://github.com/bonjoski/spanreed/blob/main/docs/plans/accepted/2026-11-24-coppermind-hierarchical-scopes-rfc.md)  
+> **RFC:** `RFC-2026-11-24-58`  
 > **Profiles Supported:** Profile A (Local SQLite WAL) & Profile B (PostgreSQL 17 + `pgvector`)
 
 ---

@@ -31,8 +31,8 @@ type ValidationVerdict struct {
 	QuarantineReason  string   `json:"quarantine_reason,omitempty"`
 	RedactedCount     int      `json:"redacted_count"`
 
-	// Embedded Stormcage semantic taint & integrity telemetry (RFC-2026-11-24-54)
-	StormcageDecision string   `json:"stormcage_decision,omitempty"`
+	// Embedded memguard semantic taint & integrity telemetry (RFC-2026-11-24-54)
+	GuardDecision   string   `json:"guard_decision,omitempty"`
 	EffectiveTaint    string   `json:"effective_taint,omitempty"`
 	MatchedRules      []string `json:"matched_rules,omitempty"`
 	StrippedRunes     int      `json:"stripped_runes,omitempty"`
@@ -79,7 +79,7 @@ func (v *MemoryValidator) TaintLedger() *memguard.TaintLedger {
 // ComputeIntegrityDigest computes a canonical SHA-256 digest binding provenance taint and sanitized content.
 func ComputeIntegrityDigest(effectiveTaint, cleanedContent string) string {
 	h := sha256.New()
-	h.Write([]byte("coppermind-stormcage-v1:"))
+	h.Write([]byte("coppermind-memguard-v1:"))
 	h.Write([]byte(effectiveTaint))
 	h.Write([]byte{0})
 	h.Write([]byte(cleanedContent))
@@ -133,7 +133,7 @@ func sanitizeAgentID(raw string) string {
 // Enforces:
 // 1. Author attribution cryptographic signature (Ed25519) when present.
 // 2. Secret & credential quarantine.
-// 3. Embedded Stormcage semantic taint tracking, NFKC/Unicode-Tag/Base64 normalization, and multi-tier firewall gating.
+// 3. Embedded memguard semantic taint tracking, NFKC/Unicode-Tag/Base64 normalization, and multi-tier firewall gating.
 // 4. XML tool reflection & artificial delimiter defanging + defense-in-depth cognitive inspection.
 // 5. Partitioning untrusted external/shared-doc observations to `quarantined_observations`.
 func (v *MemoryValidator) Validate(_ context.Context, req *RememberRequest) (*ValidationVerdict, error) {
@@ -170,8 +170,8 @@ func (v *MemoryValidator) Validate(_ context.Context, req *RememberRequest) (*Va
 		}
 	}
 
-	// 2. Embedded Stormcage Semantic Taint & Multi-Tier Firewall Gate (in-process, zero WAN)
-	// MUST run BEFORE secret redaction / NFKC stripping so Stormcage recovers U+E0000 Unicode tags
+	// 2. Embedded memguard Semantic Taint & Multi-Tier Firewall Gate (in-process, zero WAN)
+	// MUST run BEFORE secret redaction / NFKC stripping so memguard recovers U+E0000 Unicode tags
 	// and Base64/Hex/HTML-comment cloaked prompt injections before high-entropy redaction masks them.
 	effectiveTaint := resolveEffectiveTaint(req)
 	verdict.EffectiveTaint = string(effectiveTaint)
@@ -197,7 +197,7 @@ func (v *MemoryValidator) Validate(_ context.Context, req *RememberRequest) (*Va
 		Metadata:   req.Metadata,
 	}
 	guardVerdict := v.firewall.Gate(guardRec, memguard.PRIVILEGE_HIGH)
-	verdict.StormcageDecision = string(guardVerdict.Status)
+	verdict.GuardDecision = string(guardVerdict.Status)
 	verdict.MatchedRules = append(verdict.MatchedRules, guardVerdict.MatchedRules...)
 
 	if guardVerdict.RiskScore > verdict.TaintScore {
@@ -302,11 +302,11 @@ func (v *MemoryValidator) Validate(_ context.Context, req *RememberRequest) (*Va
 	if req.Metadata == nil {
 		req.Metadata = make(map[string]string)
 	}
-	req.Metadata["stormcage_decision"] = verdict.StormcageDecision
-	req.Metadata["stormcage_taint"] = verdict.EffectiveTaint
+	req.Metadata["memguard_decision"] = verdict.GuardDecision
+	req.Metadata["memguard_taint"] = verdict.EffectiveTaint
 	req.Metadata["integrity_digest"] = verdict.IntegrityDigest
 	if len(verdict.MatchedRules) > 0 {
-		req.Metadata["stormcage_rules"] = strings.Join(verdict.MatchedRules, ",")
+		req.Metadata["memguard_rules"] = strings.Join(verdict.MatchedRules, ",")
 	}
 
 	if needsQuarantine {
@@ -327,7 +327,7 @@ func (v *MemoryValidator) Validate(_ context.Context, req *RememberRequest) (*Va
 }
 
 // ValidateScratchpadWrite validates and sanitizes a working-memory scratchpad entry using the
-// embedded Stormcage engine. Fails closed on any prompt injection, cloaked Unicode/Base64 payload,
+// embedded memguard engine. Fails closed on any prompt injection, cloaked Unicode/Base64 payload,
 // localhost/WebSocket pivot, or secret private key leak before the value touches memory or Redis.
 func (v *MemoryValidator) ValidateScratchpadWrite(
 	_ context.Context,
@@ -404,8 +404,8 @@ func (v *MemoryValidator) ValidateScratchpadWrite(
 		CleanedContent:    cleaned,
 		TaintScore:        taintScore,
 		Flags:             flags,
-		RedactedCount:     secRes.RedactedCount,
-		StormcageDecision: string(guardVerdict.Status),
+		RedactedCount:   secRes.RedactedCount,
+		GuardDecision:   string(guardVerdict.Status),
 		EffectiveTaint:    string(effectiveTaint),
 		MatchedRules:      guardVerdict.MatchedRules,
 		StrippedRunes:     normRes.StrippedRunes,
@@ -428,8 +428,8 @@ func (v *MemoryValidator) VerifyGitDiff(
 
 	if strings.TrimSpace(diffContent) == "" {
 		return &ValidationVerdict{
-			CleanedContent:    "",
-			StormcageDecision: string(memguard.DecisionAllowed),
+			CleanedContent:  "",
+			GuardDecision:   string(memguard.DecisionAllowed),
 			EffectiveTaint:    string(memguard.TRUST_LOCAL_WORKSPACE),
 			IntegrityDigest:   ComputeIntegrityDigest(string(memguard.TRUST_LOCAL_WORKSPACE), ""),
 		}, nil
@@ -486,9 +486,9 @@ func (v *MemoryValidator) ValidateNodeForStorage(ctx context.Context, node *Memo
 	// Fast path: already verified by MemoryValidator.Validate and content matches integrity digest
 	if node.Metadata != nil {
 		if digest := node.Metadata["integrity_digest"]; digest != "" {
-			taintStr := node.Metadata["stormcage_taint"]
+			taintStr := node.Metadata["memguard_taint"]
 			if taintStr == "" {
-				taintStr = string(node.Provenance.ToStormcageTaint())
+				taintStr = string(node.Provenance.ToTaintLevel())
 			}
 			if digest == ComputeIntegrityDigest(taintStr, node.Content) {
 				return nil
@@ -496,7 +496,7 @@ func (v *MemoryValidator) ValidateNodeForStorage(ctx context.Context, node *Memo
 		}
 	}
 
-	// Slow path: direct store write bypassing Manager.Remember — enforce full Stormcage gate
+	// Slow path: direct store write bypassing Manager.Remember — enforce full memguard gate
 	prov := node.Provenance
 	if prov == "" {
 		prov = ProvenanceSharedDoc

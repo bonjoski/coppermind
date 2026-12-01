@@ -73,7 +73,7 @@ Confirms signature validity, Merkle root match, and uncorrupted archive contents
 
 ## 7. Security Invariants & Blast Radius
 
-- **Sanitization Invariant:** Private employer non-competes and unvetted ideas are excluded from public capsule exports.
+- **Sanitization Invariant:** Private workspace notes, secrets, and unvetted drafts are excluded from public capsule exports.
 
 ---
 

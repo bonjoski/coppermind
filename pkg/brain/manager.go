@@ -115,7 +115,7 @@ type Manager struct {
 	closeOnce  sync.Once
 }
 
-// NewManager creates a new brain manager with an embedded Stormcage-backed MemoryValidator,
+// NewManager creates a new brain manager with an in-process memguard-backed MemoryValidator,
 // auto-wiring the pre-write integrity hook on compatible stores (e.g. SQLiteStore WAL pipeline)
 // and wrapping the working-memory Scratchpad for fail-closed prompt injection defense.
 func NewManager(store MemoryStore, embedder Embedder, scratchpad Scratchpad) *Manager {
@@ -243,7 +243,7 @@ func (m *Manager) recordAccessAsync(sessionID string, results []*SearchResult) {
 	}
 }
 
-// Validator returns the embedded Stormcage-backed MemoryValidator for direct diff or scratchpad audits.
+// Validator returns the in-process memguard-backed MemoryValidator for direct diff or scratchpad audits.
 func (m *Manager) Validator() *MemoryValidator {
 	if m.validator == nil {
 		m.validator = NewMemoryValidator()

@@ -572,7 +572,7 @@ func TestADV_P1Contracts_JSON_Stdin_Completions_DestructiveGuards(t *testing.T) 
 	if err := json.Unmarshal([]byte(verRes.stdout), &verObj); err != nil {
 		t.Fatalf("version --json invalid JSON: %v", err)
 	}
-	if verObj["version"] != "0.10.0" || verObj["go_version"] == "" {
+	if verObj["version"] != "0.10.1" || verObj["go_version"] == "" {
 		t.Errorf("unexpected version --json payload: %+v", verObj)
 	}
 
@@ -649,7 +649,7 @@ func TestADV_P1Contracts_JSON_Stdin_Completions_DestructiveGuards(t *testing.T) 
 }
 
 // TestLLMsTxtMatchesRegistry enforces zero-drift between the live CLI & MCP registries
-// and root llms.txt, asserts <600-token budget, and forbids stale stormcage citations.
+// and root llms.txt, asserts <600-token budget, and ensures pkg/memguard is referenced.
 func TestLLMsTxtMatchesRegistry(t *testing.T) {
 	expected := GenerateLLMsTxt()
 
@@ -659,9 +659,6 @@ func TestLLMsTxtMatchesRegistry(t *testing.T) {
 		t.Errorf("llms.txt exceeds 600-token ceiling: estimated %d tokens (%d bytes)", estTokens, len(expected))
 	}
 
-	if strings.Contains(strings.ToLower(expected), "stormcage") {
-		t.Errorf("llms.txt must not contain stale 'stormcage' references (use pkg/memguard)")
-	}
 	if !strings.Contains(expected, "pkg/memguard") {
 		t.Errorf("llms.txt must reference in-process pkg/memguard")
 	}

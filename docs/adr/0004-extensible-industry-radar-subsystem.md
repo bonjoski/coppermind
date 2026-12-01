@@ -24,7 +24,7 @@ We built the **Extensible Industry Radar Subsystem** in Coppermind:
 2. **Out-of-Band Asynchronous Ingestion:**
    - Feeds are synced and embedded in the background outside interactive agent turns (0ms hop tax).
 3. **Cognitive Firewall Quarantine:**
-   - Raw threat intel feeds are sanitized via Stormcage cognitive firewalls to strip embedded prompt injections before vector indexing.
+   - Raw threat intel feeds are sanitized via Coppermind's in-process memory guard (`pkg/memguard`) to strip embedded prompt injections before vector indexing.
 4. **Air-Gapped Capsule Export:**
    - Allows exporting immutable, signed `.capsule` archives for distribution to air-gapped workstations.
 

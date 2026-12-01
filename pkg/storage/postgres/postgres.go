@@ -30,7 +30,7 @@ type PostgresStore struct {
 	preWriteHook func(ctx context.Context, node *brain.MemoryNode) error
 }
 
-// SetPreWriteHook registers a mandatory pre-write integrity validator (e.g. embedded Stormcage)
+// SetPreWriteHook registers a mandatory pre-write integrity validator (e.g. embedded memguard)
 // invoked before persisting any MemoryNode into PostgreSQL.
 func (s *PostgresStore) SetPreWriteHook(fn func(ctx context.Context, node *brain.MemoryNode) error) {
 	s.hookMu.Lock()

@@ -146,7 +146,7 @@ func TestADV_ProjectVaultCrossContaminationIsolation(t *testing.T) {
 
 	// 2. Store technical infrastructure memories strictly in Github vault
 	_, err = brainGithub.Remember(ctx, brain.RememberRequest{
-		SessionID: "spanreed",
+		SessionID: "myproject",
 		Category:  "architecture",
 		Content:   "Airlock enforces Tier 1 kernel sandbox with Landlock and macOS Seatbelt.",
 	})

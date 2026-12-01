@@ -53,12 +53,6 @@ func (p ProvenanceTier) ToTaintLevel() memguard.TaintLevel {
 	}
 }
 
-// ToStormcageTaint is a backwards-compatible alias for ToTaintLevel backed by the
-// built-in in-process memguard taint engine.
-func (p ProvenanceTier) ToStormcageTaint() memguard.TaintLevel {
-	return p.ToTaintLevel()
-}
-
 // MemoryNode represents an atomic unit of episodic or semantic memory.
 type MemoryNode struct {
 	ID         string            `json:"id"`

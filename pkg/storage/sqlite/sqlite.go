@@ -865,7 +865,7 @@ func (s *SQLiteStore) execDelete(nodeID string) error {
 }
 
 // Store queues a node for serialized write without blocking readers.
-// Runs any registered pre-write integrity hook (e.g. embedded Stormcage MemoryValidator)
+// Runs any registered pre-write integrity hook (e.g. embedded memguard MemoryValidator)
 // BEFORE acquiring the single-writer WAL ring channel to eliminate lock contention under N=8 concurrency.
 func (s *SQLiteStore) Store(ctx context.Context, node *brain.MemoryNode) error {
 	if node == nil {

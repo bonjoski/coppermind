@@ -6,7 +6,7 @@ import (
 )
 
 // ValidatedScratchpad wraps any Scratchpad implementation (in-memory or Redis) with an
-// in-process Stormcage-backed MemoryValidator, guaranteeing zero poisoned context enters
+// in-process memguard-backed MemoryValidator, guaranteeing zero poisoned context enters
 // working memory across multi-day autonomous agent sessions.
 type ValidatedScratchpad struct {
 	inner             Scratchpad
@@ -15,7 +15,7 @@ type ValidatedScratchpad struct {
 	defaultProvenance ProvenanceTier
 }
 
-// NewValidatedScratchpad wraps inner with Stormcage semantic taint validation on all Set writes.
+// NewValidatedScratchpad wraps inner with memguard semantic taint validation on all Set writes.
 // If inner is already a *ValidatedScratchpad, it is returned directly to avoid double-wrapping.
 func NewValidatedScratchpad(inner Scratchpad, validator *MemoryValidator, sessionID string, defaultProvenance ProvenanceTier) *ValidatedScratchpad {
 	if existing, ok := inner.(*ValidatedScratchpad); ok {
@@ -46,7 +46,7 @@ func (s *ValidatedScratchpad) Get(ctx context.Context, key string) (string, bool
 	return s.inner.Get(ctx, key)
 }
 
-// Set validates and sanitizes val through the embedded Stormcage engine before writing.
+// Set validates and sanitizes val through the embedded memguard engine before writing.
 func (s *ValidatedScratchpad) Set(ctx context.Context, key string, val string, ttl time.Duration) error {
 	return s.SetWithProvenance(ctx, key, val, ttl, s.defaultProvenance)
 }
@@ -63,7 +63,7 @@ func (s *ValidatedScratchpad) SetWithProvenance(ctx context.Context, key string,
 	return s.inner.Set(ctx, key, verdict.CleanedContent, ttl)
 }
 
-// CompareAndSwap validates newVal through the embedded Stormcage engine before delegating CAS.
+// CompareAndSwap validates newVal through the embedded memguard engine before delegating CAS.
 func (s *ValidatedScratchpad) CompareAndSwap(ctx context.Context, key, expectedVal, newVal string, ttl time.Duration) (bool, error) {
 	verdict, err := s.validator.ValidateScratchpadWrite(ctx, s.defaultSessionID, key, newVal, s.defaultProvenance)
 	if err != nil {

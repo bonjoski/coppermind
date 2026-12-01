@@ -39,7 +39,7 @@ func newTestMCPServer(t *testing.T) (*Server, *brain.Manager, *bytes.Buffer) {
 	return NewServer(mgr, &outBuf), mgr, &outBuf
 }
 
-// assertValidUBMCPv1Error verifies strict conformance with spanreed/docs/schemas/ub-mcp-v1-error.schema.json.
+// assertValidUBMCPv1Error verifies strict conformance with the UB-MCP-v1 error schema.
 func assertValidUBMCPv1Error(t *testing.T, res *ToolCallResult, wantExitCode int) map[string]any {
 	t.Helper()
 	if !res.IsError {

@@ -424,7 +424,7 @@ func mapBoundaryToDomain(raw string) string {
 		return "mcp-tools"
 	case strings.Contains(l, "secret") || strings.Contains(l, "locksmith") || strings.Contains(l, "pii") || strings.Contains(l, "key"):
 		return "secrets"
-	case strings.Contains(l, "rag") || strings.Contains(l, "prompt") || strings.Contains(l, "stormcage") || strings.Contains(l, "llm") || strings.Contains(l, "ai"):
+	case strings.Contains(l, "rag") || strings.Contains(l, "prompt") || strings.Contains(l, "memguard") || strings.Contains(l, "llm") || strings.Contains(l, "ai"):
 		return "ai-app-rag"
 	case strings.Contains(l, "web") || strings.Contains(l, "sql") || strings.Contains(l, "auth") || strings.Contains(l, "argus") || strings.Contains(l, "soulcaster"):
 		return "deterministic-web"

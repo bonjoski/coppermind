@@ -64,12 +64,12 @@ func DefaultStaticModelPath() string {
 // synonym expansion. Terms in the same group share a strong semantic concept axis.
 var semanticConceptGroups = [][]string{
 	{"auth", "authentication", "login", "signin", "oauth", "oidc", "jwt", "dpop", "spiffe", "svid", "identity", "iam", "credential", "session", "token", "rbac", "authz"},
-	{"secret", "secrets", "apikey", "api_key", "password", "passwd", "keychain", "vault", "enclave", "touchid", "tpm", "biometric", "locksmith", "redaction", "shield", "quarantine"},
+	{"secret", "secrets", "apikey", "api_key", "password", "passwd", "keychain", "vault", "enclave", "touchid", "tpm", "biometric", "locksmith", "redaction", "masking", "quarantine"},
 	{"database", "db", "sqlite", "postgres", "postgresql", "pgvector", "sql", "wal", "schema", "migration", "storage", "query", "index", "fts5", "bm25", "vacuum"},
 	{"memory", "memories", "recall", "remember", "retrieval", "search", "vector", "embedding", "embeddings", "semantic", "cosine", "rerank", "mmr", "episodic", "scratchpad", "coppermind"},
 	{"roadmap", "plan", "plans", "rfc", "adr", "architecture", "architectural", "design", "blueprint", "specification", "spec", "decision", "invariant", "invariants", "milestone"},
 	{"security", "vuln", "vulnerability", "cve", "ghsa", "advisory", "exploit", "attack", "stride", "threat", "redteam", "red-team", "audit", "hardening", "sentinel", "firewall"},
-	{"injection", "prompt", "llm01", "owasp", "taint", "sanitizer", "sanitization", "nfkc", "homoglyph", "stormcage", "delimiter", "untrusted", "poisoning", "jailbreak"},
+	{"injection", "prompt", "llm01", "owasp", "taint", "sanitizer", "sanitization", "nfkc", "homoglyph", "memguard", "delimiter", "untrusted", "poisoning", "jailbreak"},
 	{"sandbox", "isolation", "confinement", "seatbelt", "landlock", "seccomp", "microvm", "hypervisor", "libkrun", "airlock", "aegisbox", "airgap", "escape", "symlink", "traversal", "zipslip"},
 	{"supply", "supply-chain", "dependency", "dependencies", "package", "slopsquatting", "typosquat", "quarry", "semver", "argus", "sbom", "cyclonedx", "bomhound", "slsa", "provenance", "soulcaster", "attestation"},
 	{"bug", "bugs", "defect", "regression", "crash", "failure", "deadlock", "race", "timeout", "fix", "patch", "remediation", "dead_end", "postmortem", "troubleshooting"},

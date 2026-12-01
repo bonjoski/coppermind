@@ -289,7 +289,7 @@ func ExportCartridge(ctx context.Context, store storage.CartridgeStore, outPath 
 }
 
 // MergeCartridge verifies tar-slip, size caps (50MB), Merkle root, Ed25519 signature, and
-// Stormcage cognitive/secret quarantine before non-destructively merging records into mgr.
+// in-process memguard cognitive/secret quarantine before non-destructively merging records into mgr.
 func MergeCartridge(ctx context.Context, mgr *brain.Manager, capsulePath string, opts CartridgeMergeOptions) (*CartridgeMergeResult, error) {
 	if mgr == nil {
 		return nil, fmt.Errorf("brain manager is required")

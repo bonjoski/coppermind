@@ -24,7 +24,7 @@ func DistillItem(item RawItem, feed FeedConfig) (*RadarFact, error) {
 	normTitle := sanitizeRunes(item.Title)
 	normBody := sanitizeRunes(item.RawBody)
 
-	// 2. Secret & Credential Quarantine (Stormcage / Locksmith)
+	// 2. Secret & Credential Quarantine (memguard / Locksmith)
 	secBody, err := security.SanitizeMemory(normBody)
 	if err != nil {
 		normBody = "[REDACTED_SECURITY_POLICY_VIOLATION]"

@@ -12,7 +12,7 @@ You want to export just your `fabrial` architectural invariants into a signed ca
 coppermind capsule keygen --out ./keys
 coppermind capsule pack-memories --repo fabrial --tier TIER_1_ARCHITECTURE --key ./keys/ed25519.key --out fabrial-arch.capsule
 
-# 2. Non-destructively merge into another vault (verifies Merkle root, Ed25519 signature, & Stormcage quarantine)
+# 2. Non-destructively merge into another vault (verifies Merkle root, Ed25519 signature, & memguard quarantine)
 coppermind capsule merge --pubkey ./keys/ed25519.pub fabrial-arch.capsule
 
 # 3. Explore your memory vault interactively in the terminal (4 tabs: Search, Graph, Inbox/Obs, Health)
@@ -25,5 +25,5 @@ coppermind ui --allow-curate
 ```
 
 ## Security Guarantees
-- **Anti-Zip-Bomb & Tar-Slip Defense:** `capsule merge` enforces a `50 MiB` decompressed cap, `tar.TypeReg`-only entries, Merkle root checks, and Stormcage secret/prompt-injection quarantine on every record.
+- **Anti-Zip-Bomb & Tar-Slip Defense:** `capsule merge` enforces a `50 MiB` decompressed cap, `tar.TypeReg`-only entries, Merkle root checks, and in-process `pkg/memguard` secret/prompt-injection quarantine on every record.
 - **Anti-DNS-Rebinding Localhost UI:** `coppermind ui` refuses non-loopback addresses fail-closed, binds to `127.0.0.1:0`, validates `Host: ^127\.0\.0\.1:\d+$`, requires a 256-bit CSPRNG token exchanged for an `HttpOnly; SameSite=Strict` cookie, sets strict CSP (`default-src 'self'`), and requires `X-Coppermind-CSRF` for `--allow-curate` mutations.

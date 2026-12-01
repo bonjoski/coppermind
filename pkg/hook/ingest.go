@@ -108,7 +108,7 @@ type IngestCommitResult struct {
 
 // IngestCommit captures HEAD commit metadata and bounded diff hunks via direct exec.Command
 // (zero shell variable interpolation, immune to commit-message shell injection), verifies diff
-// integrity via Stormcage, persists the episodic commit memory + graph edges, and enqueues
+// integrity via pkg/memguard, persists the episodic commit memory + graph edges, and enqueues
 // zero-key pending lens review tickets when configured sink pre-filters match.
 func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lensCfg *lenses.LensesConfig) (*IngestCommitResult, error) {
 	if mgr == nil {
@@ -153,7 +153,7 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 		isSigned = true
 	}
 
-	// 1. Stormcage embedded episodic diff integrity gate (v0.6.0 RFC-2026-11-24-54 invariant)
+	// 1. Embedded memguard episodic diff integrity gate (v0.6.0 RFC-2026-11-24-54 invariant)
 	if diffPatch != "" {
 		if _, valErr := mgr.Validator().VerifyGitDiff(ctx, repoName, diffPatch, commitAuthor, isSigned, repoName, commitSHA); valErr != nil {
 			return &IngestCommitResult{

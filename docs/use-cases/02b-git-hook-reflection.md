@@ -91,7 +91,7 @@ Outputs hook installation path, last execution timestamp, and total diffs proces
 ## 7. Security Invariants & Blast Radius
 
 - **Zero-Block Shell:** The hook runs as a detached background job (`nohup` / `&`); a slow reflection never delays git operations.
-- **Secret Scrubbing:** All diffs are filtered through Shield's redaction patterns before memory ingestion.
+- **Secret Scrubbing:** All diffs are filtered through Coppermind's built-in secret redaction patterns before memory ingestion.
 
 ---
 

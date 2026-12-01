@@ -54,9 +54,9 @@ func makeSampleCard(id string) capsule.MentorCard {
 		Triggers:        []string{"rag", "prompt", "retrieval"},
 		Title:           "Prompt & Untrusted Data Separation",
 		DeterministicEq: "SQLi parameterization for LLM prompts.",
-		SecureDefault:   "Wrap untrusted user inputs and RAG chunks inside explicit <untrusted_context> delimiters via stormcage.",
+		SecureDefault:   "Wrap untrusted user inputs and RAG chunks inside explicit <untrusted_context> delimiters with a data-only instruction.",
 		WhyOneLiner:     "Untrusted documents concatenated into prompts can hijack the model into leaking data or invoking tools.",
-		CodeSnippet:     "fenced := stormcage.Fence(\"untrusted_context\", chunk)",
+		CodeSnippet:     "fenced := fenceUntrusted(\"untrusted_context\", chunk)",
 		KataRef:         "kata-03-rag-injection",
 		CWEOrOWASP:      "OWASP-LLM01",
 	}

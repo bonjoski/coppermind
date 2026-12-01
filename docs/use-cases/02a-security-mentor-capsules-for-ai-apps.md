@@ -35,7 +35,7 @@ coppermind recall --lens mentor --sdk openai,pgvector "store customer docs for v
 Example output:
 ```text
 [ai-rag-01-prompt-data-fence | TIER_2_MENTOR_CAPSULE | ai-app-and-rag-safety@1.0.0#...]
-Default: Wrap untrusted user inputs and RAG chunks inside explicit <untrusted_context> delimiters via stormcage with a strict data-only instruction.
+Default: Wrap untrusted user inputs and RAG chunks inside explicit <untrusted_context> delimiters with a strict data-only instruction.
 Why: Untrusted tickets, web pages, or PDFs concatenated into prompts can hijack the model into leaking data or invoking tools.
 Analogy: SQLi parameterization: never concatenate untrusted text directly into executable instructions.
 Kata: `aegisbox learn kata-03-rag-injection`

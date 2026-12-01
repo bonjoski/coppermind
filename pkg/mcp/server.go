@@ -331,7 +331,7 @@ func registeredToolDefs() []ToolDef {
 		},
 		{
 			Name:        "coppermind_lens_submit",
-			Description: "Validate a single-use HMAC-SHA256 eval_token and ingest host-evaluated JSON findings through deterministic NFKC/Stormcage quarantine, EnforcePoCGate, SHA-256 deduplication, TIER_3_DERIVED persistence, and optional BLPR-v1 receipt emission.",
+			Description: "Validate a single-use HMAC-SHA256 eval_token and ingest host-evaluated JSON findings through deterministic NFKC/memguard quarantine, EnforcePoCGate, SHA-256 deduplication, TIER_3_DERIVED persistence, and optional BLPR-v1 receipt emission.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -1274,7 +1274,7 @@ func (s *Server) handlePromptsGet(ctx context.Context, msg *JSONRPCMessage) *JSO
 				"1. Call MCP tool `coppermind_lens_prepare` with {%s} plus either `content` (the code/diff under review) or `target_id`.\n"+
 				"2. If `skipped` is true, report that the zero-cost pre-filter found no sensitive sinks and stop.\n"+
 				"3. Otherwise evaluate the fenced `<untrusted_artifact>` strictly according to `system_prompt` and `user_prompt`, outputting valid JSON matching `output_schema`.\n"+
-				"4. Submit the JSON findings and `eval_token` to `coppermind_lens_submit` so Coppermind enforces NFKC/Stormcage quarantine, PoC gating, SHA-256 deduplication, and TIER_3_DERIVED storage.",
+				"4. Submit the JSON findings and `eval_token` to `coppermind_lens_submit` so Coppermind enforces NFKC/memguard quarantine, PoC gating, SHA-256 deduplication, and TIER_3_DERIVED storage.",
 			matched.Def.Name, matched.Focus, strings.Join(argHints, ", "),
 		)
 	}

@@ -207,7 +207,7 @@ func TestAdversarial_IngestCommitBlocksAmbientScopeEscalationAndIsolatesUnscoped
 	if !IsEphemeralTempRepo("/tmp/fixture-repo") {
 		t.Fatalf("expected IsEphemeralTempRepo(/tmp/fixture-repo) == true")
 	}
-	if IsEphemeralTempRepo("/Users/example/code/spanreed") {
+	if IsEphemeralTempRepo("/Users/example/code/coppermind") {
 		t.Fatalf("false positive: IsEphemeralTempRepo flagged normal workspace path")
 	}
 }
