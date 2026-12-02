@@ -125,3 +125,39 @@ func (s *SQLiteStore) ResolvePendingTicketsByMemory(ctx context.Context, lensNam
 		return err
 	})
 }
+
+// PrunePendingTickets counts (when dryRun=true) or bulk-dismisses matching pending inbox tickets
+// in a single atomic SQLite transaction (avoiding O(N) write txns and 100-row pagination caps).
+func (s *SQLiteStore) PrunePendingTickets(ctx context.Context, lensName string, olderThan *time.Time, dryRun bool) (int, error) {
+	where := "WHERE status = 'pending'"
+	var filterArgs []any
+	if lensName != "" && lensName != "all" {
+		where += " AND lens_name = ?"
+		filterArgs = append(filterArgs, lensName)
+	}
+	if olderThan != nil {
+		where += " AND created_at < ?"
+		filterArgs = append(filterArgs, olderThan.UnixNano())
+	}
+
+	if dryRun {
+		var count int
+		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pending_lens_tickets "+where, filterArgs...).Scan(&count); err != nil {
+			return 0, err
+		}
+		return count, nil
+	}
+
+	var affected int64
+	nowNano := time.Now().UnixNano()
+	err := s.RunWriteTx(ctx, func(tx *sql.Tx) error {
+		args := append([]any{nowNano}, filterArgs...)
+		res, execErr := tx.Exec("UPDATE pending_lens_tickets SET status = 'dismissed', resolved_at = ? "+where, args...)
+		if execErr != nil {
+			return execErr
+		}
+		affected, _ = res.RowsAffected()
+		return nil
+	})
+	return int(affected), err
+}

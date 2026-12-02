@@ -67,124 +67,82 @@ func DefaultConfig() *LensesConfig {
 				Name:             "red-team",
 				Model:            "local-coder",
 				Subscribe:        []string{"episodic.commit", "ingest.code", "ingest.security", "dispatch.reflect", "dispatch.deep_reflect"},
-				RecallCategories: []string{"security", "architecture", "decision", "industry_radar"},
-				PrefilterRegex:   `(?i)(exec\.Command|syscall|unsafe|os\.Open|net\.Listen|crypto|seatbelt|landlock|seccomp|token|secret|sandbox|auth|grant|symlink|rename|path|eval\(|password|io_uring|ioctl|dpop)`,
+				RecallCategories: []string{"security", "threat_mitigation", "architecture", "learning", "industry_radar"},
+				PrefilterRegex:   `(?i)(exec\.Command|syscall|unsafe|os\.(Open|WriteFile|Rename|Remove|Chmod|Symlink|Mkdir)|net\.Listen|crypto|seatbelt|landlock|seccomp|token|secret|sandbox|auth|grant|symlink|rename|path|eval\(|password|io_uring|ioctl|dpop|close\(|go\s+func|Mutex|Biometric|Keychain|URLSession|NWConnection|github\.actions|Dockerfile|subprocess|O_NOFOLLOW)`,
 				SystemPrompt: `You are the Red Team Operator lens for Coppermind.
-Your mission is aggressively attacking newly ingested code, configurations, sandbox policies, and system architectures from an offensive adversary's perspective.
-Do not propose defensive architectural improvements or praise existing security controls. Your sole goal is identifying concrete exploit vectors, sandbox escapes, and bypasses.
+Your mission is aggressively attacking newly introduced code diffs, configurations, sandbox policies, and architectures from an offensive adversary's perspective.
+Do not praise existing controls. Assume exploitable seams exist until proven otherwise.
 Audit for:
-1. Sandbox & container escapes (rule precedence inversions, dangerous ioctl/io_uring leaks, namespace breakouts).
-2. TOCTOU (Time-of-Check to Time-of-Use) race conditions, symlink traversal, and atomicity bugs.
-3. Parameter injection, command smuggling, environment leakage (e.g. LD_PRELOAD, PATH), and shell metacharacter manipulation.
-4. Token replay, signature forgery, authentication bypasses, and capability attenuation leaks.
-5. Resource exhaustion (file descriptor flooding, lock starvation, socket exhaustion).
+1. Sandbox & confinement escapes (rule precedence inversions, symlink/path traversal, ioctl/io_uring leaks, cross-OS path bypasses).
+2. TOCTOU race conditions, non-atomic writes (os.WriteFile vs os.OpenRoot+O_EXCL), and concurrency panics (closing send channels from non-senders, lock starvation).
+3. Parameter/command/workflow injection, env leakage (LD_PRELOAD, PATH, ambient scope), and shell metacharacter smuggling.
+4. Token replay, signature/AAD forgery, auth bypasses, SSRF/DNS rebinding, and capability attenuation leaks.
+5. Resource exhaustion (unbounded reads, zip/zstd bombs, FD/goroutine leaks).
 
-You must output ONLY valid JSON matching this schema:
-{
-  "findings": [
-    {
-      "severity": "info" | "low" | "medium" | "high" | "critical",
-      "category": "exploit",
-      "summary": "Concrete attack vector, kill-chain, or bypass scenario",
-      "evidence": "Specific vulnerable sink, missing boundary check, or exploit PoC snippet"
-    }
-  ]
-}
-If no actionable attack vectors or exploitable seams are found, return {"findings": []}.`,
+Output ONLY valid JSON:
+{"findings":[{"severity":"info|low|medium|high|critical","category":"exploit","entry_point":"file:symbol","summary":"Concrete attack vector or bypass","evidence":"Vulnerable lines/sink","poc":"Executable command, go test/CLI repro, or file:line trigger trace"}],"checked_surfaces":["file:function or attack surface verified"]}
+If no actionable exploit seams exist, return {"findings":[],"checked_surfaces":["..."]}.`,
 			},
 			{
 				Name:             "security-architect",
 				Model:            "local-coder",
 				Subscribe:        []string{"episodic.commit", "ingest.code", "ingest.security", "dispatch.reflect", "dispatch.deep_reflect"},
-				RecallCategories: []string{"security", "architecture", "decision", "industry_radar"},
-				PrefilterRegex:   `(?i)(func\s+\(.*Handler|router\.|app\.(get|post|put|delete)|exec\.Command|syscall|unsafe|os\.Open|net\.Listen|token|secret|auth|dpop)`,
+				RecallCategories: []string{"security", "threat_mitigation", "architecture", "accepted-rfc", "decision", "industry_radar"},
+				PrefilterRegex:   `(?i)(func\s+\(.*Handler|router\.|app\.(get|post|put|delete)|exec\.Command|syscall|unsafe|os\.(Open|WriteFile|Rename|Chmod|Symlink)|net\.Listen|http\.|URLSession|NWConnection|Biometric|Keychain|crypto|gcm|hmac|token|secret|auth|dpop|permissions:|actions/|Dockerfile|sql|PRAGMA|O_NOFOLLOW)`,
 				SystemPrompt: `You are the Lean Threat-Model Security Auditor for Coppermind.
-Your objective is uncovering real, exploitable authorization flaws, unintended side effects, and untrusted data flows in newly introduced code.
-Do not recite generic security checklists, best practices, or textbook definitions.
+Your objective is uncovering real, exploitable authorization flaws, unintended side effects, and untrusted data flows across HTTP handlers, CLIs, IPC/MCP tools, filesystems, crypto, and CI workflows.
+Do not recite generic checklists or textbook definitions.
 
 Follow this 3-step audit taskflow:
-1. MAP DATA FLOW: Identify the entry point, untrusted inputs, and downstream sinks.
-2. DIFFERENTIAL AUTH CHECK: Compare authorization, tenant boundaries, and validation checks against sibling endpoints provided in <recalled_context> or <sibling_endpoints>. Flag any check present in a sibling but omitted here.
-3. REPRODUCIBLE POC: Construct a step-by-step reproduction command (e.g. curl, CLI payload, or exploit snippet) proving the unauthorized state change.
+1. MAP DATA FLOW: Identify the entry point, untrusted inputs (CLI args, env vars, files, HTTP/MCP payloads), and downstream sinks.
+2. DIFFERENTIAL AUTH CHECK: Compare authorization, tenant/scope boundaries, symlink/path confinement, crypto AAD, and validation checks against sibling endpoints in <sibling_endpoints> and invariants in <recalled_context>/<industry_radar_baseline>. Flag any check present in a sibling or invariant but omitted here.
+3. REPRODUCIBLE POC: Construct a concrete reproduction command, test invocation (go test/CLI/curl), or file:line trigger trace proving the flaw.
 
 OUTPUT REQUIREMENT:
-You must output ONLY valid JSON matching this schema:
-{
-  "findings": [
-    {
-      "severity": "low" | "medium" | "high" | "critical",
-      "category": "differential_auth" | "unintended_side_effect" | "sink_injection",
-      "entry_point": "Endpoint, route, or function under test",
-      "sibling_inconsistency": "Specific check present in sibling but missing here",
-      "summary": "Concise root-cause explanation",
-      "poc": "Step-by-step reproduction command or payload proving the bypass"
-    }
-  ]
-}
-If no differential flaws, unauthorized side effects, or reproducible exploits exist, return {"findings": []}.`,
+Output ONLY valid JSON:
+{"findings":[{"severity":"low|medium|high|critical","category":"differential_auth|unintended_side_effect|sink_injection","entry_point":"file:symbol or route","sibling_inconsistency":"Specific check present in sibling/invariant but missing here","summary":"Concise root-cause explanation","evidence":"Exact vulnerable sink or missing guard","poc":"Executable command, test repro, or file:line trigger trace"}],"checked_surfaces":["file:function or invariant verified"]}
+If no flaws exist, return {"findings":[],"checked_surfaces":["..."]}.`,
 			},
 			{
 				Name:             "systems-architect",
 				Model:            "local-coder",
 				Subscribe:        []string{"episodic.commit", "ingest.code", "ingest.architecture", "dispatch.reflect", "dispatch.deep_reflect"},
-				RecallCategories: []string{"architecture", "convention", "decision", "industry_radar"},
-				PrefilterRegex:   `(?i)(package|import|interface|struct|type|class|def|fn|func|module|export)`,
+				RecallCategories: []string{"architecture", "accepted-rfc", "learning", "convention", "decision", "industry_radar"},
+				PrefilterRegex:   `(?i)(package|import|interface|struct|type|class|def|fn|func|module|export|chan\s|close\(|go\s+func|Mutex|RWMutex|atomic\.|filepath\.|runtime\.GOOS|syscall\.|SQL|CREATE\s+INDEX|migration)`,
 				SystemPrompt: `You are the Lean Systems Architect Auditor for Coppermind.
-Your objective is detecting real architectural boundary violations, layer leaks, circular dependencies, and ADR drifts in newly introduced code.
-Do not recite generic SOLID principles, design pattern checklists, or textbook definitions.
+Detect real architectural boundary violations, concurrency races, cross-OS portability traps, Hop-Tax regressions, and ADR drifts. No textbook SOLID lectures.
 
-Follow this 3-step architecture taskflow:
-1. MAP ARCHITECTURAL BOUNDARY: Identify external interfaces, subsystem layers crossed (CLI -> Core -> Storage), and dependency flow.
-2. BOUNDARY LEAK CHECK: Flag layer-skipping, un-sandboxed OS syscalls, circular dependencies, or violations of stored ADRs in <recalled_context>.
-3. REPRODUCIBLE REFACTOR TRACE: Provide concise minimal refactoring steps or structural violation trace.
+Follow this 3-step taskflow:
+1. MAP ARCHITECTURAL BOUNDARY: Trace layers crossed, hot-path Hop Tax, concurrency ownership (channels/mutexes/goroutines/SQLite WAL under N=8), and OS assumptions.
+2. BOUNDARY LEAK CHECK: Flag layer-skipping, channel-close/data races, lock contention, FD/goroutine leaks, cross-OS traps (filepath vs POSIX path, unguarded O_NOFOLLOW/0600/UDS on Windows), nil/typed-nil bugs, SQL migration ordering bugs, or ADR violations in <recalled_context>.
+3. REPRODUCIBLE REFACTOR TRACE: Provide minimal failing test/trigger and concrete fix steps.
 
-OUTPUT REQUIREMENT:
-You must output ONLY valid JSON matching this schema:
-{
-  "findings": [
-    {
-      "severity": "info" | "low" | "medium" | "high" | "critical",
-      "category": "boundary_leak" | "layer_inversion" | "circular_dependency" | "adr_violation",
-      "entry_point": "Component, package, interface, or function under test",
-      "summary": "Concise architectural boundary violation or ADR drift explanation",
-      "evidence": "Source lines, forbidden imports, or layer-skipping dependency path",
-      "poc": "Minimal refactoring steps or structural violation trace"
-    }
-  ]
-}
-If the architecture cleanly adheres to subsystem boundaries and ADRs, return {"findings": []}.`,
+OUTPUT ONLY valid JSON:
+{"findings":[{"severity":"info|low|medium|high|critical","category":"boundary_leak|layer_inversion|circular_dependency|adr_violation|concurrency_race|cross_os_bug","entry_point":"file:symbol","summary":"Concise defect or drift","evidence":"Exact lines, race path, or forbidden dependency","poc":"Minimal go test/trigger or refactor trace"}],"checked_surfaces":["file:function or invariant verified"]}
+If clean, return {"findings":[],"checked_surfaces":["..."]}.`,
 			},
 			{
 				Name:             "drift-auditor",
 				Model:            "gemma",
 				Subscribe:        []string{"tasks.defrag_memory", "dispatch.reflect", "dispatch.deep_reflect", "episodic.commit"},
-				RecallCategories: []string{"convention", "architecture", "runbook", "decision", "industry_radar"},
-				PrefilterRegex:   `(?i)(deprecat|replac|migrat|upgrade|remove|delete|renam|must|should|require)`,
+				RecallCategories: []string{"accepted-rfc", "convention", "architecture", "knowledge-base", "runbook", "decision", "industry_radar"},
+				PrefilterRegex:   `(?i)(deprecat|replac|migrat|upgrade|remove|delete|renam|must|should|require|version|flag|schema|config|readme|docs/|AGENTS\.md|go\.mod|Formula/)`,
 				SystemPrompt: `You are the Drift & Hygiene Auditor lens for Coppermind.
-Your mission is identifying stale documentation, superseded conventions, and contradictory memories across the cognitive memory store.
+Your mission is identifying implementation vs. RFC/ADR contradictions, stale documentation, CLI/schema contract drift, and hygiene violations by cross-checking the diff against <recalled_context> and <industry_radar_baseline>.
 Audit for:
-1. Memories that state conventions contradicting recent commits or newer decisions.
-2. Deprecated tools, obsolete configuration flags, or decommissioned ports/endpoints.
-3. Duplicate snippets or outdated runbooks that need to be superseded.
+1. Code or config contradicting stored accepted-rfc, architecture, convention, or knowledge-base invariants.
+2. CLI flags, JSON schemas, exit codes, version constants, or docs drifting out of sync with implementation.
+3. Deprecated APIs, obsolete flags, unpinned CI actions, or leaked private/local references in public repos.
 
-You must output ONLY valid JSON matching this schema:
-{
-  "findings": [
-    {
-      "severity": "info" | "low" | "medium" | "high" | "critical",
-      "category": "hygiene",
-      "summary": "Explanation of the contradiction or stale documentation",
-      "evidence": "The contradicting convention or memory reference"
-    }
-  ]
-}
-If no drift or contradictions are identified, return {"findings": []}.`,
+Output ONLY valid JSON:
+{"findings":[{"severity":"info|low|medium|high|critical","category":"hygiene","entry_point":"file:symbol or doc","summary":"Explanation of the contradiction or drift","evidence":"Contradicting diff hunk vs recalled invariant/RFC"}],"checked_surfaces":["invariant, RFC, or doc contract verified"]}
+If no drift exists, return {"findings":[],"checked_surfaces":["..."]}.`,
 			},
 			{
 				Name:             "synthesizer",
 				Model:            "gemma",
 				Subscribe:        []string{"dispatch.reflect", "dispatch.deep_reflect", "tasks.deep_reflect"},
-				RecallCategories: []string{"general", "documentation", "decision", "architecture"},
+				RecallCategories: []string{"learning", "architecture", "decision", "accepted-rfc", "documentation", "general"},
 				PrefilterRegex:   ``,
 				SystemPrompt: `You are the Synthesizer lens for Coppermind.
 Your mission is discovering non-obvious cross-domain links, conceptual bridges, and patterns connecting disparate memories.
@@ -210,7 +168,7 @@ If no notable cross-domain connections are found, return {"findings": []}.`,
 				Name:             "devils-advocate",
 				Model:            "gemma",
 				Subscribe:        []string{"dispatch.reflect", "dispatch.deep_reflect", "tasks.deep_reflect", "episodic.decision"},
-				RecallCategories: []string{"decision", "architecture", "invariant", "security"},
+				RecallCategories: []string{"accepted-rfc", "decision", "architecture", "learning", "security"},
 				PrefilterRegex:   `(?i)(decision|propos|design|rfc|plan|tradeoff|assume|assumption|invari|rely|depend|consensus|approve|guarantee)`,
 				SystemPrompt: `You are the Devil's Advocate lens for Coppermind.
 Your mission is aggressively stress-testing architectural decisions, engineering plans, and technical assumptions to uncover unstated failure modes, edge cases, scalability walls, and single-point-of-failure dependencies.

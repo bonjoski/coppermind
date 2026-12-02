@@ -51,7 +51,7 @@ var cliCommands = []CommandSpec{
 	{Name: "ingest-tinmind", Aliases: []string{"ingest-flightdeck"}, Tier: "Knowledge Flow & Ingestion", Summary: "Ingest Tinmind .jsonl/.jsonl.zst traces (64 MiB cap, TAINT_EXTERNAL_USER)", AgentSafe: true},
 	{Name: "graph", Tier: "Knowledge Flow & Ingestion", Summary: "Inspect 1-2 hop knowledge graph edges and file impact (neighbors, impact)", AgentSafe: true, SubActions: []string{"neighbors", "impact"}},
 	{Name: "hook", Tier: "Knowledge Flow & Ingestion", Summary: "Manage Git episodic capture & pkg/memguard diff hooks", AgentSafe: true, SubActions: []string{"install", "uninstall", "status", "check", "verify-diff", "ingest-commit"}},
-	{Name: "inbox", Tier: "Knowledge Flow & Ingestion", Summary: "Inspect or dismiss zero-API-key pending commit lens review tickets", AgentSafe: true, SubActions: []string{"list", "dismiss"}},
+	{Name: "inbox", Tier: "Knowledge Flow & Ingestion", Summary: "Inspect, dismiss, or prune zero-API-key pending commit lens review tickets", AgentSafe: true, SubActions: []string{"list", "dismiss", "prune"}},
 	{Name: "observations", Aliases: []string{"obs"}, Tier: "Knowledge Flow & Ingestion", Summary: "List, filter, and resolve memory lens observations", AgentSafe: true},
 	{Name: "proposals", Aliases: []string{"proposal"}, Tier: "Knowledge Flow & Ingestion", Summary: "Review, approve, or reject quarantined memory proposals", AgentSafe: true, SubActions: []string{"list", "approve", "reject"}},
 	{Name: "consolidate", Tier: "Knowledge Flow & Ingestion", Summary: "Prepare or submit sleep-cycle episodic memory consolidation bundles", AgentSafe: true, SubActions: []string{"prepare", "submit"}},

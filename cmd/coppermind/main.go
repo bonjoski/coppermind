@@ -771,25 +771,25 @@ func runRecall(args []string) {
 		items := make([]map[string]any, 0, len(results))
 		for _, r := range results {
 			entry := map[string]any{
-				"id":               r.Node.ID,
-				"score":            r.Score,
-				"category":         r.Node.Category,
-				"authority_tier":   r.Node.AuthorityTier,
-				"scope":            r.Node.Scope,
-				"session_id":       r.Node.SessionID,
-				"provenance":       r.Node.Provenance,
-				"content":          r.Node.Content,
-				"created_at":       r.Node.CreatedAt,
-				"graph_links":      r.GraphLinks,
-				"observations":     r.Observations,
+				"id":             r.Node.ID,
+				"score":          r.Score,
+				"category":       r.Node.Category,
+				"authority_tier": r.Node.AuthorityTier,
+				"scope":          r.Node.Scope,
+				"session_id":     r.Node.SessionID,
+				"provenance":     r.Node.Provenance,
+				"content":        r.Node.Content,
+				"created_at":     r.Node.CreatedAt,
+				"graph_links":    r.GraphLinks,
+				"observations":   r.Observations,
 			}
 			if *showWhy || *explain {
 				entry["why"] = map[string]any{
-					"scope_mode":       modeStr,
-					"matched_scope":    r.Node.Scope,
-					"provenance_tier":  r.Node.Provenance,
-					"authority_tier":   r.Node.AuthorityTier,
-					"score_breakdown":  r.Breakdown,
+					"scope_mode":      modeStr,
+					"matched_scope":   r.Node.Scope,
+					"provenance_tier": r.Node.Provenance,
+					"authority_tier":  r.Node.AuthorityTier,
+					"score_breakdown": r.Breakdown,
 				}
 			}
 			items = append(items, entry)
@@ -1852,6 +1852,7 @@ func runObservations(args []string) {
 	dataDir := fs.String("data-dir", "", "Data directory for database files")
 	projectFlag := fs.String("project", "", "Target project vault (e.g. github, personal, work)")
 	session := fs.String("session", "", "Filter by session or worktree")
+	scopeFlag := fs.String("scope", "", "Filter by hierarchical scope (subtree match)")
 	lens := fs.String("lens", "", "Filter by source lens (e.g. red-team, security-architect, devils-advocate)")
 	status := fs.String("status", "open", "Filter by status: open, resolved, or all")
 	minSev := fs.String("min-severity", "", "Minimum severity filter: info, low, medium, high, critical")
@@ -1860,7 +1861,7 @@ func runObservations(args []string) {
 	asJSON := fs.Bool("json", false, "Emit observations as JSON")
 	quiet := fs.Bool("quiet", false, "Emit observation IDs only")
 	fs.BoolVar(quiet, "q", false, "Emit observation IDs only (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind observations [--status open] [--min-severity high] [--resolve <id>] [--json] [-q]\n\nList, filter, and resolve memory lens observations (alias: obs).")
+	parseFlagsOrExit(fs, args, "Usage: coppermind observations [--scope <scope>] [--status open] [--min-severity high] [--resolve <id>] [--json] [-q]\n\nList, filter, and resolve memory lens observations (alias: obs).")
 
 	mgr, activeProj, err := initManager(*dataDir, *projectFlag)
 	if err != nil {
@@ -1889,7 +1890,16 @@ func runObservations(args []string) {
 		filterStatus = ""
 	}
 
-	obs, err := mgr.ListObservations(ctx, *session, *lens, filterStatus, *minSev, *limit)
+	var obs []*brain.MemoryNode
+	if strings.TrimSpace(*scopeFlag) != "" {
+		if scopedStore, ok := mgr.Store().(storage.ScopedObservationStore); ok {
+			obs, err = scopedStore.ListObservationsScoped(ctx, *session, *scopeFlag, *lens, filterStatus, *minSev, *limit)
+		} else {
+			obs, err = mgr.ListObservations(ctx, *session, *lens, filterStatus, *minSev, *limit)
+		}
+	} else {
+		obs, err = mgr.ListObservations(ctx, *session, *lens, filterStatus, *minSev, *limit)
+	}
 	if err != nil {
 		exitForError(err, "", *asJSON)
 	}

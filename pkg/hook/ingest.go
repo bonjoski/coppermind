@@ -91,7 +91,7 @@ func resolveHookScope(repoRoot, repoName string) (string, error) {
 	return norm, nil
 }
 
-const maxCommitDiffBytes = 4096
+const maxCommitDiffBytes = 12288
 
 // IngestCommitResult summarizes a compiled, shell-free git commit ingestion run.
 type IngestCommitResult struct {
@@ -129,6 +129,7 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 	commitSHA = strings.TrimSpace(commitSHA)
 
 	commitMsg, _ := runGit(ctx, repoRoot, "log", "-1", "--pretty=%s", commitSHA)
+	commitTrailers, _ := runGit(ctx, repoRoot, "log", "-1", "--pretty=%(trailers:key=Coppermind-Lenses,valueonly)", commitSHA)
 	commitAuthor, _ := runGit(ctx, repoRoot, "log", "-1", "--pretty=%an", commitSHA)
 	sigValid, _ := runGit(ctx, repoRoot, "log", "-1", "--pretty=%G?", commitSHA)
 	branchName, _ := runGit(ctx, repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
@@ -151,6 +152,10 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 		authorRole = "architect"
 		prov = brain.ProvenanceLocalWorkspace
 		isSigned = true
+	}
+	var preAuditedLenses map[string]bool
+	if isSigned {
+		preAuditedLenses = parsePreAuditedLenses(commitTrailers)
 	}
 
 	// 1. Embedded memguard episodic diff integrity gate (v0.6.0 RFC-2026-11-24-54 invariant)
@@ -239,6 +244,10 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 			if lc.PrefilterRegex == "" {
 				continue
 			}
+			// Skip enqueuing duplicate post-commit ticket if this lens already passed pre-commit (non-degraded).
+			if preAuditedLenses[strings.ToLower(lc.Name)] {
+				continue
+			}
 			summary := fmt.Sprintf("Commit %.8s (%s): %s", commitSHA, branchName, commitMsg)
 			if len(summary) > 180 {
 				summary = summary[:177] + "..."
@@ -261,6 +270,25 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 	}
 
 	return res, nil
+}
+
+var rePreAuditedLens = regexp.MustCompile(`(?i)\b(security-architect|systems-architect|drift-auditor|red-team|devils-advocate|synthesizer)\s*=\s*\d+\b`)
+
+// parsePreAuditedLenses extracts lens names that already passed pre-commit auditing from
+// `Coppermind-Lenses:` Git commit trailers. Degraded-manual trailers are NOT treated as
+// pre-audited so post-commit inbox follow-up still queues catch-up tickets.
+func parsePreAuditedLenses(trailerText string) map[string]bool {
+	out := make(map[string]bool)
+	lower := strings.ToLower(trailerText)
+	if strings.TrimSpace(lower) == "" || strings.Contains(lower, "degraded-manual") {
+		return out
+	}
+	for _, m := range rePreAuditedLens.FindAllStringSubmatch(lower, -1) {
+		if len(m) >= 2 {
+			out[m[1]] = true
+		}
+	}
+	return out
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {

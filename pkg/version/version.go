@@ -6,7 +6,7 @@ import "fmt"
 
 var (
 	// Version is the current semantic version of Coppermind.
-	Version = "0.10.1"
+	Version = "0.11.0"
 
 	// SchemaVersion is the current SQLite vault schema version (PRAGMA user_version).
 	SchemaVersion = 10

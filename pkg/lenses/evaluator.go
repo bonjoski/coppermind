@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
@@ -14,10 +15,17 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+var (
+	reFileLineRef = regexp.MustCompile(`[A-Za-z0-9_./-]+\.(?:go|py|rs|kt|swift|ts|js|sh|yaml|yml|json|sql|rb|c|h):\d+`)
+	reCLIFlag     = regexp.MustCompile(`\s--[a-zA-Z0-9][a-zA-Z0-9_-]*`)
+)
+
 // EnforcePoCGate ensures findings have actionable, reproducible proof before alerting.
 // Returns true for info or low severity findings.
 // For medium, high, critical, requires a non-empty, actionable PoC (>= 15 characters,
-// not placeholder/todo/na, containing executable structures such as curl, http, {}, (), $).
+// not placeholder/todo/na, containing executable structures such as curl, http, {}, (), $,
+// test/CLI invocations like go test / pytest / swift test / ln -s / GOOS= / --flags,
+// or a concrete file:line trigger trace >= 30 chars).
 // If a medium/high/critical finding fails the PoC gate, demotes severity to info,
 // sets UnverifiedPoC = true, and returns false.
 func EnforcePoCGate(f *Finding) bool {
@@ -44,13 +52,26 @@ func EnforcePoCGate(f *Finding) bool {
 		return false
 	}
 
-	// Must contain a verifiable command or payload structure
+	// Must contain a verifiable command, test invocation, payload structure, or concrete file:line trace.
 	hasExecutableStructure := strings.Contains(lower, "curl") ||
 		strings.Contains(lower, "http") ||
 		strings.Contains(cleanPoC, "{") ||
 		strings.Contains(cleanPoC, "()") ||
 		(strings.Contains(cleanPoC, "(") && strings.Contains(cleanPoC, ")")) ||
-		strings.Contains(cleanPoC, "$")
+		strings.Contains(cleanPoC, "$") ||
+		strings.Contains(lower, "go test") ||
+		strings.Contains(lower, "pytest") ||
+		strings.Contains(lower, "swift test") ||
+		strings.Contains(lower, "cargo test") ||
+		strings.Contains(lower, "gradlew") ||
+		strings.Contains(lower, "func test") ||
+		strings.Contains(lower, "ln -s") ||
+		strings.Contains(lower, "chmod ") ||
+		strings.Contains(lower, "goos=") ||
+		strings.Contains(cleanPoC, "&&") ||
+		strings.Contains(cleanPoC, " | ") ||
+		reCLIFlag.MatchString(cleanPoC) ||
+		(len(cleanPoC) >= 30 && reFileLineRef.MatchString(cleanPoC))
 
 	if !hasExecutableStructure {
 		f.Severity = "info"
@@ -106,10 +127,13 @@ func EvaluateCandidate(ctx context.Context, lens *LensConfig, candidate *brain.M
 		return nil, err
 	}
 
-	// For security-architect lens, enforce PoC gate across all findings
-	if lens != nil && lens.Name == "security-architect" {
-		for i := range modelResp.Findings {
-			EnforcePoCGate(&modelResp.Findings[i])
+	// For security-architect and red-team lenses, enforce PoC gate across all findings
+	if lens != nil {
+		normName := strings.ToLower(strings.TrimSpace(lens.Name))
+		if normName == "security-architect" || normName == "red-team" {
+			for i := range modelResp.Findings {
+				EnforcePoCGate(&modelResp.Findings[i])
+			}
 		}
 	}
 
@@ -188,7 +212,24 @@ func parseAndSanitizeResponse(content string) (*ModelResponse, error) {
 		}
 	}
 
-	return &ModelResponse{Findings: sanitizedFindings}, nil
+	var sanitizedSurfaces []string
+	for _, surf := range parsed.CheckedSurfaces {
+		clean := strings.TrimSpace(sanitizeRunes(surf))
+		if clean == "" {
+			continue
+		}
+		if secSurf, sErr := security.SanitizeMemory(clean); sErr == nil {
+			clean = secSurf.SanitizedText
+		} else {
+			clean = "[REDACTED_PRIVATE_KEY]"
+		}
+		sanitizedSurfaces = append(sanitizedSurfaces, clean)
+	}
+
+	return &ModelResponse{
+		Findings:        sanitizedFindings,
+		CheckedSurfaces: sanitizedSurfaces,
+	}, nil
 }
 
 // extractJSON finds JSON object or array within possible markdown blocks or conversational text.

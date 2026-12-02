@@ -338,13 +338,14 @@ func runBrief(args []string) {
 }
 
 func runInbox(args []string) {
-	const helpText = `Usage: coppermind inbox [list | dismiss <ticket_id>] [flags]
+	const helpText = `Usage: coppermind inbox [list | dismiss <ticket_id> | prune] [flags]
 
-Inspect or dismiss zero-API-key pending commit lens review tickets.
+Inspect, dismiss, or prune zero-API-key pending commit lens review tickets.
 
 Actions:
   list                  List pending/completed/dismissed commit lens tickets (default)
-  dismiss <ticket_id>   Mark a pending inbox ticket as dismissed`
+  dismiss <ticket_id>   Mark a pending inbox ticket as dismissed
+  prune                 Bulk-dismiss stale pending tickets (--older-than 7d or --all, supports --dry-run)`
 
 	if isActionHelp(args) {
 		printSubcommandHelp(helpText, nil)
@@ -365,6 +366,9 @@ Actions:
 	lensName := fs.String("lens", "", "Filter by lens name")
 	status := fs.String("status", "pending", "Ticket status filter (pending|completed|dismissed)")
 	limit := fs.Int("limit", 25, "Max tickets")
+	olderThan := fs.String("older-than", "", "Prune pending tickets older than duration/bound (e.g. 24h, 7d, YYYY-MM-DD)")
+	pruneAll := fs.Bool("all", false, "Prune all matching pending tickets")
+	dryRun := fs.Bool("dry-run", false, "Preview prune count without modifying tickets")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
 	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
@@ -419,8 +423,39 @@ Actions:
 		if !*quiet {
 			fmt.Printf("✓ Dismissed inbox ticket %s\n", fs.Arg(0))
 		}
+	case "prune":
+		if !*pruneAll && strings.TrimSpace(*olderThan) == "" {
+			exitError(ExitUsage, "MISSING_FILTER", "specify --older-than <duration> (e.g. 7d) or --all for 'inbox prune'", "Usage: coppermind inbox prune --older-than 7d [--dry-run]", *asJSON)
+		}
+		var cutoffPtr *time.Time
+		if !*pruneAll && strings.TrimSpace(*olderThan) != "" {
+			c, cErr := brain.ResolveTemporalBound(*olderThan, "", time.Now().UTC())
+			if cErr != nil {
+				exitError(ExitUsage, "INVALID_TEMPORAL_BOUND", cErr.Error(), "Examples: 24h, 7d, 2026-11-30.", *asJSON)
+			}
+			cutoffPtr = &c
+		}
+		count, pErr := inboxStore.PrunePendingTickets(context.Background(), *lensName, cutoffPtr, *dryRun)
+		if pErr != nil {
+			exitForError(pErr, "", *asJSON)
+		}
+		pruned := count
+		if *dryRun {
+			pruned = 0
+		}
+		if *asJSON {
+			printJSON(map[string]any{"dry_run": *dryRun, "matched": count, "pruned": pruned, "lens": *lensName})
+			return
+		}
+		if !*quiet {
+			if *dryRun {
+				fmt.Printf("Dry run: %d pending inbox ticket(s) would be dismissed.\n", count)
+			} else {
+				fmt.Printf("✓ Pruned %d pending inbox ticket(s).\n", pruned)
+			}
+		}
 	default:
-		exitError(ExitUsage, "UNKNOWN_ACTION", fmt.Sprintf("Unknown inbox action %q (expected list or dismiss)", action), "Run 'coppermind inbox --help' for usage.", *asJSON)
+		exitError(ExitUsage, "UNKNOWN_ACTION", fmt.Sprintf("Unknown inbox action %q (expected list, dismiss, or prune)", action), "Run 'coppermind inbox --help' for usage.", *asJSON)
 	}
 }
 
@@ -443,6 +478,7 @@ Actions:
 	fs := newFlagSet("consolidate " + action)
 	dataDir := fs.String("data-dir", "", "Data directory")
 	project := fs.String("project", "", "Project vault")
+	scopeFlag := fs.String("scope", "", "Optional hierarchical scope filter")
 	session := fs.String("session", "", "Optional session filter")
 	maxNodes := fs.Int("max-nodes", lenses.ConsolidationMaxCandidates, "Max episodic candidates (<=30)")
 	token := fs.String("token", "", "HMAC eval_token (for submit)")
@@ -462,7 +498,7 @@ Actions:
 
 	switch action {
 	case "prepare":
-		bundle, err := ev.PrepareConsolidation(context.Background(), mgr, activeProj, *session, *maxNodes)
+		bundle, err := ev.PrepareConsolidationWithScope(context.Background(), mgr, activeProj, *scopeFlag, *session, *maxNodes)
 		if err != nil {
 			exitForError(err, "", false)
 		}
@@ -501,7 +537,11 @@ func runHookIngestCommit(repoRoot string, dataDir, project string, jsonOut bool)
 	}
 	defer mgr.Close()
 
-	res, err := hook.IngestCommit(context.Background(), mgr, repoRoot, lenses.DefaultConfig())
+	lensCfg, cfgErr := lenses.LoadConfig("")
+	if cfgErr != nil || lensCfg == nil {
+		lensCfg = lenses.DefaultConfig()
+	}
+	res, err := hook.IngestCommit(context.Background(), mgr, repoRoot, lensCfg)
 	if err != nil {
 		exitForError(err, "", jsonOut)
 	}
@@ -620,14 +660,14 @@ func runCapsuleCartridgeMerge(args []string) {
 	if *dryRun {
 		if *asJSON {
 			printJSON(map[string]any{
-				"dry_run":        true,
-				"cartridge":      insp.Manifest.Name,
-				"record_count":   insp.Manifest.RecordCount,
-				"edge_count":     insp.EdgeCount,
-				"signed":         insp.Signed,
-				"signature_ok":   insp.SignatureValid,
-				"scope_prefix":   *scopePrefix,
-				"merkle_valid":   insp.MerkleValid,
+				"dry_run":      true,
+				"cartridge":    insp.Manifest.Name,
+				"record_count": insp.Manifest.RecordCount,
+				"edge_count":   insp.EdgeCount,
+				"signed":       insp.Signed,
+				"signature_ok": insp.SignatureValid,
+				"scope_prefix": *scopePrefix,
+				"merkle_valid": insp.MerkleValid,
 			})
 			return
 		}

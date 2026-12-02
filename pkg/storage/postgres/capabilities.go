@@ -605,6 +605,49 @@ func (s *PostgresStore) ResolvePendingTicketsByMemory(ctx context.Context, lensN
 	return err
 }
 
+// PrunePendingTickets counts (when dryRun=true) or bulk-dismisses matching pending inbox tickets
+// in a single atomic SQL statement.
+func (s *PostgresStore) PrunePendingTickets(ctx context.Context, lensName string, olderThan *time.Time, dryRun bool) (int, error) {
+	if dryRun {
+		query := "SELECT COUNT(*) FROM pending_lens_tickets WHERE status = 'pending'"
+		var args []any
+		idx := 1
+		if lensName != "" && lensName != "all" {
+			query += fmt.Sprintf(" AND lens_name = $%d", idx)
+			args = append(args, lensName)
+			idx++
+		}
+		if olderThan != nil {
+			query += fmt.Sprintf(" AND created_at < $%d", idx)
+			args = append(args, olderThan.UnixNano())
+		}
+		var count int
+		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
+			return 0, err
+		}
+		return count, nil
+	}
+
+	query := "UPDATE pending_lens_tickets SET status = 'dismissed', resolved_at = $1 WHERE status = 'pending'"
+	args := []any{time.Now().UnixNano()}
+	idx := 2
+	if lensName != "" && lensName != "all" {
+		query += fmt.Sprintf(" AND lens_name = $%d", idx)
+		args = append(args, lensName)
+		idx++
+	}
+	if olderThan != nil {
+		query += fmt.Sprintf(" AND created_at < $%d", idx)
+		args = append(args, olderThan.UnixNano())
+	}
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	affected, _ := res.RowsAffected()
+	return int(affected), nil
+}
+
 // --- VectorAdminStore ---
 
 // GetVectorCoverage reports active memory counts broken down by embedding_model.

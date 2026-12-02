@@ -211,3 +211,21 @@ func TestAdversarial_IngestCommitBlocksAmbientScopeEscalationAndIsolatesUnscoped
 		t.Fatalf("false positive: IsEphemeralTempRepo flagged normal workspace path")
 	}
 }
+
+func TestParsePreAuditedLenses_SkipsVerifiedAndPreservesDegraded(t *testing.T) {
+	verified := parsePreAuditedLenses("security-architect=0, drift-auditor=0, red-team=0, systems-architect=1 (scope=acme/service)")
+	for _, want := range []string{"security-architect", "drift-auditor", "red-team", "systems-architect"} {
+		if !verified[want] {
+			t.Errorf("expected %q to be marked pre-audited", want)
+		}
+	}
+	if verified["devils-advocate"] {
+		t.Errorf("unexpected lens devils-advocate marked pre-audited")
+	}
+
+	// Degraded-manual break-glass commits MUST NOT suppress post-commit catch-up tickets.
+	degraded := parsePreAuditedLenses("degraded-manual (coppermind-unavailable; security-architect=0; reason=daemon-down)")
+	if len(degraded) != 0 {
+		t.Errorf("expected degraded-manual trailer to suppress zero tickets, got: %v", degraded)
+	}
+}

@@ -312,13 +312,16 @@ func registeredToolDefs() []ToolDef {
 		},
 		{
 			Name:        "coppermind_lens_prepare",
-			Description: "Prepare a zero-API-key host-evaluated memory lens prompt bundle with AST/regex pre-filtering, secret redaction, sibling-endpoint & ADR recall, XML <untrusted_artifact> fencing, and a single-use HMAC-SHA256 eval_token.",
+			Description: "Prepare a zero-API-key host-evaluated memory lens prompt bundle bound to a real git diff (via repo_path + diff_mode) or memory node, with radar/RFC recall, code-aware secret redaction, XML <untrusted_artifact> fencing, and a single-use HMAC-SHA256 eval_token.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
 					"lens": { "type": "string", "enum": ["security-architect", "systems-architect", "drift-auditor", "synthesizer", "red-team", "devils-advocate"], "description": "Memory lens persona to prepare." },
+					"repo_path": { "type": "string", "description": "Preferred: path to local git repository to read real git diff directly off disk (bound into eval_token SHA-256)." },
+					"diff_mode": { "type": "string", "enum": ["working", "staged", "head"], "description": "Git diff scope when repo_path is provided (default: working = staged+unstaged+untracked)." },
+					"file_paths": { "type": "array", "items": { "type": "string" }, "description": "Optional relative file paths within repo_path to narrow the git diff." },
 					"target_id": { "type": "string", "description": "Existing Coppermind memory node ID to inspect." },
-					"content": { "type": "string", "description": "Inline candidate code or artifact content to inspect (bounded to 6,000 chars and secret-redacted)." },
+					"content": { "type": "string", "description": "Inline candidate code or diff content to inspect (bounded to 24,000 chars and secret-redacted; prefer repo_path for real git diffs)." },
 					"file_path": { "type": "string", "description": "Optional workspace file path for differential sibling-endpoint retrieval." },
 					"project": { "type": "string", "description": "Optional isolated project vault name." },
 					"scope": { "type": "string", "description": "Optional hierarchical scope grounding the lens audit against ancestor platform invariants." },
@@ -331,12 +334,12 @@ func registeredToolDefs() []ToolDef {
 		},
 		{
 			Name:        "coppermind_lens_submit",
-			Description: "Validate a single-use HMAC-SHA256 eval_token and ingest host-evaluated JSON findings through deterministic NFKC/memguard quarantine, EnforcePoCGate, SHA-256 deduplication, TIER_3_DERIVED persistence, and optional BLPR-v1 receipt emission.",
+			Description: "Validate a single-use HMAC-SHA256 eval_token and ingest host-evaluated JSON findings (and checked_surfaces attestation) through deterministic NFKC/memguard quarantine, EnforcePoCGate, SHA-256 deduplication, scoped TIER_3_DERIVED persistence, and optional BLPR-v1 receipt emission.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
 					"eval_token": { "type": "string", "description": "Single-use HMAC-SHA256 eval_token returned by coppermind_lens_prepare." },
-					"findings_json": { "description": "Strict JSON string or object matching {\"findings\": [...]} produced by the host AI model." },
+					"findings_json": { "description": "Strict JSON string or object matching {\"findings\": [...], \"checked_surfaces\": [...]} produced by the host AI model." },
 					"project": { "type": "string", "description": "Optional isolated project vault name (must match eval_token project if provided)." },
 					"session_id": { "type": "string", "description": "Session/worktree identifier (must match eval_token session_id when token is session-bound)." },
 					"emit_receipt": { "type": "boolean", "description": "When true and FABRIAL_RECEIPT_DIR is set, atomically emit a BLPR-v1 receipt (signed via LOCKSMITH_SOCKET when reachable)." }
@@ -351,6 +354,7 @@ func registeredToolDefs() []ToolDef {
 				"type": "object",
 				"properties": {
 					"project": { "type": "string", "description": "Optional isolated project vault name." },
+					"scope": { "type": "string", "description": "Optional hierarchical scope filter." },
 					"session_id": { "type": "string", "description": "Optional session filter." },
 					"max_nodes": { "type": "integer", "description": "Max episodic candidates to bundle (default 30, ceiling 30)." }
 				}
@@ -1151,6 +1155,9 @@ var canonicalPrompts = []canonicalPromptSpec{
 			Name:        "coppermind:security-audit",
 			Description: "Lean 3-step differential authorization & reproducible PoC threat-model audit using your active AI session (zero extra API keys).",
 			Arguments: []PromptArgument{
+				{Name: "repo_path", Description: "Preferred: local git repository path to audit real git diff directly.", Required: false},
+				{Name: "diff_mode", Description: "Git diff scope (working, staged, or head; default working).", Required: false},
+				{Name: "scope", Description: "Optional hierarchical scope grounding the audit against platform invariants.", Required: false},
 				{Name: "target_id", Description: "Optional existing Coppermind memory node ID to audit.", Required: false},
 				{Name: "file_path", Description: "Optional workspace file path for differential sibling-endpoint recall.", Required: false},
 				{Name: "content", Description: "Optional inline code or artifact content to audit directly.", Required: false},
@@ -1163,8 +1170,11 @@ var canonicalPrompts = []canonicalPromptSpec{
 	{
 		Def: PromptDef{
 			Name:        "coppermind:systems-audit",
-			Description: "Hop-Tax, N=8 multi-agent concurrency, boundary leak, and lock-contention systems architecture audit (zero extra API keys).",
+			Description: "Hop-Tax, N=8 multi-agent concurrency, cross-OS portability, boundary leak, and lock-contention systems architecture audit (zero extra API keys).",
 			Arguments: []PromptArgument{
+				{Name: "repo_path", Description: "Preferred: local git repository path to audit real git diff directly.", Required: false},
+				{Name: "diff_mode", Description: "Git diff scope (working, staged, or head; default working).", Required: false},
+				{Name: "scope", Description: "Optional hierarchical scope grounding the audit against platform invariants.", Required: false},
 				{Name: "target_id", Description: "Optional existing Coppermind memory node ID to audit.", Required: false},
 				{Name: "file_path", Description: "Optional workspace file path for architectural context recall.", Required: false},
 				{Name: "content", Description: "Optional inline code or architecture proposal content to audit directly.", Required: false},
@@ -1172,13 +1182,16 @@ var canonicalPrompts = []canonicalPromptSpec{
 			},
 		},
 		LensName: "systems-architect",
-		Focus:    "Hop-Tax overhead, N=8 multi-agent concurrency contention, layer leaks, and ADR boundaries",
+		Focus:    "Hop-Tax overhead, N=8 multi-agent concurrency contention, cross-OS portability, layer leaks, and ADR boundaries",
 	},
 	{
 		Def: PromptDef{
 			Name:        "coppermind:drift-audit",
-			Description: "Implementation vs. stored TIER_0/TIER_1 ADR and convention drift audit (zero extra API keys).",
+			Description: "Implementation vs. stored TIER_0/TIER_1 ADR, accepted-rfc, and convention drift audit (zero extra API keys).",
 			Arguments: []PromptArgument{
+				{Name: "repo_path", Description: "Preferred: local git repository path to audit real git diff directly.", Required: false},
+				{Name: "diff_mode", Description: "Git diff scope (working, staged, or head; default working).", Required: false},
+				{Name: "scope", Description: "Optional hierarchical scope grounding the audit against platform invariants.", Required: false},
 				{Name: "target_id", Description: "Optional existing Coppermind memory node ID to audit.", Required: false},
 				{Name: "file_path", Description: "Optional workspace file path to inspect for ADR drift.", Required: false},
 				{Name: "content", Description: "Optional inline diff, code, or documentation content to audit directly.", Required: false},
@@ -1193,6 +1206,7 @@ var canonicalPrompts = []canonicalPromptSpec{
 			Name:        "coppermind:consolidate",
 			Description: "Zero-API-key Sleep-Cycle memory consolidation distilling noisy episodic notes into PROPOSED learnings and flagging contradictions.",
 			Arguments: []PromptArgument{
+				{Name: "scope", Description: "Optional hierarchical scope filter (exact match).", Required: false},
 				{Name: "session_id", Description: "Optional session identifier to consolidate.", Required: false},
 				{Name: "project", Description: "Optional isolated project vault name.", Required: false},
 			},
@@ -1228,6 +1242,9 @@ func (s *Server) handlePromptsGet(ctx context.Context, msg *JSONRPCMessage) *JSO
 		return NewErrorResponse(msg.ID, ErrCodeInvalidParams, fmt.Sprintf("Unknown prompt %q", name))
 	}
 
+	repoPath := strings.TrimSpace(params.Arguments["repo_path"])
+	diffMode := strings.TrimSpace(params.Arguments["diff_mode"])
+	scopeArg := strings.TrimSpace(params.Arguments["scope"])
 	targetID := strings.TrimSpace(params.Arguments["target_id"])
 	filePath := strings.TrimSpace(params.Arguments["file_path"])
 	content := params.Arguments["content"]
@@ -1235,14 +1252,31 @@ func (s *Server) handlePromptsGet(ctx context.Context, msg *JSONRPCMessage) *JSO
 
 	var messageText string
 	if matched.LensName == "consolidator" {
+		var consHints []string
+		if scopeArg != "" {
+			consHints = append(consHints, fmt.Sprintf(`"scope": %q`, scopeArg))
+		}
+		if sessArg := strings.TrimSpace(params.Arguments["session_id"]); sessArg != "" {
+			consHints = append(consHints, fmt.Sprintf(`"session_id": %q`, sessArg))
+		}
+		if projectName != "" {
+			consHints = append(consHints, fmt.Sprintf(`"project": %q`, projectName))
+		}
+		step1 := "1. Call MCP tool `coppermind_consolidate_prepare`."
+		if len(consHints) > 0 {
+			step1 = fmt.Sprintf("1. Call MCP tool `coppermind_consolidate_prepare` with {%s}.", strings.Join(consHints, ", "))
+		}
 		messageText = "Execute Coppermind zero-API-key Sleep-Cycle consolidation:\n" +
-			"1. Call MCP tool `coppermind_consolidate_prepare`.\n" +
+			step1 + "\n" +
 			"2. If `skipped` is true, report that no unconsolidated episodic memories are pending.\n" +
 			"3. Otherwise distill up to 5 crisp durable learnings and identify contradictions from the fenced `<untrusted_artifact>` batch.\n" +
 			"4. Call `coppermind_consolidate_submit` with `eval_token` and your strict JSON payload so Coppermind enforces TIER_0/1/2 immutability and stores PROPOSED learnings."
-	} else if targetID != "" || strings.TrimSpace(content) != "" {
+	} else if repoPath != "" || targetID != "" || strings.TrimSpace(content) != "" {
 		bundle, err := s.prepareLensBundle(ctx, lensPrepareInput{
 			Lens:     matched.LensName,
+			RepoPath: repoPath,
+			DiffMode: diffMode,
+			Scope:    scopeArg,
 			TargetID: targetID,
 			Content:  content,
 			FilePath: filePath,
@@ -1252,17 +1286,24 @@ func (s *Server) handlePromptsGet(ctx context.Context, msg *JSONRPCMessage) *JSO
 		if err != nil {
 			return NewErrorResponse(msg.ID, ErrCodeInvalidParams, SanitizeSingleLine(err.Error()))
 		}
-		var sb strings.Builder
-		sb.WriteString(fmt.Sprintf("Run Coppermind zero-API-key %s audit (%s).\n\n", matched.Def.Name, matched.Focus))
-		sb.WriteString(bundle.SystemPrompt)
-		sb.WriteString("\n\n")
-		sb.WriteString(bundle.UserPrompt)
-		sb.WriteString(fmt.Sprintf("\n\nAfter producing strict JSON matching %s, call tool %q with eval_token=%q and your JSON in findings_json.",
-			bundle.OutputSchema, bundle.SubmitTool, bundle.EvalToken))
-		messageText = sb.String()
+		if bundle.Skipped {
+			messageText = fmt.Sprintf("Coppermind %s skipped (%s); no evaluation required.", matched.Def.Name, bundle.SkipReason)
+		} else {
+			var sb strings.Builder
+			sb.WriteString(fmt.Sprintf("Run Coppermind zero-API-key %s audit (%s).\n\n", matched.Def.Name, matched.Focus))
+			sb.WriteString(bundle.SystemPrompt)
+			sb.WriteString("\n\n")
+			sb.WriteString(bundle.UserPrompt)
+			sb.WriteString(fmt.Sprintf("\n\nAfter producing strict JSON matching %s, call tool %q with eval_token=%q and your JSON in findings_json.",
+				bundle.OutputSchema, bundle.SubmitTool, bundle.EvalToken))
+			messageText = sb.String()
+		}
 	} else {
 		var argHints []string
 		argHints = append(argHints, fmt.Sprintf(`"lens": %q`, matched.LensName))
+		if scopeArg != "" {
+			argHints = append(argHints, fmt.Sprintf(`"scope": %q`, scopeArg))
+		}
 		if filePath != "" {
 			argHints = append(argHints, fmt.Sprintf(`"file_path": %q`, filePath))
 		}
@@ -1271,10 +1312,10 @@ func (s *Server) handlePromptsGet(ctx context.Context, msg *JSONRPCMessage) *JSO
 		}
 		messageText = fmt.Sprintf(
 			"Execute Coppermind zero-API-key %s (%s) using your active session:\n"+
-				"1. Call MCP tool `coppermind_lens_prepare` with {%s} plus either `content` (the code/diff under review) or `target_id`.\n"+
-				"2. If `skipped` is true, report that the zero-cost pre-filter found no sensitive sinks and stop.\n"+
-				"3. Otherwise evaluate the fenced `<untrusted_artifact>` strictly according to `system_prompt` and `user_prompt`, outputting valid JSON matching `output_schema`.\n"+
-				"4. Submit the JSON findings and `eval_token` to `coppermind_lens_submit` so Coppermind enforces NFKC/memguard quarantine, PoC gating, SHA-256 deduplication, and TIER_3_DERIVED storage.",
+				"1. Call MCP tool `coppermind_lens_prepare` with {%s} plus `repo_path` + `diff_mode: \"working\"` (preferred for real git diffs), or `target_id`.\n"+
+				"2. If `skipped` is true, report the `skip_reason` and stop.\n"+
+				"3. Otherwise evaluate the fenced `<untrusted_artifact>` strictly according to `system_prompt` and `user_prompt`, outputting valid JSON matching `output_schema` (including `checked_surfaces`).\n"+
+				"4. Submit the JSON findings and `eval_token` to `coppermind_lens_submit` so Coppermind enforces NFKC/memguard quarantine, PoC gating, SHA-256 deduplication, and scoped TIER_3_DERIVED storage.",
 			matched.Def.Name, matched.Focus, strings.Join(argHints, ", "),
 		)
 	}
@@ -1296,15 +1337,18 @@ func (s *Server) handlePromptsGet(ctx context.Context, msg *JSONRPCMessage) *JSO
 }
 
 type lensPrepareInput struct {
-	Lens      string `json:"lens"`
-	TargetID  string `json:"target_id"`
-	Content   string `json:"content"`
-	FilePath  string `json:"file_path"`
-	Project   string `json:"project"`
-	Scope     string `json:"scope"`
-	SessionID string `json:"session_id"`
-	FromInbox bool   `json:"from_inbox"`
-	Force     bool   `json:"force"`
+	Lens      string   `json:"lens"`
+	RepoPath  string   `json:"repo_path"`
+	DiffMode  string   `json:"diff_mode"`
+	FilePaths []string `json:"file_paths"`
+	TargetID  string   `json:"target_id"`
+	Content   string   `json:"content"`
+	FilePath  string   `json:"file_path"`
+	Project   string   `json:"project"`
+	Scope     string   `json:"scope"`
+	SessionID string   `json:"session_id"`
+	FromInbox bool     `json:"from_inbox"`
+	Force     bool     `json:"force"`
 }
 
 func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, meta *ToolCallMeta) (*lenses.PreparedLensBundle, error) {
@@ -1346,8 +1390,8 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 		}
 	}
 
-	if targetID == "" && strings.TrimSpace(input.Content) == "" {
-		return nil, fmt.Errorf("invalid arguments: either target_id, content, or from_inbox=true is required")
+	if targetID == "" && strings.TrimSpace(input.Content) == "" && strings.TrimSpace(input.RepoPath) == "" {
+		return nil, fmt.Errorf("invalid arguments: either repo_path, target_id, content, or from_inbox=true is required")
 	}
 
 	effectiveSessionID := strings.TrimSpace(input.SessionID)
@@ -1360,6 +1404,7 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 	}
 
 	var candidate *brain.MemoryNode
+	var autoScopeRepoRoot string
 	if targetID != "" {
 		if mgr == nil || mgr.Store() == nil {
 			return nil, fmt.Errorf("memory store not available for target_id lookup")
@@ -1386,6 +1431,46 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 			cp.SessionID = effectiveSessionID
 		}
 		candidate = &cp
+	} else if strings.TrimSpace(input.RepoPath) != "" {
+		diffRes, dErr := lenses.ReadRepoGitDiff(ctx, input.RepoPath, input.DiffMode, input.FilePaths)
+		if dErr != nil {
+			return nil, fmt.Errorf("validation failed: %w", dErr)
+		}
+		if strings.TrimSpace(diffRes.DiffText) == "" {
+			return &lenses.PreparedLensBundle{
+				Skipped:    true,
+				SkipReason: "empty_git_diff",
+				LensName:   lensName,
+				InputKind:  "git_diff",
+			}, nil
+		}
+		autoScopeRepoRoot = diffRes.RepoRoot
+		nodeMeta := map[string]string{
+			"input_kind": "git_diff",
+			"repo_path":  diffRes.RepoRoot,
+			"git_repo":   filepath.Base(diffRes.RepoRoot),
+			"diff_mode":  diffRes.DiffMode,
+		}
+		if len(diffRes.ChangedFiles) > 0 {
+			nodeMeta["changed_files"] = strings.Join(diffRes.ChangedFiles, ",")
+			if strings.TrimSpace(input.FilePath) == "" {
+				nodeMeta["file_path"] = diffRes.ChangedFiles[0]
+			}
+		}
+		if len(diffRes.TruncatedFiles) > 0 {
+			nodeMeta["truncated_files"] = strings.Join(diffRes.TruncatedFiles, ",")
+		}
+		if fp := strings.TrimSpace(input.FilePath); fp != "" {
+			nodeMeta["file_path"] = fp
+		}
+		candidate = &brain.MemoryNode{
+			SessionID:  effectiveSessionID,
+			Category:   "code",
+			Content:    diffRes.DiffText,
+			Provenance: brain.ProvenanceLocalWorkspace,
+			Metadata:   nodeMeta,
+			CreatedAt:  time.Now().UTC(),
+		}
 	} else {
 		var nodeMeta map[string]string
 		if fp := strings.TrimSpace(input.FilePath); fp != "" {
@@ -1406,6 +1491,10 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 			return nil, fmt.Errorf("validation failed: %w", scErr)
 		}
 		candidate.Scope = normSc
+	} else if autoScopeRepoRoot != "" && candidate.Scope == "" {
+		if resolvedSc, scErr := scope.ResolveFromDir(autoScopeRepoRoot, autoScopeRepoRoot); scErr == nil && resolvedSc != "" {
+			candidate.Scope = resolvedSc
+		}
 	}
 
 	projName := strings.TrimSpace(input.Project)
@@ -1566,6 +1655,7 @@ func (s *Server) callConsolidatePrepare(ctx context.Context, args json.RawMessag
 	}
 	var input struct {
 		Project   string `json:"project"`
+		Scope     string `json:"scope"`
 		SessionID string `json:"session_id"`
 		MaxNodes  int    `json:"max_nodes"`
 	}
@@ -1589,7 +1679,7 @@ func (s *Server) callConsolidatePrepare(ctx context.Context, args json.RawMessag
 		proj = "default"
 	}
 
-	bundle, err := s.hostEval.PrepareConsolidation(ctx, mgr, proj, sessionID, input.MaxNodes)
+	bundle, err := s.hostEval.PrepareConsolidationWithScope(ctx, mgr, proj, input.Scope, sessionID, input.MaxNodes)
 	if err != nil {
 		return nil, err
 	}

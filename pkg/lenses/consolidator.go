@@ -16,6 +16,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/authz"
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/graph"
+	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/security"
 	"github.com/bonjoski/coppermind/pkg/storage"
 )
@@ -41,6 +42,7 @@ var (
 type ConsolidationTokenClaims struct {
 	TokenID      string    `json:"tid"`
 	Project      string    `json:"proj"`
+	Scope        string    `json:"scope,omitempty"`
 	SessionID    string    `json:"sess"`
 	CandidateIDs []string  `json:"cids"`
 	IssuedAt     time.Time `json:"iat"`
@@ -92,6 +94,11 @@ type ConsolidationSubmitResult struct {
 // PrepareConsolidation gathers up to 30 unconsolidated TIER_3_EPISODIC memories, redacts secrets,
 // fences them inside <untrusted_artifact> tags, and mints a single-use HMAC eval_token.
 func (e *DefaultHostEvaluator) PrepareConsolidation(ctx context.Context, mgr *brain.Manager, projectName, sessionID string, maxNodes int) (*PreparedConsolidationBundle, error) {
+	return e.PrepareConsolidationWithScope(ctx, mgr, projectName, "", sessionID, maxNodes)
+}
+
+// PrepareConsolidationWithScope gathers unconsolidated TIER_3_EPISODIC memories within an optional hierarchical scope.
+func (e *DefaultHostEvaluator) PrepareConsolidationWithScope(ctx context.Context, mgr *brain.Manager, projectName, targetScope, sessionID string, maxNodes int) (*PreparedConsolidationBundle, error) {
 	if mgr == nil {
 		return nil, fmt.Errorf("brain manager is required")
 	}
@@ -101,11 +108,22 @@ func (e *DefaultHostEvaluator) PrepareConsolidation(ctx context.Context, mgr *br
 	if strings.TrimSpace(projectName) == "" {
 		projectName = e.project
 	}
+	normScope, scErr := scope.Normalize(targetScope)
+	if scErr != nil {
+		return nil, fmt.Errorf("invalid consolidation scope: %w", scErr)
+	}
 
 	derivedFalse := false
+	var scMode scope.Mode
+	if normScope != "" {
+		scMode = scope.ModeExact
+	}
 	recalled, err := mgr.Recall(ctx, brain.RecallRequest{
 		Query:         "commit decision bug fix architecture learning session",
 		SessionID:     sessionID,
+		Scope:         normScope,
+		ScopeMode:     scMode,
+		ActiveScope:   normScope,
 		AuthorityTier: "TIER_3_EPISODIC",
 		Derived:       &derivedFalse,
 		Hybrid:        true,
@@ -119,6 +137,9 @@ func (e *DefaultHostEvaluator) PrepareConsolidation(ctx context.Context, mgr *br
 	var candidates []*brain.MemoryNode
 	for _, r := range recalled {
 		if r == nil || r.Node == nil || r.Node.Derived {
+			continue
+		}
+		if normScope != "" && r.Node.Scope != normScope {
 			continue
 		}
 		if r.Node.Metadata != nil && r.Node.Metadata["consolidated_into"] != "" {
@@ -170,7 +191,8 @@ func (e *DefaultHostEvaluator) PrepareConsolidation(ctx context.Context, mgr *br
 	claims := ConsolidationTokenClaims{
 		TokenID:      hex.EncodeToString(tidBytes),
 		Project:      projectName,
-		SessionID:    sessionID,
+		Scope:        normScope,
+		SessionID:    strings.TrimSpace(sessionID),
 		CandidateIDs: candIDs,
 		IssuedAt:     now,
 		ExpiresAt:    exp,
@@ -242,6 +264,11 @@ func (e *DefaultHostEvaluator) SubmitConsolidation(ctx context.Context, mgr *bra
 			if targetNode.AuthorityTier != "TIER_3_EPISODIC" && targetNode.AuthorityTier != "TIER_4_SCRATCHPAD" {
 				return nil, fmt.Errorf("%w: refused target %s (%s)", ErrConsolidatorTierViolation, targetID, targetNode.AuthorityTier)
 			}
+			// Hard fail-closed cross-scope supersession guard: child-scope consolidator MUST NEVER
+			// supersede ancestor, global, or sibling-scope episodic nodes.
+			if claims.Scope != "" && targetNode.Scope != claims.Scope {
+				return nil, fmt.Errorf("%w: consolidator scope %q refused target %s in scope %q", scope.ErrCrossScopeSupersession, claims.Scope, targetID, targetNode.Scope)
+			}
 		}
 	}
 
@@ -268,6 +295,7 @@ func (e *DefaultHostEvaluator) SubmitConsolidation(ctx context.Context, mgr *bra
 		// Store strictly as derived=true, TIER_3_DERIVED, PROPOSED (anti-recursion + human promotion)
 		created, err := mgr.Remember(ctx, brain.RememberRequest{
 			SessionID:       claims.SessionID,
+			Scope:           claims.Scope,
 			Category:        "learning",
 			Content:         "[CONSOLIDATED LEARNING] " + cleanSummary,
 			Provenance:      brain.ProvenanceLocalWorkspace,
@@ -379,18 +407,17 @@ func (e *DefaultHostEvaluator) verifyAndRedeemConsolidationToken(token, projectN
 	if projectName != "" && claims.Project != "" && projectName != claims.Project {
 		return nil, ErrEvalTokenInvalid
 	}
-	if claims.SessionID != "" && sessionID != "" && sessionID != claims.SessionID {
+	if claims.SessionID != "" && strings.TrimSpace(sessionID) != claims.SessionID {
 		return nil, ErrEvalTokenSessionMismatch
 	}
 
-	// Single-use replay protection using existing 16-shard cache
-	shardIdx := int(claims.TokenID[0]) % evalReplayShards
-	shard := &e.replayShards[shardIdx]
-	shard.mu.Lock()
-	defer shard.mu.Unlock()
-	if _, used := shard.used[claims.TokenID]; used {
-		return nil, ErrEvalTokenReplayed
+	if strings.TrimSpace(claims.TokenID) == "" {
+		return nil, ErrEvalTokenInvalid
 	}
-	shard.used[claims.TokenID] = claims.ExpiresAt
+
+	// Single-use replay protection using existing 16-shard cache with bounded expired-entry sweep
+	if err := e.consumeTokenReplay(claims.TokenID, claims.ExpiresAt, now); err != nil {
+		return nil, err
+	}
 	return &claims, nil
 }

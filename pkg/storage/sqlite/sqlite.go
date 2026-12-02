@@ -374,7 +374,7 @@ func computeNodeHash(prevHash, id, sessionID, category, content string, createdA
 
 // computeNodeHashScoped preserves exact v1 Merkle hashes for legacy/global nodes (scope == "")
 // and binds canonical scope into domain-separated v2 hashes so direct SQLite scope escalation
-// (e.g., wiping scope to '' or promoting child->parent) is caught by VerifySessionChain.
+// (e.g., wiping scope to "" or promoting child->parent) is caught by VerifySessionChain.
 func computeNodeHashScoped(prevHash, id, sessionID, nodeScope, category, content string, createdAtNano int64) string {
 	if nodeScope == "" {
 		return computeNodeHash(prevHash, id, sessionID, category, content, createdAtNano)
@@ -1357,7 +1357,15 @@ func (s *SQLiteStore) ResolveObservation(ctx context.Context, id string) error {
 }
 
 // ListObservations retrieves observations filtered by session, lens, status, and minSeverity.
+// minSeverity is enforced directly in SQL BEFORE ORDER BY / LIMIT so high/critical findings
+// are never masked behind newer info/low observations.
 func (s *SQLiteStore) ListObservations(ctx context.Context, sessionID string, lensName string, status string, minSeverity string, limit int) ([]*brain.MemoryNode, error) {
+	return s.ListObservationsScoped(ctx, sessionID, "", lensName, status, minSeverity, limit)
+}
+
+// ListObservationsScoped retrieves observations with SQL-level scope (exact/subtree) and severity
+// filtering applied strictly BEFORE ORDER BY / LIMIT.
+func (s *SQLiteStore) ListObservationsScoped(ctx context.Context, sessionID, targetScope, lensName, status, minSeverity string, limit int) ([]*brain.MemoryNode, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -1367,6 +1375,13 @@ func (s *SQLiteStore) ListObservations(ctx context.Context, sessionID string, le
 		query += " AND session_id = ?"
 		args = append(args, sessionID)
 	}
+	if strings.TrimSpace(targetScope) != "" {
+		normScope, err := scope.Normalize(targetScope)
+		if err != nil {
+			return nil, err
+		}
+		query, args = appendSQLiteScopePredicate(query, args, normScope, scope.ModeSubtree)
+	}
 	if lensName != "" && lensName != "all" {
 		query += " AND source_lens = ?"
 		args = append(args, lensName)
@@ -1374,6 +1389,14 @@ func (s *SQLiteStore) ListObservations(ctx context.Context, sessionID string, le
 	if status != "" {
 		query += " AND status = ?"
 		args = append(args, status)
+	}
+	if sevs := severitiesAtLeast(minSeverity); len(sevs) > 0 {
+		placeholders := make([]string, len(sevs))
+		for i, sv := range sevs {
+			placeholders[i] = "?"
+			args = append(args, sv)
+		}
+		query += " AND LOWER(severity) IN (" + strings.Join(placeholders, ",") + ")"
 	}
 	query += " ORDER BY created_at DESC LIMIT ?"
 	args = append(args, limit)
@@ -1396,6 +1419,21 @@ func (s *SQLiteStore) ListObservations(ctx context.Context, sessionID string, le
 		nodes = append(nodes, node)
 	}
 	return nodes, rows.Err()
+}
+
+func severitiesAtLeast(minSeverity string) []string {
+	switch strings.ToLower(strings.TrimSpace(minSeverity)) {
+	case "critical":
+		return []string{"critical"}
+	case "high":
+		return []string{"high", "critical"}
+	case "medium":
+		return []string{"medium", "high", "critical"}
+	case "low":
+		return []string{"low", "medium", "high", "critical"}
+	default:
+		return nil
+	}
 }
 
 func severityGTE(a, b string) bool {

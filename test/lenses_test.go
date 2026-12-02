@@ -714,8 +714,10 @@ func TestLenses_RedTeam(t *testing.T) {
 						{
 							"severity": "critical",
 							"category": "exploit",
+							"entry_point": "WriteWorkspaceFile",
 							"summary": "TOCTOU symlink race condition: non-atomic file check allows arbitrary host file overwrite via renameat2 race",
-							"evidence": "if check(path) { os.Symlink(untrusted, path) }"
+							"evidence": "if check(path) { os.Symlink(untrusted, path) }",
+							"poc": "ln -s /etc/passwd /tmp/target && WriteWorkspaceFile(\"/tmp/target\", \"/tmp/evil\")"
 						}
 					]
 				}`,

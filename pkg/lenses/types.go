@@ -19,9 +19,10 @@ type Finding struct {
 	UnverifiedPoC        bool   `json:"unverified_poc,omitempty"`
 }
 
-// ModelResponse represents the strict JSON schema returned by LiteLLM inference.
+// ModelResponse represents the strict JSON schema returned by model/host lens evaluation.
 type ModelResponse struct {
-	Findings []Finding `json:"findings"`
+	Findings        []Finding `json:"findings"`
+	CheckedSurfaces []string  `json:"checked_surfaces,omitempty"`
 }
 
 // ReflectRequest configures an on-demand reflection pass over memories.

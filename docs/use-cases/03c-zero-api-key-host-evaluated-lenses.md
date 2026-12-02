@@ -79,26 +79,31 @@ Each prompt accepts optional arguments (`target_id`, `file_path`, `content`, `pr
 /coppermind:security-audit file_path="pkg/api/delete_item.go"
 ```
 
-### Option B: Explicit Two-Step MCP Handoff (`coppermind_lens_prepare` → `coppermind_lens_submit`)
+### Option B: Direct Real-Diff MCP Handoff (`coppermind_lens_prepare` → `coppermind_lens_submit`)
 
-#### Step 1: Prepare the Fenced Bundle
-Your AI assistant calls `coppermind_lens_prepare`:
+> **Best Practice (Avoid Self-Grading Bias):** For non-trivial code, workflow, or policy changes, delegate `coppermind_lens_prepare` → `coppermind_lens_submit` to a **fresh read-only subagent** that did *not* author the code. Always pass `repo_path` + `diff_mode: "working"` so Coppermind binds `eval_token` to the actual `git diff` (up to `24,000` prioritized chars, auto-skipping lockfiles) instead of a prose summary.
+
+#### Step 1: Prepare the Real-Diff Fenced Bundle
+Your auditor agent calls `coppermind_lens_prepare`:
 ```json
 {
   "name": "coppermind_lens_prepare",
   "arguments": {
     "lens": "security-architect",
-    "file_path": "pkg/api/delete_item.go",
-    "content": "func (h *ItemHandler) DeleteItemHandler(w http.ResponseWriter, r *http.Request) { deleteItem(r.URL.Query().Get(\"id\")) }",
+    "repo_path": "/path/to/repo",
+    "diff_mode": "working",
+    "scope": "myorg/myrepo",
     "session_id": "sess_01JDEVLOCAL"
   }
 }
 ```
-* If the code contains no sensitive sinks (and `force` is `false`), Coppermind returns `{"skipped": true, "skip_reason": "prefilter_no_sinks"}`, saving **100% of host LLM tokens**.
-* Otherwise, Coppermind redacts any embedded credentials, recalls sibling endpoints (`<sibling_endpoints>`), project ADRs (`<recalled_context>`), and threat advisories (`<industry_radar_baseline>`), fences the candidate inside `<untrusted_artifact>`, and returns a single-use `eval_token`.
+* Coppermind reads the real working-tree diff directly via hardened `git` (`core.fsmonitor=false`, `core.hooksPath=/dev/null`), auto-skips lockfiles/generated artifacts, prioritizes high-risk source hunks within `24,000` chars, and records any omitted files in `truncated_files`.
+* If the diff contains no sensitive sinks (and `force` is `false`), Coppermind returns `{"skipped": true, "skip_reason": "prefilter_no_sinks"}`, saving **100% of host LLM tokens**.
+* Otherwise, Coppermind runs code-aware secret redaction (preserving legitimate symbols/enums while redacting credentials), bridges `<industry_radar_baseline>` from `<org>/radar`, recalls `accepted-rfc`/`architecture`/`knowledge-base`/`learning` invariants via `ModeAncestors`, scopes `<sibling_endpoints>` strictly to the current repo (with `os.OpenRoot` local same-dir fallback), and returns `eval_token` first in a compact bundle.
+* Passing a prose-only `content` summary without `repo_path` emits `input_kind: "inline_prose"` and a warning.
 
-#### Step 2: Host AI Evaluates & Submits Strict JSON Findings
-Using its existing subscription, the active IDE model evaluates the fenced prompt and calls `coppermind_lens_submit`:
+#### Step 2: Host AI Evaluates & Submits Strict JSON Findings + `checked_surfaces`
+Using its existing subscription, the auditor evaluates the real diff (reading surrounding call sites on disk as needed) and calls `coppermind_lens_submit`:
 ```json
 {
   "name": "coppermind_lens_submit",
@@ -111,15 +116,31 @@ Using its existing subscription, the active IDE model evaluates the fenced promp
         {
           "severity": "high",
           "category": "differential_auth",
-          "entry_point": "DeleteItemHandler",
+          "entry_point": "pkg/api/delete_item.go:DeleteItemHandler",
           "sibling_inconsistency": "GetItemHandler calls verifyTenant(r); DeleteItemHandler omits it",
           "summary": "Cross-tenant IDOR deletion on DeleteItemHandler",
+          "evidence": "deleteItem(r.URL.Query().Get(\"id\")) called without tenant check",
           "poc": "curl -X DELETE http://localhost:8080/items?id=victim-1"
         }
+      ],
+      "checked_surfaces": [
+        "pkg/api/delete_item.go:DeleteItemHandler",
+        "tenant auth parity vs pkg/api/get_item.go"
       ]
     }
   }
 }
+```
+> Submitting zero findings with an empty `checked_surfaces` array sets `"rubber_stamp_risk": true` in the submission response so pre-commit gates can flag unverified rubber-stamp passes.
+
+#### Step 3: Manage Observations & Pending Commit Inbox
+```bash
+# List unresolved high/critical findings (severity filtered in SQL before LIMIT)
+coppermind observations --status open --min-severity high
+
+# Prune stale legacy inbox tickets (supports --dry-run, --older-than 7d, --all)
+coppermind inbox prune --older-than 7d --dry-run
+coppermind inbox prune --older-than 7d
 ```
 
 ---

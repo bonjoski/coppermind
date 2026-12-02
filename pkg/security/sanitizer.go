@@ -128,9 +128,13 @@ func SanitizeMemory(input string) (*SanitizationResult, error) {
 		}
 	}
 
-	// 2. Check for standalone high-entropy token
+	// 2. Check for standalone high-entropy token (exempting benign code symbols/file:symbol refs)
 	tokens := strings.Fields(trimmed)
-	if len(tokens) == 1 && len(trimmed) >= 24 && hasHighEntropySegment(trimmed, 24, 4.2) {
+	if len(tokens) == 1 && len(trimmed) >= 24 &&
+		!isBenignStructuredToken(trimmed) &&
+		!isBenignCodeLocationOrIdentifier(trimmed) &&
+		hasHighEntropySegment(trimmed, 24, 4.2) &&
+		hasSecretCharMix(trimmed) {
 		return nil, fmt.Errorf("%w: raw high-entropy secret detected", ErrSecretRejected)
 	}
 
@@ -144,21 +148,174 @@ func SanitizeMemory(input string) (*SanitizationResult, error) {
 		}
 	}
 
-	// 4. Sliding-window entropy scanning to defeat padding dilution attacks (ADV-02)
+	// 4. Code-aware sliding-window entropy scanning to defeat padding dilution attacks (ADV-02)
+	// while avoiding false-positive clobbering of legitimate code expressions, enum constants,
+	// import paths, and noreply git emails inside real source diffs.
 	words := strings.Fields(result.SanitizedText)
 	for _, word := range words {
-		if strings.Contains(word, "[REDACTED_") {
+		if isBenignStructuredToken(word) {
 			continue
 		}
-		candidate := strings.Trim(word, `"',;:=()[]{}<>`)
-		if len(candidate) >= 24 && hasHighEntropySegment(candidate, 24, 4.3) {
-			result.SanitizedText = strings.ReplaceAll(result.SanitizedText, word, "[REDACTED_HIGH_ENTROPY_SECRET]")
-			result.RedactedCount++
-			result.DetectedTypes = append(result.DetectedTypes, "High-Entropy Secret")
+		for _, sub := range splitCodeTokens(word) {
+			candidate := strings.Trim(sub, `"',;:=()[]{}<>!@#$%^&*?~`+"`")
+			if len(candidate) < 24 || strings.Contains(candidate, "[REDACTED_") {
+				continue
+			}
+			if isBenignCodeLocationOrIdentifier(candidate) {
+				continue
+			}
+			if hasHighEntropySegment(candidate, 24, 4.3) && hasSecretCharMix(candidate) {
+				result.SanitizedText = strings.ReplaceAll(result.SanitizedText, candidate, "[REDACTED_HIGH_ENTROPY_SECRET]")
+				result.RedactedCount++
+				result.DetectedTypes = append(result.DetectedTypes, "High-Entropy Secret")
+			}
 		}
 	}
 
 	return result, nil
+}
+
+var (
+	rePureAlphaIdent = regexp.MustCompile(`^[A-Za-z_]+$`)
+	reGitHubNoreply  = regexp.MustCompile(`(?i)^[0-9]+\+[a-z0-9-]+@users\.noreply\.github\.com$`)
+	reCodeImportPath = regexp.MustCompile(`^(?:https?://)?(?:github\.com|gitlab\.com|golang\.org|gopkg\.in|modernc\.org|google\.golang\.org)/[A-Za-z0-9._/\-]+$`)
+	reFileSymbolRef  = regexp.MustCompile(`^[A-Za-z0-9_./-]+\.(?:go|py|rs|kt|swift|ts|js|sh|yaml|yml|json|sql|md|rb|c|h)(?::[A-Za-z0-9_.*()-]+)?$`)
+)
+
+func isBenignStructuredToken(word string) bool {
+	trimmed := strings.Trim(word, `"',;:=()[]{}<>`)
+	if reGitHubNoreply.MatchString(trimmed) {
+		return true
+	}
+	if reCodeImportPath.MatchString(trimmed) && !strings.Contains(trimmed, "@") && !strings.Contains(trimmed, "?") {
+		// Reject import-path exemption if any path segment (or the slash-stripped tail)
+		// looks like an embedded opaque secret (defeats multi-segment <20-char splits).
+		segs := strings.Split(trimmed, "/")
+		var suspiciousTail strings.Builder
+		for _, seg := range segs {
+			if len(seg) >= 12 && !rePureAlphaIdent.MatchString(seg) && hasSecretCharMix(seg) {
+				if len(seg) >= 20 && hasHighEntropySegment(seg, 20, 4.2) {
+					return false
+				}
+				suspiciousTail.WriteString(seg)
+			}
+		}
+		if tail := suspiciousTail.String(); len(tail) >= 24 && hasHighEntropySegment(tail, 24, 4.2) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// isBenignCodeLocationOrIdentifier returns true for pure alphabetic/underscore code identifiers
+// or file:symbol/file:line code references (such as "pkg/lenses/gitdiff.go:ReadLocalSiblingFiles")
+// that contain no opaque high-entropy secret segments.
+func isBenignCodeLocationOrIdentifier(s string) bool {
+	if rePureAlphaIdent.MatchString(s) || reGitHubNoreply.MatchString(s) {
+		return true
+	}
+	if reFileSymbolRef.MatchString(s) {
+		for _, seg := range strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == ':' }) {
+			if len(seg) >= 20 && !rePureAlphaIdent.MatchString(seg) && hasSecretCharMix(seg) && hasHighEntropySegment(seg, 20, 4.2) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// splitCodeTokens breaks chained code expressions (e.g. ".setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG")
+// into individual lexical tokens so multi-symbol source code does not artificially inflate Shannon entropy.
+// Dotted chains are split ONLY when every segment is a pure alphabetic/underscore identifier or digits
+// so multi-part secrets like "A9kL2pQmR5tY8wZa3v.B7cD1eF4gH6jN0xM2q" are NEVER split below the 24-char floor.
+func splitCodeTokens(word string) []string {
+	parts := strings.FieldsFunc(word, func(r rune) bool {
+		switch r {
+		case '(', ')', '[', ']', '{', '}', ',', ';', '<', '>', '"', '\'', '`', '=', '&', '?':
+			return true
+		default:
+			return false
+		}
+	})
+	var out []string
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		if strings.Contains(p, ".") || strings.Contains(p, "::") {
+			norm := strings.ReplaceAll(p, "::", ".")
+			segs := strings.Split(norm, ".")
+			allPureIdent := true
+			for _, seg := range segs {
+				if seg == "" {
+					continue
+				}
+				cleanSeg := strings.TrimLeft(seg, "+-!@#$&*")
+				if cleanSeg == "" {
+					continue
+				}
+				if !rePureAlphaIdent.MatchString(cleanSeg) && !isAllDigits(cleanSeg) {
+					allPureIdent = false
+					break
+				}
+			}
+			if allPureIdent {
+				for _, seg := range segs {
+					if seg != "" {
+						out = append(out, seg)
+					}
+				}
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// hasSecretCharMix verifies that a high-entropy token looks like an opaque credential/key
+// (mixing digits, base64 +/=, or base64url -/_ with mixed-case letters at high entropy)
+// rather than natural-language prose or pure alphabetic identifiers.
+func hasSecretCharMix(s string) bool {
+	var hasUpper, hasLower, hasDigit, hasB64Sym, hasURLSym bool
+	for _, r := range s {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r == '+' || r == '/' || r == '=':
+			hasB64Sym = true
+		case r == '-' || r == '_':
+			hasURLSym = true
+		}
+	}
+	if hasDigit && (hasUpper || hasLower) {
+		return true
+	}
+	if hasB64Sym && hasUpper && hasLower {
+		return true
+	}
+	if hasURLSym && hasUpper && hasLower && hasHighEntropySegment(s, 24, 4.4) {
+		return true
+	}
+	return false
 }
 
 func stripZeroWidthRunes(s string) string {

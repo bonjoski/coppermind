@@ -84,3 +84,128 @@ func TestSanitizeMemory_RedactsEmbeddedCredentials(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizeMemory_PreservesBenignCodeSymbolsWhileRedactingRealSecrets(t *testing.T) {
+	codeSnippet := `diff --git a/BiometricAuth.kt b/BiometricAuth.kt
++import github.com/bonjoski/coppermind/pkg/lenses
++@OptIn(ExperimentalLayoutApi::class)
++prompt.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
++intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++for (i in 2..CategorizationEngine.MAX_SPLITS_PER_TRANSACTION) {
++    val enumVal = ClassificationSource.APPLE_FOUNDATION_MODELS
++    val info = workManager.getWorkInfosForUniqueWork(UNIQUE_PERIODIC_WORK)
++}
++// Author: 16763738+example@users.noreply.github.com
++// TestHostEval_RejectsForgedExpiredAndReplayedEvalTokens
++val leaked = "AIzaSyFakeTestKey1234567890123456789012"
++val opaque = "X9kL2pQmR5tY8wZa3vB7cD1eF4gH6jN0"
+`
+
+	res, err := SanitizeMemory(codeSnippet)
+	if err != nil {
+		t.Fatalf("SanitizeMemory failed on code diff: %v", err)
+	}
+
+	mustPreserve := []string{
+		"BiometricManager.Authenticators.BIOMETRIC_STRONG",
+		"Intent.FLAG_ACTIVITY_NEW_TASK",
+		"CategorizationEngine.MAX_SPLITS_PER_TRANSACTION",
+		"ClassificationSource.APPLE_FOUNDATION_MODELS",
+		"ExperimentalLayoutApi::class",
+		"getWorkInfosForUniqueWork(UNIQUE_PERIODIC_WORK)",
+		"github.com/bonjoski/coppermind/pkg/lenses",
+		"16763738+example@users.noreply.github.com",
+		"TestHostEval_RejectsForgedExpiredAndReplayedEvalTokens",
+	}
+	for _, sym := range mustPreserve {
+		if !strings.Contains(res.SanitizedText, sym) {
+			t.Errorf("code-aware sanitizer erroneously clobbered benign symbol %q:\n%s", sym, res.SanitizedText)
+		}
+	}
+
+	mustRedact := []string{
+		"AIzaSyFakeTestKey1234567890123456789012",
+		"X9kL2pQmR5tY8wZa3vB7cD1eF4gH6jN0",
+	}
+	for _, sec := range mustRedact {
+		if strings.Contains(res.SanitizedText, sec) {
+			t.Errorf("code-aware sanitizer failed to redact real secret %q", sec)
+		}
+	}
+	if !strings.Contains(res.SanitizedText, "[REDACTED_GOOGLE_KEY]") {
+		t.Errorf("expected [REDACTED_GOOGLE_KEY] in sanitized output")
+	}
+	if !strings.Contains(res.SanitizedText, "[REDACTED_HIGH_ENTROPY_SECRET]") {
+		t.Errorf("expected [REDACTED_HIGH_ENTROPY_SECRET] for opaque mixed-entropy secret")
+	}
+}
+
+func TestSanitizeMemory_Gate2AdversarialRegressions(t *testing.T) {
+	// 1. Single-token file:symbol references (entry_point / checked_surfaces) MUST NOT fail Step 2
+	for _, benignRef := range []string{
+		"pkg/lenses/gitdiff.go:ReadLocalSiblingFiles",
+		"pkg/storage/sqlite/sqlite.go:ListObservationsScoped",
+		"TestHostEval_RejectsForgedExpiredAndReplayedEvalTokens",
+	} {
+		res, err := SanitizeMemory(benignRef)
+		if err != nil {
+			t.Fatalf("Step 2 falsely rejected benign code ref %q: %v", benignRef, err)
+		}
+		if res.SanitizedText != benignRef {
+			t.Errorf("Step 2/4 mutated benign code ref %q -> %q", benignRef, res.SanitizedText)
+		}
+	}
+
+	// 2. Dotted multi-part secret (<24 char segments) MUST NOT evade Step 4 via dot-splitting
+	dottedSecret := "A9kL2pQmR5tY8wZa3v.B7cD1eF4gH6jN0xM2q"
+	if _, sErr := SanitizeMemory("token=" + dottedSecret); !errors.Is(sErr, ErrSecretRejected) {
+		t.Fatalf("expected standalone dotted secret to fail closed in Step 2, got: %v", sErr)
+	}
+	res, err := SanitizeMemory("config line with token=" + dottedSecret)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if strings.Contains(res.SanitizedText, dottedSecret) {
+		t.Errorf("dotted secret bypassed Step 4 redaction: %q", res.SanitizedText)
+	}
+
+	// 3. Secret appended after github.com/ prefix MUST NOT evade Step 4
+	ghSecret := "X9kL2pQmR5tY8wZa3vB7cD1eF4gH6jN0"
+	res, err = SanitizeMemory("url https://github.com/org/repo/" + ghSecret)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if strings.Contains(res.SanitizedText, ghSecret) {
+		t.Errorf("github.com-prefixed secret bypassed Step 4 redaction: %q", res.SanitizedText)
+	}
+
+	// 4. Co-located secret after Step 3 redaction in same URL token MUST still be redacted
+	coSecret := "X9kL2pQmR5tY8wZa3vB7cD1eF4gH6jN0"
+	res, err = SanitizeMemory("DSN: postgres://u:SuperPass123!@host:5432/db?api=" + coSecret)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if strings.Contains(res.SanitizedText, coSecret) {
+		t.Errorf("co-located secret after Step 3 redaction bypassed Step 4: %q", res.SanitizedText)
+	}
+
+	// 5. Base64url secret with -/_ and mixed case (no digits) MUST still be redacted
+	b64urlNoDigits := "AbCdEfGhIjKlMnOpQrStUvWxYz-aBcDeFgHiJkLmNoPqRsTuVwXyZ_qR"
+	res, err = SanitizeMemory("key " + b64urlNoDigits)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if strings.Contains(res.SanitizedText, b64urlNoDigits) {
+		t.Errorf("base64url secret without digits bypassed Step 4 redaction: %q", res.SanitizedText)
+	}
+
+	// 6. Multi-segment <20-char secret split under github.com/ prefix MUST NOT evade Step 4
+	splitGH := "https://github.com/A9kL2pQmR5tY8wZa3v/B7cD1eF4gH6jN0xM2q"
+	res, err = SanitizeMemory("leaked " + splitGH)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if strings.Contains(res.SanitizedText, "A9kL2pQmR5tY8wZa3v") {
+		t.Errorf("multi-segment github.com secret bypassed Step 4 redaction: %q", res.SanitizedText)
+	}
+}

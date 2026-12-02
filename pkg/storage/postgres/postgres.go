@@ -1109,7 +1109,15 @@ func (s *PostgresStore) ResolveObservation(ctx context.Context, id string) error
 }
 
 // ListObservations retrieves observations filtered by session, lens, status, and minSeverity.
+// minSeverity is enforced directly in SQL BEFORE ORDER BY / LIMIT so high/critical findings
+// are never masked behind newer info/low observations.
 func (s *PostgresStore) ListObservations(ctx context.Context, sessionID string, lensName string, status string, minSeverity string, limit int) ([]*brain.MemoryNode, error) {
+	return s.ListObservationsScoped(ctx, sessionID, "", lensName, status, minSeverity, limit)
+}
+
+// ListObservationsScoped retrieves observations with SQL-level scope (exact/subtree) and severity
+// filtering applied strictly BEFORE ORDER BY / LIMIT.
+func (s *PostgresStore) ListObservationsScoped(ctx context.Context, sessionID, targetScope, lensName, status, minSeverity string, limit int) ([]*brain.MemoryNode, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -1125,6 +1133,13 @@ func (s *PostgresStore) ListObservations(ctx context.Context, sessionID string, 
 		args = append(args, sessionID)
 		idx++
 	}
+	if strings.TrimSpace(targetScope) != "" {
+		normScope, err := scope.Normalize(targetScope)
+		if err != nil {
+			return nil, err
+		}
+		query, args, idx = appendPostgresScopePredicate(query, args, idx, normScope, scope.ModeSubtree)
+	}
 	if lensName != "" && lensName != "all" {
 		query += fmt.Sprintf(" AND source_lens = $%d", idx)
 		args = append(args, lensName)
@@ -1134,6 +1149,15 @@ func (s *PostgresStore) ListObservations(ctx context.Context, sessionID string, 
 		query += fmt.Sprintf(" AND status = $%d", idx)
 		args = append(args, status)
 		idx++
+	}
+	if sevs := pgSeveritiesAtLeast(minSeverity); len(sevs) > 0 {
+		placeholders := make([]string, len(sevs))
+		for i, sv := range sevs {
+			placeholders[i] = fmt.Sprintf("$%d", idx)
+			args = append(args, sv)
+			idx++
+		}
+		query += " AND LOWER(severity) IN (" + strings.Join(placeholders, ",") + ")"
 	}
 	query += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", idx)
 	args = append(args, limit)
@@ -1156,6 +1180,21 @@ func (s *PostgresStore) ListObservations(ctx context.Context, sessionID string, 
 		nodes = append(nodes, node)
 	}
 	return nodes, rows.Err()
+}
+
+func pgSeveritiesAtLeast(minSeverity string) []string {
+	switch strings.ToLower(strings.TrimSpace(minSeverity)) {
+	case "critical":
+		return []string{"critical"}
+	case "high":
+		return []string{"high", "critical"}
+	case "medium":
+		return []string{"medium", "high", "critical"}
+	case "low":
+		return []string{"low", "medium", "high", "critical"}
+	default:
+		return nil
+	}
 }
 
 func severityGTE(a, b string) bool {

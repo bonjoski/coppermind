@@ -114,6 +114,13 @@ type InboxStore interface {
 	PeekOldestPendingTicket(ctx context.Context, lensName string) (*PendingLensTicket, error)
 	ResolvePendingTicket(ctx context.Context, id, newStatus string) error
 	ResolvePendingTicketsByMemory(ctx context.Context, lensName, memoryID string) error
+	PrunePendingTickets(ctx context.Context, lensName string, olderThan *time.Time, dryRun bool) (int, error)
+}
+
+// ScopedObservationStore extends observation listing with SQL-level hierarchical scope filtering
+// applied BEFORE ORDER BY / LIMIT.
+type ScopedObservationStore interface {
+	ListObservationsScoped(ctx context.Context, sessionID, targetScope, lensName, status, minSeverity string, limit int) ([]*brain.MemoryNode, error)
 }
 
 // VectorAdminStore reports embedding coverage and performs micro-batched vector re-indexing.
