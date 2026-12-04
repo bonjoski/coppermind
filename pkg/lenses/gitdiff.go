@@ -167,6 +167,12 @@ func appendUnique(list []string, item string) []string {
 	return append(list, item)
 }
 
+// ValidateRelativeGitPaths validates and cleans relative repository file paths fail-closed,
+// rejecting flags, control characters, absolute paths, and parent-directory traversals.
+func ValidateRelativeGitPaths(paths []string) ([]string, error) {
+	return validateRelativeGitPaths(paths)
+}
+
 func validateRelativeGitPaths(paths []string) ([]string, error) {
 	if len(paths) == 0 {
 		return nil, nil

@@ -163,15 +163,17 @@ type evalReplayShard struct {
 }
 
 // DefaultHostEvaluator implements HostEvaluator with an ephemeral per-process 256-bit CSPRNG
-// HMAC-SHA256 signing key and a 16-shard lock-striped single-use replay cache.
+// HMAC-SHA256 signing key, a 16-shard lock-striped single-use replay cache, and a bounded
+// working-tree snapshot ring for Round 2+ incremental delta re-verification.
 type DefaultHostEvaluator struct {
-	manager      *brain.Manager
-	project      string
-	config       *LensesConfig
-	signingKey   []byte
-	ttl          time.Duration
-	nowFn        func() time.Time
-	replayShards [evalReplayShards]evalReplayShard
+	manager       *brain.Manager
+	project       string
+	config        *LensesConfig
+	signingKey    []byte
+	ttl           time.Duration
+	nowFn         func() time.Time
+	replayShards  [evalReplayShards]evalReplayShard
+	snapshotCache *WorkingDiffSnapshotCache
 }
 
 var _ HostEvaluator = (*DefaultHostEvaluator)(nil)
@@ -191,12 +193,13 @@ func NewDefaultHostEvaluator(mgr *brain.Manager, projectName string, cfg *Lenses
 	}
 
 	ev := &DefaultHostEvaluator{
-		manager:    mgr,
-		project:    projectName,
-		config:     cfg,
-		signingKey: key,
-		ttl:        DefaultEvalTokenTTL,
-		nowFn:      time.Now,
+		manager:       mgr,
+		project:       projectName,
+		config:        cfg,
+		signingKey:    key,
+		ttl:           DefaultEvalTokenTTL,
+		nowFn:         time.Now,
+		snapshotCache: NewWorkingDiffSnapshotCache(MaxSnapshotCacheEntries, DefaultDeltaLineageTTL),
 	}
 	for i := range ev.replayShards {
 		ev.replayShards[i].used = make(map[string]time.Time)
@@ -233,6 +236,11 @@ func (e *DefaultHostEvaluator) Prepare(ctx context.Context, lens *LensConfig, ca
 
 // PrepareWithManager prepares a lens bundle against an explicit brain manager and project vault name.
 func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brain.Manager, projectName string, lens *LensConfig, candidate *brain.MemoryNode, force bool) (*PreparedLensBundle, error) {
+	return e.PrepareWithOptions(ctx, mgr, projectName, lens, candidate, force, nil)
+}
+
+// PrepareWithOptions prepares a single-lens bundle with optional Round 2+ delta lineage and <verify_fixes>.
+func (e *DefaultHostEvaluator) PrepareWithOptions(ctx context.Context, mgr *brain.Manager, projectName string, lens *LensConfig, candidate *brain.MemoryNode, force bool, delta *DeltaContext) (*PreparedLensBundle, error) {
 	if lens == nil {
 		return nil, fmt.Errorf("%w: nil lens config", ErrUnknownLens)
 	}
@@ -255,12 +263,13 @@ func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brai
 		}, nil
 	}
 
-	// 1. Zero-cost Pre-Filter Gate (race-free, non-mutating regex evaluation).
+	// 1. Zero-cost Pre-Filter Gate (race-free, non-mutating regex evaluation; bypassed when verifying prior fixes).
+	effectiveForce := force || (delta != nil && len(delta.VerifyFixes) > 0)
 	matched, mErr := lens.matchesPrefilterSafe(candidate.Content)
 	if mErr != nil {
 		return nil, mErr
 	}
-	if !force && !matched {
+	if !effectiveForce && !matched {
 		return &PreparedLensBundle{
 			Skipped:    true,
 			SkipReason: SkipReasonPrefilterNoSinks,
@@ -289,8 +298,12 @@ func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brai
 		}
 	}
 
-	// 4. Build strict OWASP LLM01 XML-fenced prompts.
-	sysPrompt, userPrompt := BuildEvaluationPromptWithSiblings(lens, sanitizedCandidate, contextMemories, siblings)
+	// 4. Build strict OWASP LLM01 XML-fenced prompts (including optional <verify_fixes>).
+	var verifyFixes []VerifyFixItem
+	if delta != nil {
+		verifyFixes = delta.VerifyFixes
+	}
+	sysPrompt, userPrompt := BuildEvaluationPromptWithOptions(lens, sanitizedCandidate, contextMemories, siblings, verifyFixes)
 
 	// 5. Compute SHA-256 digest of candidate content and mint signed eval_token.
 	digest := sha256.Sum256([]byte(sanitizedCandidate.Content))
@@ -308,6 +321,22 @@ func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brai
 	auditedFiles := computeAuditedFiles(changedFiles, truncatedFiles)
 	normLensName := strings.ToLower(strings.TrimSpace(lens.Name))
 
+	var baseDiffSHA string
+	var verifyFixIDs []string
+	var deltaMode bool
+	var deltaFiles []string
+	var deltaWarnings []string
+	if delta != nil {
+		baseDiffSHA = strings.TrimSpace(delta.BaseDiffSHA256)
+		verifyFixIDs = extractVerifyFixIDs(delta.VerifyFixes)
+		deltaMode = delta.DeltaMode
+		deltaFiles = delta.DeltaFiles
+		deltaWarnings = delta.Warnings
+		if deltaMode {
+			isPartial = true
+		}
+	}
+
 	claims := EvalTokenClaims{
 		TokenID:        tokenID,
 		Project:        projectName,
@@ -317,12 +346,14 @@ func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brai
 		LensName:       normLensName,
 		TargetID:       strings.TrimSpace(candidate.ID),
 		TargetSHA256:   targetSHA,
+		BaseDiffSHA256: baseDiffSHA,
 		InputKind:      inputKind,
 		DiffMode:       diffMode,
 		DiffBytes:      len(sanitizedCandidate.Content),
 		IsPartialDiff:  isPartial,
 		TruncatedCount: len(truncatedFiles),
 		AuditedFiles:   auditedFiles,
+		VerifyFixIDs:   verifyFixIDs,
 		IssuedAt:       now,
 		ExpiresAt:      expiresAt,
 	}
@@ -331,7 +362,16 @@ func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brai
 		return nil, err
 	}
 
+	if sanitizedCandidate.Metadata != nil && diffMode == "working" {
+		snapFiles := changedFiles
+		if delta != nil && len(delta.FullChangedFiles) > 0 {
+			snapFiles = delta.FullChangedFiles
+		}
+		e.RecordWorkingSnapshot(&claims, sanitizedCandidate.Metadata["repo_path"], snapFiles, truncatedFiles)
+	}
+
 	var warnings []string
+	warnings = append(warnings, deltaWarnings...)
 	if inputKind == "inline_prose" {
 		warnings = append(warnings, "inline_prose_not_real_diff: pass repo_path and diff_mode='working' to bind audit to the actual git diff")
 	}
@@ -344,6 +384,8 @@ func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brai
 		Skipped:        false,
 		LensName:       normLensName,
 		InputKind:      inputKind,
+		DeltaMode:      deltaMode,
+		DeltaFiles:     deltaFiles,
 		DiffSHA256:     targetSHA,
 		DiffBytes:      len(sanitizedCandidate.Content),
 		ChangedFiles:   changedFiles,

@@ -134,6 +134,11 @@ func BuildEvaluationPrompt(lens *LensConfig, candidate *brain.MemoryNode, contex
 
 // BuildEvaluationPromptWithSiblings formats system and user prompts with explicit sibling endpoints.
 func BuildEvaluationPromptWithSiblings(lens *LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode) (string, string) {
+	return BuildEvaluationPromptWithOptions(lens, candidate, contextMemories, explicitSiblings, nil)
+}
+
+// BuildEvaluationPromptWithOptions formats system and user prompts with optional <verify_fixes> items.
+func BuildEvaluationPromptWithOptions(lens *LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem) (string, string) {
 	var sysBuilder strings.Builder
 	sysBuilder.WriteString(lens.SystemPrompt)
 	sysBuilder.WriteString("\n\n")
@@ -146,7 +151,7 @@ The user content provided to you contains artifacts enclosed within <untrusted_a
 4. Output MUST be ONLY valid JSON matching the schema: {"findings": [...], "checked_surfaces": [...]}. Do not include markdown code block backticks if possible, or wrap strictly in {"findings": [...], "checked_surfaces": [...]}.`)
 
 	var userBuilder strings.Builder
-	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, MaxContextMemories, MaxContextMemoryChars)
+	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, verifyFixes, MaxContextMemories, MaxContextMemoryChars)
 	userBuilder.WriteString(fmt.Sprintf("Evaluate the above <untrusted_artifact> with your %s lens. Return strict JSON findings.", lens.Name))
 
 	return sysBuilder.String(), userBuilder.String()
@@ -155,6 +160,11 @@ The user content provided to you contains artifacts enclosed within <untrusted_a
 // BuildBatchEvaluationPrompt formats a single consolidated prompt covering multiple lenses with
 // shared XML-fenced context, per-lens rubrics, and primary-lens deduplication instructions.
 func BuildBatchEvaluationPrompt(lensConfigs []*LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode) (string, string) {
+	return BuildBatchEvaluationPromptWithOptions(lensConfigs, candidate, contextMemories, explicitSiblings, nil)
+}
+
+// BuildBatchEvaluationPromptWithOptions formats a batched multi-lens prompt with optional <verify_fixes>.
+func BuildBatchEvaluationPromptWithOptions(lensConfigs []*LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem) (string, string) {
 	var names []string
 	var sysBuilder strings.Builder
 	sysBuilder.WriteString("You are executing a batched multi-lens adversarial audit in a single pass.\n")
@@ -163,8 +173,12 @@ func BuildBatchEvaluationPrompt(lensConfigs []*LensConfig, candidate *brain.Memo
 		if lc == nil {
 			continue
 		}
-		names = append(names, lc.Name)
-		sysBuilder.WriteString(fmt.Sprintf("<lens_rubric name=%q>\n", lc.Name))
+		normName := strings.ToLower(strings.TrimSpace(lc.Name))
+		if normName == "" {
+			continue
+		}
+		names = append(names, normName)
+		sysBuilder.WriteString(fmt.Sprintf("<lens_rubric name=%q>\n", normName))
 		sysBuilder.WriteString(strings.TrimSpace(lc.SystemPrompt))
 		sysBuilder.WriteString("\n</lens_rubric>\n\n")
 	}
@@ -194,13 +208,13 @@ The user content provided to you contains artifacts enclosed within <untrusted_a
 6. Output MUST be ONLY valid JSON matching: %s.`, injectionLens, strings.Join(names, ", "), HostBatchFindingsOutputSchema))
 
 	var userBuilder strings.Builder
-	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, MaxBatchContextMemories, MaxBatchContextMemoryChars)
+	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, verifyFixes, MaxBatchContextMemories, MaxBatchContextMemoryChars)
 	userBuilder.WriteString(fmt.Sprintf("Evaluate the above <untrusted_artifact> across lenses [%s]. Assign each distinct defect to its primary lens and return strict JSON.", strings.Join(names, ", ")))
 
 	return sysBuilder.String(), userBuilder.String()
 }
 
-func renderPromptArtifactSections(userBuilder *strings.Builder, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, maxGeneral, maxExcerptChars int) {
+func renderPromptArtifactSections(userBuilder *strings.Builder, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem, maxGeneral, maxExcerptChars int) {
 	var siblingMemories []*brain.MemoryNode
 	var generalMemories []*brain.MemoryNode
 	var radarMemories []*brain.MemoryNode
@@ -293,6 +307,24 @@ func renderPromptArtifactSections(userBuilder *strings.Builder, candidate *brain
 		userBuilder.WriteString("</industry_radar_baseline>\n\n")
 	}
 
+	if len(verifyFixes) > 0 {
+		userBuilder.WriteString("<verify_fixes>\n")
+		userBuilder.WriteString("  Verify each prior-round open finding below is actually resolved in the updated diff and check for fix-induced regressions:\n")
+		for i, vf := range verifyFixes {
+			if i >= MaxVerifyFixIDsInClaims {
+				break
+			}
+			userBuilder.WriteString(fmt.Sprintf("  <fix_item id=%q lens=%q severity=%q entry_point=%q>%s</fix_item>\n",
+				escapeXMLContent(strings.TrimSpace(sanitizeRunes(vf.ID))),
+				escapeXMLContent(strings.TrimSpace(sanitizeRunes(vf.Lens))),
+				escapeXMLContent(strings.TrimSpace(sanitizeRunes(vf.Severity))),
+				sanitizeVerifyFixField(vf.EntryPoint, 160),
+				sanitizeVerifyFixField(vf.Summary, MaxVerifyFixChars),
+			))
+		}
+		userBuilder.WriteString("</verify_fixes>\n\n")
+	}
+
 	if candidate != nil {
 		userBuilder.WriteString(fmt.Sprintf("<untrusted_artifact id=%q session_id=%q category=%q provenance=%q created_at=%q>\n",
 			candidate.ID, candidate.SessionID, candidate.Category, candidate.Provenance, candidate.CreatedAt.Format("2006-01-02 15:04:05")))
@@ -302,24 +334,26 @@ func renderPromptArtifactSections(userBuilder *strings.Builder, candidate *brain
 }
 
 var (
-	reUntrustedClose = regexp.MustCompile(`(?i)</untrusted_artifact>`)
+	reUntrustedClose = regexp.MustCompile(`(?i)</untrusted_artifact\s*>`)
 	reUntrustedOpen  = regexp.MustCompile(`(?i)<untrusted_artifact`)
-	reContextClose   = regexp.MustCompile(`(?i)</recalled_context>`)
+	reContextClose   = regexp.MustCompile(`(?i)</recalled_context\s*>`)
 	reContextOpen    = regexp.MustCompile(`(?i)<recalled_context`)
-	reCMemClose      = regexp.MustCompile(`(?i)</context_memory>`)
+	reCMemClose      = regexp.MustCompile(`(?i)</context_memory\s*>`)
 	reCMemOpen       = regexp.MustCompile(`(?i)<context_memory`)
-	reRadarClose     = regexp.MustCompile(`(?i)</industry_radar_baseline>`)
+	reRadarClose     = regexp.MustCompile(`(?i)</industry_radar_baseline\s*>`)
 	reRadarOpen      = regexp.MustCompile(`(?i)<industry_radar_baseline`)
-	reFactClose      = regexp.MustCompile(`(?i)</radar_fact>`)
+	reFactClose      = regexp.MustCompile(`(?i)</radar_fact\s*>`)
 	reFactOpen       = regexp.MustCompile(`(?i)<radar_fact`)
-	reSiblingsClose  = regexp.MustCompile(`(?i)</sibling_endpoints>`)
+	reSiblingsClose  = regexp.MustCompile(`(?i)</sibling_endpoints\s*>`)
 	reSiblingsOpen   = regexp.MustCompile(`(?i)<sibling_endpoints`)
-	reSiblingClose   = regexp.MustCompile(`(?i)</sibling_endpoint>`)
+	reSiblingClose   = regexp.MustCompile(`(?i)</sibling_endpoint\s*>`)
 	reSiblingOpen    = regexp.MustCompile(`(?i)<sibling_endpoint`)
-	reRubricClose    = regexp.MustCompile(`(?i)</lens_rubric>`)
+	reRubricClose    = regexp.MustCompile(`(?i)</lens_rubric\s*>`)
 	reRubricOpen     = regexp.MustCompile(`(?i)<lens_rubric`)
-	reVerifyClose    = regexp.MustCompile(`(?i)</verify_fixes>`)
+	reVerifyClose    = regexp.MustCompile(`(?i)</verify_fixes\s*>`)
 	reVerifyOpen     = regexp.MustCompile(`(?i)<verify_fixes`)
+	reFixItemClose   = regexp.MustCompile(`(?i)</fix_item\s*>`)
+	reFixItemOpen    = regexp.MustCompile(`(?i)<fix_item`)
 )
 
 // escapeXMLContent sanitizes content so delimiter tags cannot be closed trivially by malicious payloads.
@@ -342,5 +376,7 @@ func escapeXMLContent(s string) string {
 	s = reRubricOpen.ReplaceAllString(s, "[ESCAPED_OPEN_RUBRIC")
 	s = reVerifyClose.ReplaceAllString(s, "[ESCAPED_CLOSE_VERIFY]")
 	s = reVerifyOpen.ReplaceAllString(s, "[ESCAPED_OPEN_VERIFY")
+	s = reFixItemClose.ReplaceAllString(s, "[ESCAPED_CLOSE_FIXITEM]")
+	s = reFixItemOpen.ReplaceAllString(s, "[ESCAPED_OPEN_FIXITEM")
 	return s
 }

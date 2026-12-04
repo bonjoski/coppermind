@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -321,6 +322,7 @@ func registeredToolDefs() []ToolDef {
 					"repo_path": { "type": "string", "description": "Preferred: path to local git repository to read real git diff directly off disk (bound into eval_token SHA-256)." },
 					"diff_mode": { "type": "string", "enum": ["working", "staged", "head"], "description": "Git diff scope when repo_path is provided (default: working = staged+unstaged+untracked)." },
 					"file_paths": { "type": "array", "items": { "type": "string" }, "description": "Optional relative file paths within repo_path to narrow the git diff." },
+					"since_eval_token": { "type": "string", "description": "Optional prior-round eval_token (up to 60m old) for Round 2+ incremental delta re-verification with <verify_fixes> injection (requires repo_path; incompatible with from_inbox and diff_mode=head)." },
 					"target_id": { "type": "string", "description": "Existing Coppermind memory node ID to inspect." },
 					"content": { "type": "string", "description": "Inline candidate code or diff content to inspect (bounded to 24,000 chars and secret-redacted; prefer repo_path for real git diffs)." },
 					"file_path": { "type": "string", "description": "Optional workspace file path for differential sibling-endpoint retrieval." },
@@ -1337,19 +1339,20 @@ func (s *Server) handlePromptsGet(ctx context.Context, msg *JSONRPCMessage) *JSO
 }
 
 type lensPrepareInput struct {
-	Lens      string   `json:"lens"`
-	Lenses    []string `json:"lenses"`
-	RepoPath  string   `json:"repo_path"`
-	DiffMode  string   `json:"diff_mode"`
-	FilePaths []string `json:"file_paths"`
-	TargetID  string   `json:"target_id"`
-	Content   string   `json:"content"`
-	FilePath  string   `json:"file_path"`
-	Project   string   `json:"project"`
-	Scope     string   `json:"scope"`
-	SessionID string   `json:"session_id"`
-	FromInbox bool     `json:"from_inbox"`
-	Force     bool     `json:"force"`
+	Lens           string   `json:"lens"`
+	Lenses         []string `json:"lenses"`
+	RepoPath       string   `json:"repo_path"`
+	DiffMode       string   `json:"diff_mode"`
+	FilePaths      []string `json:"file_paths"`
+	SinceEvalToken string   `json:"since_eval_token"`
+	TargetID       string   `json:"target_id"`
+	Content        string   `json:"content"`
+	FilePath       string   `json:"file_path"`
+	Project        string   `json:"project"`
+	Scope          string   `json:"scope"`
+	SessionID      string   `json:"session_id"`
+	FromInbox      bool     `json:"from_inbox"`
+	Force          bool     `json:"force"`
 }
 
 func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, meta *ToolCallMeta) (*lenses.PreparedLensBundle, error) {
@@ -1359,6 +1362,7 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 
 	lensName := strings.ToLower(strings.TrimSpace(input.Lens))
 	hasBatch := len(input.Lenses) > 0
+	sinceToken := strings.TrimSpace(input.SinceEvalToken)
 	if lensName != "" && hasBatch {
 		return nil, fmt.Errorf("%w: lens and lenses are mutually exclusive", lenses.ErrInvalidBatchArgs)
 	}
@@ -1367,6 +1371,15 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 	}
 	if input.FromInbox && hasBatch {
 		return nil, fmt.Errorf("%w: from_inbox cannot be combined with batched lenses", lenses.ErrInvalidBatchArgs)
+	}
+	if input.FromInbox && sinceToken != "" {
+		return nil, fmt.Errorf("%w: from_inbox cannot be combined with since_eval_token", lenses.ErrInvalidBatchArgs)
+	}
+	if sinceToken != "" && strings.TrimSpace(input.RepoPath) == "" {
+		return nil, fmt.Errorf("%w: since_eval_token requires repo_path", lenses.ErrInvalidBatchArgs)
+	}
+	if sinceToken != "" && strings.EqualFold(strings.TrimSpace(input.DiffMode), "head") {
+		return nil, fmt.Errorf("%w: since_eval_token is only supported for working or staged diffs", lenses.ErrInvalidBatchArgs)
 	}
 
 	var lensCfg *lenses.LensConfig
@@ -1441,6 +1454,12 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 
 	var candidate *brain.MemoryNode
 	var autoScopeRepoRoot string
+	var deltaCtx *lenses.DeltaContext
+	projName := strings.TrimSpace(input.Project)
+	if projName == "" {
+		projName = "default"
+	}
+
 	if targetID != "" {
 		if mgr == nil || mgr.Store() == nil {
 			return nil, fmt.Errorf("memory store not available for target_id lookup")
@@ -1468,31 +1487,119 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 		}
 		candidate = &cp
 	} else if strings.TrimSpace(input.RepoPath) != "" {
-		diffRes, dErr := lenses.ReadRepoGitDiff(ctx, input.RepoPath, input.DiffMode, input.FilePaths)
+		// Validate caller file_paths fail-closed up front (even in delta or staged mode).
+		if len(input.FilePaths) > 0 {
+			if _, fpErr := lenses.ValidateRelativeGitPaths(input.FilePaths); fpErr != nil {
+				return nil, fmt.Errorf("validation failed: %w", fpErr)
+			}
+		}
+		// Pre-verify since_eval_token HMAC & TTL up front before spawning git diff (zero Hop Tax on forged tokens).
+		if sinceToken != "" {
+			if _, preErr := s.hostEval.VerifyDeltaTokenIntegrityAndTTL(sinceToken, lenses.DefaultDeltaLineageTTL); preErr != nil {
+				return nil, preErr
+			}
+		}
+		// In delta mode (since_eval_token set), read the full diff first so we can verify
+		// worktree lineage and compute exact delta files against the prior round's snapshot.
+		initialFilePaths := input.FilePaths
+		if sinceToken != "" {
+			initialFilePaths = nil
+		}
+		diffRes, dErr := lenses.ReadRepoGitDiff(ctx, input.RepoPath, input.DiffMode, initialFilePaths)
 		if dErr != nil {
 			return nil, fmt.Errorf("validation failed: %w", dErr)
 		}
+		autoScopeRepoRoot = diffRes.RepoRoot
+		fullChangedFiles := diffRes.ChangedFiles
+
+		// Resolve effective scope up front so delta lineage verification binds the exact scope.
+		resolvedScope := ""
+		if strings.TrimSpace(input.Scope) != "" {
+			normSc, scErr := scope.Normalize(input.Scope)
+			if scErr != nil {
+				return nil, fmt.Errorf("validation failed: %w", scErr)
+			}
+			resolvedScope = normSc
+		} else if autoSc, scErr := scope.ResolveFromDir(autoScopeRepoRoot, autoScopeRepoRoot); scErr == nil && autoSc != "" {
+			resolvedScope = autoSc
+		}
+
+		isPartial := len(input.FilePaths) > 0
+		if sinceToken != "" {
+			repoRootSHA := lenses.ComputeRepoRootSHA256(diffRes.RepoRoot)
+			priorClaims, vErr := s.hostEval.VerifyDeltaLineageToken(sinceToken, projName, resolvedScope, repoRootSHA, effectiveSessionID, lenses.DefaultDeltaLineageTTL)
+			if vErr != nil {
+				return nil, vErr
+			}
+			if priorClaims.DiffMode != diffRes.DiffMode {
+				return nil, fmt.Errorf("%w: since_eval_token diff_mode %q does not match %q", lenses.ErrInvalidBatchArgs, priorClaims.DiffMode, diffRes.DiffMode)
+			}
+			verifyFixes := lenses.CollectVerifyFixes(ctx, mgr, priorClaims, effectiveSessionID)
+			deltaCtx = &lenses.DeltaContext{
+				BaseDiffSHA256:   priorClaims.TargetSHA256,
+				FullChangedFiles: fullChangedFiles,
+				VerifyFixes:      verifyFixes,
+			}
+
+			requestedLenses := []string{lensName}
+			if len(batchNames) > 0 {
+				requestedLenses = batchNames
+			}
+
+			if strings.TrimSpace(diffRes.DiffText) != "" {
+				if diffRes.DiffMode == "working" && lenses.LensesCoveredByPrior(requestedLenses, priorClaims) {
+					deltaFiles, allCurrent, fallbackFull, deltaWarn := s.hostEval.ComputeDeltaFiles(priorClaims, diffRes.RepoRoot, diffRes.ChangedFiles, diffRes.TruncatedFiles, input.FilePaths)
+					if len(allCurrent) > 0 {
+						deltaCtx.FullChangedFiles = allCurrent
+					}
+					if !fallbackFull {
+						narrowRes, nErr := lenses.ReadRepoGitDiff(ctx, input.RepoPath, diffRes.DiffMode, deltaFiles)
+						if nErr == nil && strings.TrimSpace(narrowRes.DiffText) != "" && len(narrowRes.TruncatedFiles) == 0 {
+							diffRes = narrowRes
+							deltaCtx.DeltaMode = true
+							deltaCtx.DeltaFiles = deltaFiles
+							isPartial = true
+						} else {
+							deltaCtx.Warnings = append(deltaCtx.Warnings, "delta_fallback_full_diff")
+							isPartial = false
+						}
+					} else {
+						if deltaWarn != "" {
+							deltaCtx.Warnings = append(deltaCtx.Warnings, deltaWarn)
+						}
+						isPartial = false
+					}
+				} else {
+					deltaCtx.Warnings = append(deltaCtx.Warnings, "delta_fallback_full_diff")
+					isPartial = false
+				}
+			}
+		}
+
 		if strings.TrimSpace(diffRes.DiffText) == "" {
 			skipLens := lensName
+			var sortedBatch []string
 			if len(batchNames) > 0 {
-				skipLens = lenses.BatchLensLabel(batchNames)
+				sortedBatch = make([]string, len(batchNames))
+				copy(sortedBatch, batchNames)
+				sort.Strings(sortedBatch)
+				skipLens = lenses.BatchLensLabel(sortedBatch)
 			}
 			return &lenses.PreparedLensBundle{
 				Skipped:    true,
 				SkipReason: "empty_git_diff",
 				LensName:   skipLens,
-				Lenses:     batchNames,
+				Lenses:     sortedBatch,
 				InputKind:  "git_diff",
 			}, nil
 		}
-		autoScopeRepoRoot = diffRes.RepoRoot
 		nodeMeta := map[string]string{
 			"input_kind": "git_diff",
 			"repo_path":  diffRes.RepoRoot,
 			"git_repo":   filepath.Base(diffRes.RepoRoot),
 			"diff_mode":  diffRes.DiffMode,
 		}
-		if len(input.FilePaths) > 0 {
+		if isPartial {
 			nodeMeta["is_partial_diff"] = "true"
 		}
 		if len(diffRes.ChangedFiles) > 0 {
@@ -1513,6 +1620,7 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 		}
 		candidate = &brain.MemoryNode{
 			SessionID:  effectiveSessionID,
+			Scope:      resolvedScope,
 			Category:   "code",
 			Content:    diffRes.DiffText,
 			Provenance: brain.ProvenanceLocalWorkspace,
@@ -1533,7 +1641,7 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 			CreatedAt:  time.Now().UTC(),
 		}
 	}
-	if strings.TrimSpace(input.Scope) != "" {
+	if strings.TrimSpace(input.Scope) != "" && candidate.Scope == "" {
 		normSc, scErr := scope.Normalize(input.Scope)
 		if scErr != nil {
 			return nil, fmt.Errorf("validation failed: %w", scErr)
@@ -1545,15 +1653,10 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 		}
 	}
 
-	projName := strings.TrimSpace(input.Project)
-	if projName == "" {
-		projName = "default"
-	}
-
 	if len(batchConfigs) >= 2 {
-		return s.hostEval.PrepareBatchWithManager(ctx, mgr, projName, batchConfigs, candidate, input.Force)
+		return s.hostEval.PrepareBatchWithOptions(ctx, mgr, projName, batchConfigs, candidate, input.Force, deltaCtx)
 	}
-	return s.hostEval.PrepareWithManager(ctx, mgr, projName, lensCfg, candidate, input.Force)
+	return s.hostEval.PrepareWithOptions(ctx, mgr, projName, lensCfg, candidate, input.Force, deltaCtx)
 }
 
 func (s *Server) callLensPrepare(ctx context.Context, args json.RawMessage, meta *ToolCallMeta) (*ToolCallResult, error) {

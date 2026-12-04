@@ -98,6 +98,11 @@ func ComputeRepoRootSHA256(repoRoot string) string {
 // PrepareBatchWithManager prepares a single consolidated multi-lens bundle sharing one diff read,
 // one merged scoped recall, one sibling lookup (when security/red-team is requested), and one HMAC token.
 func (e *DefaultHostEvaluator) PrepareBatchWithManager(ctx context.Context, mgr *brain.Manager, projectName string, lensConfigs []*LensConfig, candidate *brain.MemoryNode, force bool) (*PreparedLensBundle, error) {
+	return e.PrepareBatchWithOptions(ctx, mgr, projectName, lensConfigs, candidate, force, nil)
+}
+
+// PrepareBatchWithOptions prepares a batched multi-lens bundle with optional Round 2+ delta lineage and <verify_fixes>.
+func (e *DefaultHostEvaluator) PrepareBatchWithOptions(ctx context.Context, mgr *brain.Manager, projectName string, lensConfigs []*LensConfig, candidate *brain.MemoryNode, force bool, delta *DeltaContext) (*PreparedLensBundle, error) {
 	if candidate == nil {
 		return nil, fmt.Errorf("candidate artifact is required")
 	}
@@ -126,7 +131,7 @@ func (e *DefaultHostEvaluator) PrepareBatchWithManager(ctx context.Context, mgr 
 	usesSiblings := false
 	var unionCategories []string
 	seenCat := make(map[string]bool)
-	anyPrefilterMatch := force
+	anyPrefilterMatch := force || (delta != nil && len(delta.VerifyFixes) > 0)
 	for i, lc := range sortedConfigs {
 		norm := strings.ToLower(strings.TrimSpace(lc.Name))
 		lensNames[i] = norm
@@ -196,8 +201,12 @@ func (e *DefaultHostEvaluator) PrepareBatchWithManager(ctx context.Context, mgr 
 		}
 	}
 
-	// 3. Build consolidated OWASP LLM01 XML-fenced batch prompts.
-	sysPrompt, userPrompt := BuildBatchEvaluationPrompt(sortedConfigs, sanitizedCandidate, contextMemories, siblings)
+	// 3. Build consolidated OWASP LLM01 XML-fenced batch prompts (including optional <verify_fixes>).
+	var verifyFixes []VerifyFixItem
+	if delta != nil {
+		verifyFixes = delta.VerifyFixes
+	}
+	sysPrompt, userPrompt := BuildBatchEvaluationPromptWithOptions(sortedConfigs, sanitizedCandidate, contextMemories, siblings, verifyFixes)
 
 	// 4. Compute SHA-256 digest and mint batch HMAC eval_token (strict XOR: LensName="", Lenses=[...]).
 	digest := sha256.Sum256([]byte(sanitizedCandidate.Content))
@@ -213,6 +222,21 @@ func (e *DefaultHostEvaluator) PrepareBatchWithManager(ctx context.Context, mgr 
 	inputKind := classifyCandidateInputKind(sanitizedCandidate)
 	changedFiles, truncatedFiles, diffMode, isPartial, repoRootSHA := extractCandidateDiffClaims(sanitizedCandidate)
 	auditedFiles := computeAuditedFiles(changedFiles, truncatedFiles)
+	var baseDiffSHA string
+	var verifyFixIDs []string
+	var deltaMode bool
+	var deltaFiles []string
+	var deltaWarnings []string
+	if delta != nil {
+		baseDiffSHA = strings.TrimSpace(delta.BaseDiffSHA256)
+		verifyFixIDs = extractVerifyFixIDs(delta.VerifyFixes)
+		deltaMode = delta.DeltaMode
+		deltaFiles = delta.DeltaFiles
+		deltaWarnings = delta.Warnings
+		if deltaMode {
+			isPartial = true
+		}
+	}
 
 	claims := EvalTokenClaims{
 		TokenID:        tokenID,
@@ -223,12 +247,14 @@ func (e *DefaultHostEvaluator) PrepareBatchWithManager(ctx context.Context, mgr 
 		Lenses:         lensNames,
 		TargetID:       strings.TrimSpace(candidate.ID),
 		TargetSHA256:   targetSHA,
+		BaseDiffSHA256: baseDiffSHA,
 		InputKind:      inputKind,
 		DiffMode:       diffMode,
 		DiffBytes:      len(sanitizedCandidate.Content),
 		IsPartialDiff:  isPartial,
 		TruncatedCount: len(truncatedFiles),
 		AuditedFiles:   auditedFiles,
+		VerifyFixIDs:   verifyFixIDs,
 		IssuedAt:       now,
 		ExpiresAt:      expiresAt,
 	}
@@ -237,7 +263,16 @@ func (e *DefaultHostEvaluator) PrepareBatchWithManager(ctx context.Context, mgr 
 		return nil, err
 	}
 
+	if sanitizedCandidate.Metadata != nil && diffMode == "working" {
+		snapFiles := changedFiles
+		if delta != nil && len(delta.FullChangedFiles) > 0 {
+			snapFiles = delta.FullChangedFiles
+		}
+		e.RecordWorkingSnapshot(&claims, sanitizedCandidate.Metadata["repo_path"], snapFiles, truncatedFiles)
+	}
+
 	var warnings []string
+	warnings = append(warnings, deltaWarnings...)
 	if inputKind == "inline_prose" {
 		warnings = append(warnings, "inline_prose_not_real_diff: pass repo_path and diff_mode='working' to bind audit to the actual git diff")
 	}
@@ -251,6 +286,8 @@ func (e *DefaultHostEvaluator) PrepareBatchWithManager(ctx context.Context, mgr 
 		LensName:       BatchLensLabel(lensNames),
 		Lenses:         lensNames,
 		InputKind:      inputKind,
+		DeltaMode:      deltaMode,
+		DeltaFiles:     deltaFiles,
 		DiffSHA256:     targetSHA,
 		DiffBytes:      len(sanitizedCandidate.Content),
 		ChangedFiles:   changedFiles,
@@ -426,6 +463,11 @@ func findingWinsCrossLensDedup(candidate, current Finding) bool {
 		return candSev > currSev
 	}
 	if candidate.UnverifiedPoC != current.UnverifiedPoC {
+		// At info severity (where EnforcePoCGate places demoted findings), preserve UnverifiedPoC=true
+		// so a plain info finding cannot mask a PoC-demoted HIGH/CRITICAL before DemotedNoPoCCount is tallied.
+		if candSev == 0 {
+			return candidate.UnverifiedPoC
+		}
 		return !candidate.UnverifiedPoC
 	}
 	return lensTieBreakRank(candidate.Lens) > lensTieBreakRank(current.Lens)
