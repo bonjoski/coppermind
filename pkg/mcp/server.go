@@ -344,7 +344,9 @@ func registeredToolDefs() []ToolDef {
 					"findings_json": { "description": "Strict JSON string or object matching {\"findings\": [...], \"checked_surfaces\": [...]} produced by the host AI model." },
 					"project": { "type": "string", "description": "Optional isolated project vault name (must match eval_token project if provided)." },
 					"session_id": { "type": "string", "description": "Session/worktree identifier (must match eval_token session_id when token is session-bound)." },
-					"emit_receipt": { "type": "boolean", "description": "When true and FABRIAL_RECEIPT_DIR is set, atomically emit a BLPR-v1 receipt (signed via LOCKSMITH_SOCKET when reachable)." }
+					"emit_receipt": { "type": "boolean", "description": "When true and FABRIAL_RECEIPT_DIR is set, atomically emit a BLPR-v1 receipt (signed via LOCKSMITH_SOCKET when reachable)." },
+					"resolve_prior_round": { "type": "boolean", "description": "Automatically resolve superseded prior-round pre-commit working observations for the same worktree/session when clean (default true)." },
+					"resolved_observation_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional prior-round observation IDs verified fixed in a partial/delta round (honored only when also HMAC-bound in claims.VerifyFixIDs)." }
 				},
 				"required": ["eval_token", "findings_json"]
 			}`),
@@ -1378,6 +1380,9 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 	if sinceToken != "" && strings.TrimSpace(input.RepoPath) == "" {
 		return nil, fmt.Errorf("%w: since_eval_token requires repo_path", lenses.ErrInvalidBatchArgs)
 	}
+	if sinceToken != "" && strings.TrimSpace(input.TargetID) != "" {
+		return nil, fmt.Errorf("%w: target_id cannot be combined with since_eval_token", lenses.ErrInvalidBatchArgs)
+	}
 	if sinceToken != "" && strings.EqualFold(strings.TrimSpace(input.DiffMode), "head") {
 		return nil, fmt.Errorf("%w: since_eval_token is only supported for working or staged diffs", lenses.ErrInvalidBatchArgs)
 	}
@@ -1687,11 +1692,13 @@ func (s *Server) callLensSubmit(ctx context.Context, args json.RawMessage, meta 
 	}
 
 	var input struct {
-		EvalToken    string          `json:"eval_token"`
-		FindingsJSON json.RawMessage `json:"findings_json"`
-		Project      string          `json:"project"`
-		SessionID    string          `json:"session_id"`
-		EmitReceipt  bool            `json:"emit_receipt"`
+		EvalToken              string          `json:"eval_token"`
+		FindingsJSON           json.RawMessage `json:"findings_json"`
+		Project                string          `json:"project"`
+		SessionID              string          `json:"session_id"`
+		EmitReceipt            bool            `json:"emit_receipt"`
+		ResolvePriorRound      *bool           `json:"resolve_prior_round"`
+		ResolvedObservationIDs []string        `json:"resolved_observation_ids"`
 	}
 	if err := json.Unmarshal(args, &input); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
@@ -1740,7 +1747,10 @@ func (s *Server) callLensSubmit(ctx context.Context, args json.RawMessage, meta 
 	}
 	defer cleanup()
 
-	subRes, err := s.hostEval.SubmitWithManager(ctx, mgr, input.EvalToken, rawFindings, effectiveSessionID)
+	subRes, err := s.hostEval.SubmitWithOptions(ctx, mgr, input.EvalToken, rawFindings, effectiveSessionID, &lenses.SubmitOptions{
+		ResolvePriorRound:      input.ResolvePriorRound,
+		ResolvedObservationIDs: input.ResolvedObservationIDs,
+	})
 	if err != nil {
 		return nil, err
 	}

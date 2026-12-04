@@ -123,6 +123,27 @@ type ScopedObservationStore interface {
 	ListObservationsScoped(ctx context.Context, sessionID, targetScope, lensName, status, minSeverity string, limit int) ([]*brain.MemoryNode, error)
 }
 
+// WorkingResolveFilter scopes automatic pre-commit working-tree observation resolution strictly
+// by worktree root digest, scope, audit_stage, lenses, and optional session/diff/ID bounds.
+type WorkingResolveFilter struct {
+	Scope          string
+	RepoRootSHA256 string
+	SessionID      string
+	Lenses         []string
+	AuditStages    []string
+	ExcludeDiffSHA string
+	AllowedIDs     []string
+	RestrictToIDs  bool
+}
+
+// WorkingObservationResolver resolves superseded pre-commit working-tree observations and
+// supports operator bulk scope resolution with dry-run previews.
+type WorkingObservationResolver interface {
+	ListWorkingObservations(ctx context.Context, filter WorkingResolveFilter) ([]*brain.MemoryNode, error)
+	ResolveWorkingObservations(ctx context.Context, filter WorkingResolveFilter) (int64, error)
+	ResolveObservationsByScope(ctx context.Context, targetScope string, before time.Time, dryRun bool) (int64, error)
+}
+
 // VectorAdminStore reports embedding coverage and performs micro-batched vector re-indexing.
 type VectorAdminStore interface {
 	GetVectorCoverage(ctx context.Context, activeModel string) (*VectorCoverage, error)

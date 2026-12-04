@@ -11,7 +11,7 @@
 - **Knowledge Flow & Ingestion**: `seed`, `index`, `ingest-tinmind`, `graph`, `hook`, `inbox`, `observations`, `proposals`, `consolidate`, `dispatch`, `radar`
 - **Capsules & Security**: `capsule`, `export`, `verify`, `requirements`, `distill`
 - **Daemons & Maintenance**: `mcp`, `daemon`, `models`, `reindex-vectors`, `completion`, `version`
-- **Guards**: `tui`/`ui`/`watch` exit `2` non-TTY (`watch --once`, `ui --headless`); `import`/`vacuum`/`project delete`/`capsule merge` require `--yes` non-TTY (support `--dry-run`); `import` verifies signatures fail-closed (`exit 10`).
+- **Guards**: `tui`/`ui`/`watch` exit `2` non-TTY (`watch --once`, `ui --headless`); `import`/`vacuum`/`project delete`/`capsule merge`/`observations --resolve-scope` require `--yes` non-TTY (support `--dry-run`); `import` verifies signatures fail-closed (`exit 10`).
 
 ## Live MCP Tools (`coppermind mcp`)
 - `coppermind_remember`, `coppermind_recall`, `coppermind_project`, `coppermind_scratchpad`, `coppermind_status`, `coppermind_dispatch_task`, `coppermind_lens_prepare`, `coppermind_lens_submit`, `coppermind_consolidate_prepare`, `coppermind_consolidate_submit`

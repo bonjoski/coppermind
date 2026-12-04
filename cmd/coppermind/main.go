@@ -1857,11 +1857,32 @@ func runObservations(args []string) {
 	status := fs.String("status", "open", "Filter by status: open, resolved, or all")
 	minSev := fs.String("min-severity", "", "Minimum severity filter: info, low, medium, high, critical")
 	resolveID := fs.String("resolve", "", "Mark an observation ID as resolved")
+	resolveScope := fs.String("resolve-scope", "", "Bulk-resolve open observations within hierarchical scope subtree (requires --yes in non-TTY unless --dry-run)")
+	beforeFlag := fs.String("before", "", "Optional temporal upper bound for --resolve-scope (e.g. 24h, 7d, YYYY-MM-DD, RFC3339)")
+	dryRun := fs.Bool("dry-run", false, "Preview --resolve-scope count without mutating the vault")
+	yes := fs.Bool("yes", false, "Confirm non-interactive bulk --resolve-scope mutation")
+	fs.BoolVar(yes, "y", false, "Confirm non-interactive bulk --resolve-scope mutation (alias)")
 	limit := fs.Int("limit", 50, "Maximum observations to display")
 	asJSON := fs.Bool("json", false, "Emit observations as JSON")
 	quiet := fs.Bool("quiet", false, "Emit observation IDs only")
 	fs.BoolVar(quiet, "q", false, "Emit observation IDs only (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind observations [--scope <scope>] [--status open] [--min-severity high] [--resolve <id>] [--json] [-q]\n\nList, filter, and resolve memory lens observations (alias: obs).")
+	parseFlagsOrExit(fs, args, "Usage: coppermind observations [--scope <scope>] [--status open] [--min-severity high] [--resolve <id>] [--resolve-scope <scope> [--before <dur|date>] [--dry-run] [--yes]] [--json] [-q]\n\nList, filter, and resolve memory lens observations (alias: obs).")
+
+	if strings.TrimSpace(*resolveID) != "" && strings.TrimSpace(*resolveScope) != "" {
+		exitError(ExitUsage, "CONFLICTING_FLAGS", "--resolve and --resolve-scope are mutually exclusive", "Specify either --resolve <id> or --resolve-scope <scope>.", *asJSON)
+	}
+	if strings.TrimSpace(*resolveID) != "" && (*dryRun || *yes) {
+		exitError(ExitUsage, "CONFLICTING_FLAGS", "--dry-run and --yes are only supported with --resolve-scope, not --resolve <id>", "Run 'coppermind observations --resolve <id>' directly or use '--resolve-scope <scope> --dry-run'.", *asJSON)
+	}
+	if strings.TrimSpace(*beforeFlag) != "" && strings.TrimSpace(*resolveScope) == "" {
+		exitError(ExitUsage, "MISSING_FLAG", "--before requires --resolve-scope <scope>", "Usage: coppermind observations --resolve-scope <scope> --before <dur|date> [--dry-run] [--yes]", *asJSON)
+	}
+	if strings.TrimSpace(*resolveScope) != "" {
+		if strings.TrimSpace(*lens) != "" || strings.TrimSpace(*session) != "" || strings.TrimSpace(*minSev) != "" || strings.TrimSpace(*scopeFlag) != "" {
+			exitError(ExitUsage, "CONFLICTING_FLAGS", "--resolve-scope cannot be combined with --scope, --lens, --session, or --min-severity (it resolves all matching open observations in the scope subtree)", "Preview exact scope counts first with '--resolve-scope <scope> [--before <dur|date>] --dry-run'.", *asJSON)
+		}
+		requireNonTTYConfirm("observations --resolve-scope", *yes, *dryRun, *asJSON)
+	}
 
 	mgr, activeProj, err := initManager(*dataDir, *projectFlag)
 	if err != nil {
@@ -1870,6 +1891,42 @@ func runObservations(args []string) {
 	defer mgr.Close()
 
 	ctx := context.Background()
+
+	if strings.TrimSpace(*resolveScope) != "" {
+		var beforeTime time.Time
+		if strings.TrimSpace(*beforeFlag) != "" {
+			parsed, tErr := brain.ParseTemporalBound(*beforeFlag, time.Now().UTC())
+			if tErr != nil {
+				exitError(ExitUsage, "INVALID_TIME_BOUND", fmt.Sprintf("invalid --before value %q: %v", *beforeFlag, tErr), "Use relative durations (24h, 7d) or ISO dates (YYYY-MM-DD, RFC3339).", *asJSON)
+			}
+			beforeTime = parsed
+		}
+		resolver, ok := mgr.Store().(storage.WorkingObservationResolver)
+		if !ok {
+			exitError(ExitRuntime, "UNSUPPORTED_STORE", "active vault backend does not support bulk scope observation resolution", "Use SQLite or Postgres storage backend.", *asJSON)
+		}
+		count, rErr := resolver.ResolveObservationsByScope(ctx, *resolveScope, beforeTime, *dryRun)
+		if rErr != nil {
+			exitForError(rErr, "", *asJSON)
+		}
+		if *asJSON {
+			printJSON(map[string]any{
+				"project":        activeProj,
+				"scope":          strings.TrimSpace(*resolveScope),
+				"dry_run":        *dryRun,
+				"resolved_count": count,
+			})
+			return
+		}
+		if !*quiet {
+			if *dryRun {
+				fmt.Printf("✓ [dry-run] %d open observation(s) in scope %q (vault %s) eligible for resolution; zero rows modified.\n", count, strings.TrimSpace(*resolveScope), activeProj)
+			} else {
+				fmt.Printf("✓ Resolved %d open observation(s) in scope %q (vault %s)\n", count, strings.TrimSpace(*resolveScope), activeProj)
+			}
+		}
+		return
+	}
 
 	if *resolveID != "" {
 		if err := mgr.ResolveObservation(ctx, *resolveID); err != nil {

@@ -57,6 +57,10 @@ func TestMCP_DeltaPrepareValidationFailClosed(t *testing.T) {
 			name: "since_eval_token_with_head_diff_mode",
 			args: map[string]any{"lens": "security-architect", "repo_path": t.TempDir(), "diff_mode": "head", "since_eval_token": "cmlens1.abc.def"},
 		},
+		{
+			name: "since_eval_token_with_target_id",
+			args: map[string]any{"lens": "security-architect", "repo_path": t.TempDir(), "target_id": "mem_123", "since_eval_token": "cmlens1.abc.def"},
+		},
 	}
 
 	for _, tc := range badCases {

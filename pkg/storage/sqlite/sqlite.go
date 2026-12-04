@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/scope"
+	"github.com/bonjoski/coppermind/pkg/storage"
 	_ "modernc.org/sqlite"
 )
 
@@ -1354,6 +1356,201 @@ func (s *SQLiteStore) ResolveObservation(ctx context.Context, id string) error {
 	query := `UPDATE memory_nodes SET status = 'resolved', updated_at = ? WHERE id = ? AND derived = 1`
 	_, err := s.db.ExecContext(ctx, query, time.Now().UnixNano(), id)
 	return err
+}
+
+func validateWorkingResolveFilter(filter storage.WorkingResolveFilter) (normScope string, normLenses []string, normStages []string, err error) {
+	if strings.TrimSpace(filter.RepoRootSHA256) == "" {
+		return "", nil, nil, fmt.Errorf("repo_root_sha256 is required for working observation resolution")
+	}
+	if strings.TrimSpace(filter.Scope) != "" {
+		normScope, err = scope.Normalize(filter.Scope)
+		if err != nil {
+			return "", nil, nil, err
+		}
+	}
+	seenLens := make(map[string]bool, len(filter.Lenses))
+	for _, l := range filter.Lenses {
+		nl := strings.ToLower(strings.TrimSpace(l))
+		if nl != "" && !seenLens[nl] {
+			seenLens[nl] = true
+			normLenses = append(normLenses, nl)
+		}
+	}
+	if len(normLenses) == 0 {
+		return "", nil, nil, fmt.Errorf("at least one lens is required for working observation resolution")
+	}
+	seenStage := make(map[string]bool, len(filter.AuditStages))
+	for _, st := range filter.AuditStages {
+		ns := strings.ToLower(strings.TrimSpace(st))
+		if ns != "pre_commit_working" && ns != "pre_commit_staged" {
+			return "", nil, nil, fmt.Errorf("invalid audit_stage %q for working observation resolution", st)
+		}
+		if !seenStage[ns] {
+			seenStage[ns] = true
+			normStages = append(normStages, ns)
+		}
+	}
+	if len(normStages) == 0 {
+		return "", nil, nil, fmt.Errorf("at least one audit_stage is required for working observation resolution")
+	}
+	return normScope, normLenses, normStages, nil
+}
+
+var _ storage.WorkingObservationResolver = (*SQLiteStore)(nil)
+
+func buildSQLiteWorkingWhereClause(filter storage.WorkingResolveFilter) (string, []interface{}, bool, error) {
+	normScope, normLenses, normStages, err := validateWorkingResolveFilter(filter)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if filter.RestrictToIDs && len(filter.AllowedIDs) == 0 {
+		return "", nil, true, nil
+	}
+
+	where := ` WHERE derived = 1 AND status = 'open' AND scope = ? AND json_valid(metadata_json) = 1 AND json_extract(metadata_json, '$.repo_root_sha256') = ?`
+	args := []interface{}{normScope, strings.TrimSpace(filter.RepoRootSHA256)}
+
+	stagePH := make([]string, len(normStages))
+	for i, st := range normStages {
+		stagePH[i] = "?"
+		args = append(args, st)
+	}
+	where += " AND json_extract(metadata_json, '$.audit_stage') IN (" + strings.Join(stagePH, ",") + ")"
+
+	lensPH := make([]string, len(normLenses))
+	for i, l := range normLenses {
+		lensPH[i] = "?"
+		args = append(args, l)
+	}
+	where += " AND LOWER(source_lens) IN (" + strings.Join(lensPH, ",") + ")"
+
+	if sess := strings.TrimSpace(filter.SessionID); sess != "" {
+		where += " AND session_id = ?"
+		args = append(args, sess)
+	}
+	if excl := strings.TrimSpace(filter.ExcludeDiffSHA); excl != "" {
+		where += " AND COALESCE(json_extract(metadata_json, '$.diff_sha256'), json_extract(metadata_json, '$.target_sha256'), '') != ?"
+		args = append(args, excl)
+	}
+	if filter.RestrictToIDs {
+		idPH := make([]string, 0, len(filter.AllowedIDs))
+		for _, id := range filter.AllowedIDs {
+			cleanID := strings.TrimSpace(id)
+			if cleanID == "" {
+				continue
+			}
+			idPH = append(idPH, "?")
+			args = append(args, cleanID)
+		}
+		if len(idPH) == 0 {
+			return "", nil, true, nil
+		}
+		where += " AND id IN (" + strings.Join(idPH, ",") + ")"
+	}
+	return where, args, false, nil
+}
+
+// ListWorkingObservations queries open pre-commit working/staged observations with SQL-level
+// worktree, scope, audit_stage, lens, and diff_sha256 filtering (eliminating subtree starvation).
+func (s *SQLiteStore) ListWorkingObservations(ctx context.Context, filter storage.WorkingResolveFilter) ([]*brain.MemoryNode, error) {
+	where, args, empty, err := buildSQLiteWorkingWhereClause(filter)
+	if err != nil || empty {
+		return nil, err
+	}
+	query := "SELECT " + sqliteMemoryColumns + " FROM memory_nodes" + where + " ORDER BY created_at DESC"
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var nodes []*brain.MemoryNode
+	for rows.Next() {
+		node, sErr := scanNode(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		nodes = append(nodes, node)
+	}
+	return nodes, rows.Err()
+}
+
+// ResolveWorkingObservations atomically marks superseded open pre-commit working/staged observations
+// as resolved inside RunWriteTx (invalidating vecCache on commit) while isolating peer worktrees via
+// repo_root_sha256 and guarding json_extract with json_valid(metadata_json) = 1.
+func (s *SQLiteStore) ResolveWorkingObservations(ctx context.Context, filter storage.WorkingResolveFilter) (int64, error) {
+	where, whereArgs, empty, err := buildSQLiteWorkingWhereClause(filter)
+	if err != nil || empty {
+		return 0, err
+	}
+
+	args := append([]interface{}{time.Now().UnixNano()}, whereArgs...)
+	query := "UPDATE memory_nodes SET status = 'resolved', updated_at = ?" + where
+
+	var affected atomic.Int64
+	err = s.RunWriteTx(ctx, func(tx *sql.Tx) error {
+		res, execErr := tx.ExecContext(ctx, query, args...)
+		if execErr != nil {
+			return execErr
+		}
+		n, rErr := res.RowsAffected()
+		if rErr != nil {
+			return rErr
+		}
+		affected.Store(n)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return affected.Load(), nil
+}
+
+// ResolveObservationsByScope resolves (or counts when dryRun=true) open derived observations
+// within targetScope's subtree, optionally bounded to created_at < before.
+func (s *SQLiteStore) ResolveObservationsByScope(ctx context.Context, targetScope string, before time.Time, dryRun bool) (int64, error) {
+	normScope, err := scope.Normalize(targetScope)
+	if err != nil {
+		return 0, err
+	}
+	if normScope == "" {
+		return 0, fmt.Errorf("scope is required for bulk observation resolution")
+	}
+
+	whereClause := " WHERE derived = 1 AND status = 'open'"
+	var whereArgs []interface{}
+	whereClause, whereArgs = appendSQLiteScopePredicate(whereClause, whereArgs, normScope, scope.ModeSubtree)
+	if !before.IsZero() {
+		whereClause += " AND created_at < ?"
+		whereArgs = append(whereArgs, before.UnixNano())
+	}
+
+	if dryRun {
+		var count int64
+		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM memory_nodes"+whereClause, whereArgs...).Scan(&count); err != nil {
+			return 0, err
+		}
+		return count, nil
+	}
+
+	args := append([]interface{}{time.Now().UnixNano()}, whereArgs...)
+	var affected atomic.Int64
+	err = s.RunWriteTx(ctx, func(tx *sql.Tx) error {
+		res, execErr := tx.ExecContext(ctx, "UPDATE memory_nodes SET status = 'resolved', updated_at = ?"+whereClause, args...)
+		if execErr != nil {
+			return execErr
+		}
+		n, rErr := res.RowsAffected()
+		if rErr != nil {
+			return rErr
+		}
+		affected.Store(n)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return affected.Load(), nil
 }
 
 // ListObservations retrieves observations filtered by session, lens, status, and minSeverity.

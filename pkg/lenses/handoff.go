@@ -420,6 +420,12 @@ func (e *DefaultHostEvaluator) Submit(ctx context.Context, evalToken string, raw
 
 // SubmitWithManager validates and persists host-evaluated findings into the specified brain manager.
 func (e *DefaultHostEvaluator) SubmitWithManager(ctx context.Context, mgr *brain.Manager, evalToken string, rawFindings string, sessionID string) (*HostEvalSubmissionResult, error) {
+	return e.SubmitWithOptions(ctx, mgr, evalToken, rawFindings, sessionID, nil)
+}
+
+// SubmitWithOptions validates and persists host-evaluated findings, and optionally auto-resolves
+// superseded pre-commit working-tree observations on eligible clean submissions.
+func (e *DefaultHostEvaluator) SubmitWithOptions(ctx context.Context, mgr *brain.Manager, evalToken string, rawFindings string, sessionID string, opts *SubmitOptions) (*HostEvalSubmissionResult, error) {
 	// 1. Verify HMAC signature and decode claims (constant-time).
 	claims, err := e.verifySignatureAndDecode(evalToken)
 	if err != nil {
@@ -484,12 +490,17 @@ func (e *DefaultHostEvaluator) SubmitWithManager(ctx context.Context, mgr *brain
 		result.Warnings = append(result.Warnings, fmt.Sprintf("insufficient checked_surfaces (%d valid unique >=8-char entries; required >=%d); list inspected files/invariants per lens to confirm a real audit", validSurfaces, minSurfaces))
 	}
 
+	obsSessionID := normalizeObsSessionID(claims.SessionID, cleanSession)
+
 	if len(modelResp.Findings) == 0 {
 		result.TrailerLine = formatLensTrailer(activeLenses, perLensCounts, claims.Scope)
+		if resolved, rErr := tryAutoResolveWorkingObservations(ctx, mgr, claims, obsSessionID, result, opts); rErr != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("auto_resolve_prior_failed: %v", rErr))
+		} else {
+			result.ResolvedPriorCount = resolved
+		}
 		return result, nil
 	}
-
-	obsSessionID := normalizeObsSessionID(claims.SessionID, cleanSession)
 
 	var parentIDs []string
 	if claims.TargetID != "" {
@@ -560,6 +571,11 @@ func (e *DefaultHostEvaluator) SubmitWithManager(ctx context.Context, mgr *brain
 
 	result.PerLensCounts = perLensCounts
 	result.TrailerLine = formatLensTrailer(activeLenses, perLensCounts, claims.Scope)
+	if resolved, rErr := tryAutoResolveWorkingObservations(ctx, mgr, claims, obsSessionID, result, opts); rErr != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("auto_resolve_prior_failed: %v", rErr))
+	} else {
+		result.ResolvedPriorCount = resolved
+	}
 	return result, nil
 }
 
@@ -866,6 +882,10 @@ func buildObservationMetadata(claims *EvalTokenClaims, findingLens string, findi
 	}
 	if claims.DiffMode != "" {
 		meta["diff_mode"] = claims.DiffMode
+	}
+	if stage := auditStageForDiffMode(claims.InputKind, claims.DiffMode); stage != "" {
+		meta["audit_stage"] = stage
+		meta["diff_sha256"] = claims.TargetSHA256
 	}
 	if finding.EntryPoint != "" {
 		meta["entry_point"] = finding.EntryPoint

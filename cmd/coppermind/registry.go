@@ -134,7 +134,7 @@ func GenerateLLMsTxt() string {
 			sb.WriteString(fmt.Sprintf("- **%s**: %s\n", tier, strings.Join(cmds, ", ")))
 		}
 	}
-	sb.WriteString("- **Guards**: `tui`/`ui`/`watch` exit `2` non-TTY (`watch --once`, `ui --headless`); `import`/`vacuum`/`project delete`/`capsule merge` require `--yes` non-TTY (support `--dry-run`); `import` verifies signatures fail-closed (`exit 10`).\n\n")
+	sb.WriteString("- **Guards**: `tui`/`ui`/`watch` exit `2` non-TTY (`watch --once`, `ui --headless`); `import`/`vacuum`/`project delete`/`capsule merge`/`observations --resolve-scope` require `--yes` non-TTY (support `--dry-run`); `import` verifies signatures fail-closed (`exit 10`).\n\n")
 
 	sb.WriteString("## Live MCP Tools (`coppermind mcp`)\n")
 	tools := mcp.ToolNames()
