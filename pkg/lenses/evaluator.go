@@ -160,7 +160,7 @@ func parseAndSanitizeResponse(content string) (*ModelResponse, error) {
 
 	var sanitizedFindings []Finding
 	for _, f := range parsed.Findings {
-		// 1. Severity validation
+		// 1. Severity, lens, and category normalization
 		sev := strings.ToLower(strings.TrimSpace(f.Severity))
 		switch sev {
 		case "info", "low", "medium", "high", "critical":
@@ -168,6 +168,8 @@ func parseAndSanitizeResponse(content string) (*ModelResponse, error) {
 		default:
 			f.Severity = "medium"
 		}
+		f.Lens = strings.ToLower(strings.TrimSpace(sanitizeRunes(f.Lens)))
+		f.Category = strings.ToLower(strings.TrimSpace(sanitizeRunes(f.Category)))
 
 		// 2. NFKC Normalization & Zero-width rune stripping
 		normSummary := sanitizeRunes(f.Summary)
@@ -202,8 +204,8 @@ func parseAndSanitizeResponse(content string) (*ModelResponse, error) {
 		f.EntryPoint = normEntryPoint
 		f.SiblingInconsistency = normSiblingInconsistency
 
-		// 4. Enforce PoC gate for differential security findings
-		if f.Category == "differential_auth" || f.Category == "unintended_side_effect" || f.Category == "sink_injection" {
+		// 4. Enforce PoC gate for differential security and exploit findings regardless of lens.
+		if f.Category == "differential_auth" || f.Category == "unintended_side_effect" || f.Category == "sink_injection" || f.Category == "exploit" {
 			EnforcePoCGate(&f)
 		}
 

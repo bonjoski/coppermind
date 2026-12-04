@@ -30,6 +30,22 @@ func (l *LensConfig) MatchesPrefilter(content string) bool {
 	return l.compiledRegex.MatchString(content)
 }
 
+// matchesPrefilterSafe evaluates the pre-filter regex without mutating l, so concurrent
+// callers sharing an uncompiled *LensConfig never race on l.compiledRegex.
+func (l *LensConfig) matchesPrefilterSafe(content string) (bool, error) {
+	if l == nil || l.PrefilterRegex == "" {
+		return true, nil
+	}
+	if l.compiledRegex != nil {
+		return l.compiledRegex.MatchString(content), nil
+	}
+	re, err := regexp.Compile(l.PrefilterRegex)
+	if err != nil {
+		return false, fmt.Errorf("invalid prefilter_regex for lens %q: %w", l.Name, err)
+	}
+	return re.MatchString(content), nil
+}
+
 // Compile compiles the prefilter regex if present.
 func (l *LensConfig) Compile() error {
 	if l.PrefilterRegex == "" {

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/gitscope"
+	"github.com/bonjoski/coppermind/pkg/lenses"
 )
 
 // BLPR-v1 DSSE / in-toto Statement v1 constants (RFC-2026-11-22-49).
@@ -161,6 +162,7 @@ type IdeationReceiptInput struct {
 	Scope                string
 	ResultsCount         int
 	OpenHighObservations int
+	PerLensCounts        map[string]lenses.SeverityCounts
 }
 
 // EmittedReceipt summarizes a persisted BLPR-v1 receipt.
@@ -226,6 +228,9 @@ func EmitIdeationReceipt(ctx context.Context, in IdeationReceiptInput) (*Emitted
 	}
 	if sc := strings.TrimSpace(in.Scope); sc != "" {
 		claims["scope"] = SanitizeSingleLine(sc)
+	}
+	if len(in.PerLensCounts) > 0 {
+		claims["per_lens_counts"] = in.PerLensCounts
 	}
 
 	sirID := strings.TrimSpace(in.ConjoinerSIRID)

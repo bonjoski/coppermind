@@ -312,11 +312,12 @@ func registeredToolDefs() []ToolDef {
 		},
 		{
 			Name:        "coppermind_lens_prepare",
-			Description: "Prepare a zero-API-key host-evaluated memory lens prompt bundle bound to a real git diff (via repo_path + diff_mode) or memory node, with radar/RFC recall, code-aware secret redaction, XML <untrusted_artifact> fencing, and a single-use HMAC-SHA256 eval_token.",
+			Description: "Prepare a zero-API-key host-evaluated memory lens prompt bundle (single lens or batched multi-lens array) bound to a real git diff (via repo_path + diff_mode) or memory node, with radar/RFC recall, code-aware secret redaction, XML <untrusted_artifact> fencing, and a single-use HMAC-SHA256 eval_token.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
-					"lens": { "type": "string", "enum": ["security-architect", "systems-architect", "drift-auditor", "synthesizer", "red-team", "devils-advocate"], "description": "Memory lens persona to prepare." },
+					"lens": { "type": "string", "enum": ["security-architect", "systems-architect", "drift-auditor", "synthesizer", "red-team", "devils-advocate"], "description": "Single memory lens persona to prepare (mutually exclusive with lenses)." },
+					"lenses": { "type": "array", "items": { "type": "string", "enum": ["security-architect", "systems-architect", "drift-auditor", "synthesizer", "red-team", "devils-advocate"] }, "minItems": 2, "maxItems": 6, "description": "Batched multi-lens personas (2..6) evaluated in a single diff/recall/token pass (mutually exclusive with lens and from_inbox)." },
 					"repo_path": { "type": "string", "description": "Preferred: path to local git repository to read real git diff directly off disk (bound into eval_token SHA-256)." },
 					"diff_mode": { "type": "string", "enum": ["working", "staged", "head"], "description": "Git diff scope when repo_path is provided (default: working = staged+unstaged+untracked)." },
 					"file_paths": { "type": "array", "items": { "type": "string" }, "description": "Optional relative file paths within repo_path to narrow the git diff." },
@@ -326,10 +327,9 @@ func registeredToolDefs() []ToolDef {
 					"project": { "type": "string", "description": "Optional isolated project vault name." },
 					"scope": { "type": "string", "description": "Optional hierarchical scope grounding the lens audit against ancestor platform invariants." },
 					"session_id": { "type": "string", "description": "Optional session/worktree identifier cryptographically bound into eval_token." },
-					"from_inbox": { "type": "boolean", "description": "When true, automatically pop the oldest pending commit review ticket from the zero-key Pending Lens Inbox." },
+					"from_inbox": { "type": "boolean", "description": "When true, automatically pop the oldest pending commit review ticket from the zero-key Pending Lens Inbox (single-lens only)." },
 					"force": { "type": "boolean", "description": "Bypass zero-cost pre-filter gate even when no sensitive sinks match (default false)." }
-				},
-				"required": ["lens"]
+				}
 			}`),
 		},
 		{
@@ -490,14 +490,14 @@ func classifyCoppermindError(toolName string, err error) *ToolCallResult {
 			Why:            "Coppermind only ingests deterministically parsed and PoC-gated JSON findings from host-evaluated lenses.",
 		})
 
-	case errors.Is(err, lenses.ErrUnknownLens):
+	case errors.Is(err, lenses.ErrUnknownLens), errors.Is(err, lenses.ErrInvalidBatchArgs):
 		return NewUBMCPv1ErrorResult(FixForwardError{
 			Code:           "COPPERMIND_VALIDATION_DENY",
 			ExitCode:       ExitCodePolicyDeny,
 			Retryable:      true,
 			Summary:        fmt.Sprintf("Paused %s: %s", SanitizeSingleLine(toolName), errMsg),
 			RemediationCmd: "coppermind status",
-			Why:            "Specify a configured lens such as security-architect, systems-architect, drift-auditor, or synthesizer.",
+			Why:            "Specify a configured lens or non-overlapping lenses array (2..6 configured lenses, incompatible with from_inbox).",
 		})
 
 	case isValidationPolicyError(errMsg):
@@ -1338,6 +1338,7 @@ func (s *Server) handlePromptsGet(ctx context.Context, msg *JSONRPCMessage) *JSO
 
 type lensPrepareInput struct {
 	Lens      string   `json:"lens"`
+	Lenses    []string `json:"lenses"`
 	RepoPath  string   `json:"repo_path"`
 	DiffMode  string   `json:"diff_mode"`
 	FilePaths []string `json:"file_paths"`
@@ -1356,13 +1357,48 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 		return nil, fmt.Errorf("host evaluator is not initialized")
 	}
 
-	lensName := strings.TrimSpace(input.Lens)
-	if lensName == "" {
-		return nil, fmt.Errorf("%w: lens is required", lenses.ErrUnknownLens)
+	lensName := strings.ToLower(strings.TrimSpace(input.Lens))
+	hasBatch := len(input.Lenses) > 0
+	if lensName != "" && hasBatch {
+		return nil, fmt.Errorf("%w: lens and lenses are mutually exclusive", lenses.ErrInvalidBatchArgs)
 	}
-	lensCfg, ok := s.lensConfig.GetLens(lensName)
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", lenses.ErrUnknownLens, lensName)
+	if lensName == "" && !hasBatch {
+		return nil, fmt.Errorf("%w: either lens or lenses is required", lenses.ErrUnknownLens)
+	}
+	if input.FromInbox && hasBatch {
+		return nil, fmt.Errorf("%w: from_inbox cannot be combined with batched lenses", lenses.ErrInvalidBatchArgs)
+	}
+
+	var lensCfg *lenses.LensConfig
+	var batchConfigs []*lenses.LensConfig
+	var batchNames []string
+	if hasBatch {
+		if len(input.Lenses) < 2 || len(input.Lenses) > lenses.MaxBatchLenses {
+			return nil, fmt.Errorf("%w: lenses array requires between 2 and %d lenses, got %d (use lens for single-lens audits)", lenses.ErrInvalidBatchArgs, lenses.MaxBatchLenses, len(input.Lenses))
+		}
+		seen := make(map[string]bool, len(input.Lenses))
+		for _, rawLens := range input.Lenses {
+			norm := strings.ToLower(strings.TrimSpace(rawLens))
+			if norm == "" {
+				return nil, fmt.Errorf("%w: empty lens entry in lenses array", lenses.ErrUnknownLens)
+			}
+			if seen[norm] {
+				return nil, fmt.Errorf("%w: duplicate lens %q in lenses array", lenses.ErrInvalidBatchArgs, norm)
+			}
+			cfg, ok := s.lensConfig.GetLens(norm)
+			if !ok {
+				return nil, fmt.Errorf("%w: %q", lenses.ErrUnknownLens, norm)
+			}
+			seen[norm] = true
+			batchConfigs = append(batchConfigs, cfg)
+			batchNames = append(batchNames, norm)
+		}
+	} else {
+		var ok bool
+		lensCfg, ok = s.lensConfig.GetLens(lensName)
+		if !ok {
+			return nil, fmt.Errorf("%w: %q", lenses.ErrUnknownLens, lensName)
+		}
 	}
 
 	mgr, cleanup, err := s.getManagerForProject(input.Project)
@@ -1437,10 +1473,15 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 			return nil, fmt.Errorf("validation failed: %w", dErr)
 		}
 		if strings.TrimSpace(diffRes.DiffText) == "" {
+			skipLens := lensName
+			if len(batchNames) > 0 {
+				skipLens = lenses.BatchLensLabel(batchNames)
+			}
 			return &lenses.PreparedLensBundle{
 				Skipped:    true,
 				SkipReason: "empty_git_diff",
-				LensName:   lensName,
+				LensName:   skipLens,
+				Lenses:     batchNames,
 				InputKind:  "git_diff",
 			}, nil
 		}
@@ -1451,14 +1492,21 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 			"git_repo":   filepath.Base(diffRes.RepoRoot),
 			"diff_mode":  diffRes.DiffMode,
 		}
+		if len(input.FilePaths) > 0 {
+			nodeMeta["is_partial_diff"] = "true"
+		}
 		if len(diffRes.ChangedFiles) > 0 {
-			nodeMeta["changed_files"] = strings.Join(diffRes.ChangedFiles, ",")
+			if rawCF, mErr := json.Marshal(diffRes.ChangedFiles); mErr == nil {
+				nodeMeta["changed_files_json"] = string(rawCF)
+			}
 			if strings.TrimSpace(input.FilePath) == "" {
 				nodeMeta["file_path"] = diffRes.ChangedFiles[0]
 			}
 		}
 		if len(diffRes.TruncatedFiles) > 0 {
-			nodeMeta["truncated_files"] = strings.Join(diffRes.TruncatedFiles, ",")
+			if rawTF, mErr := json.Marshal(diffRes.TruncatedFiles); mErr == nil {
+				nodeMeta["truncated_files_json"] = string(rawTF)
+			}
 		}
 		if fp := strings.TrimSpace(input.FilePath); fp != "" {
 			nodeMeta["file_path"] = fp
@@ -1502,6 +1550,9 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 		projName = "default"
 	}
 
+	if len(batchConfigs) >= 2 {
+		return s.hostEval.PrepareBatchWithManager(ctx, mgr, projName, batchConfigs, candidate, input.Force)
+	}
 	return s.hostEval.PrepareWithManager(ctx, mgr, projName, lensCfg, candidate, input.Force)
 }
 
@@ -1591,10 +1642,12 @@ func (s *Server) callLensSubmit(ctx context.Context, args json.RawMessage, meta 
 		return nil, err
 	}
 
-	// Atomically close any matching pending inbox ticket for (lens, target_id)
+	// Atomically close any matching pending inbox ticket for each audited (lens, target_id)
 	if claims.TargetID != "" {
 		if inboxStore, ok := mgr.Store().(storage.InboxStore); ok {
-			_ = inboxStore.ResolvePendingTicketsByMemory(ctx, claims.LensName, claims.TargetID)
+			for _, activeLens := range claims.ActiveLenses() {
+				_ = inboxStore.ResolvePendingTicketsByMemory(ctx, activeLens, claims.TargetID)
+			}
 		}
 	}
 
@@ -1609,8 +1662,10 @@ func (s *Server) callLensSubmit(ctx context.Context, args json.RawMessage, meta 
 			ConjoinerSIRID:       conjoinerSIRID,
 			Lens:                 subRes.LensName,
 			Query:                fmt.Sprintf("host_eval:%s:%s", subRes.LensName, claims.TargetSHA256),
+			Scope:                claims.Scope,
 			ResultsCount:         subRes.AcceptedCount,
 			OpenHighObservations: openHigh,
+			PerLensCounts:        subRes.PerLensCounts,
 		})
 		if rErr != nil {
 			return nil, rErr

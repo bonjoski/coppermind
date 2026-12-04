@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
-	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/security"
 )
 
@@ -64,17 +63,25 @@ var (
 // EvalTokenClaims cryptographically binds a host-evaluated lens prompt to its exact
 // candidate artifact and lens config, preventing cross-lens or forged submission injection.
 type EvalTokenClaims struct {
-	TokenID      string    `json:"tid"`
-	Project      string    `json:"proj"`
-	Scope        string    `json:"scope,omitempty"`
-	SessionID    string    `json:"sess"`
-	LensName     string    `json:"lens"`
-	TargetID     string    `json:"target_id,omitempty"`
-	TargetSHA256 string    `json:"target_sha256"`
-	InputKind    string    `json:"input_kind,omitempty"`
-	DiffBytes    int       `json:"diff_bytes,omitempty"`
-	IssuedAt     time.Time `json:"iat"`
-	ExpiresAt    time.Time `json:"exp"`
+	TokenID        string    `json:"tid"`
+	Project        string    `json:"proj"`
+	Scope          string    `json:"scope,omitempty"`
+	RepoRootSHA256 string    `json:"repo_sha,omitempty"`
+	SessionID      string    `json:"sess"`
+	LensName       string    `json:"lens,omitempty"`
+	Lenses         []string  `json:"lenses,omitempty"`
+	TargetID       string    `json:"target_id,omitempty"`
+	TargetSHA256   string    `json:"target_sha256"`
+	BaseDiffSHA256 string    `json:"base_sha,omitempty"`
+	InputKind      string    `json:"input_kind,omitempty"`
+	DiffMode       string    `json:"diff_mode,omitempty"`
+	DiffBytes      int       `json:"diff_bytes,omitempty"`
+	IsPartialDiff  bool      `json:"partial,omitempty"`
+	TruncatedCount int       `json:"trunc_cnt,omitempty"`
+	AuditedFiles   []string  `json:"files,omitempty"`
+	VerifyFixIDs   []string  `json:"vfix_ids,omitempty"`
+	IssuedAt       time.Time `json:"iat"`
+	ExpiresAt      time.Time `json:"exp"`
 }
 
 // PreparedLensBundle is returned by coppermind_lens_prepare for zero-API-key evaluation
@@ -85,7 +92,10 @@ type PreparedLensBundle struct {
 	Skipped        bool      `json:"skipped"`
 	SkipReason     string    `json:"skip_reason,omitempty"`
 	LensName       string    `json:"lens"`
+	Lenses         []string  `json:"lenses,omitempty"`
 	InputKind      string    `json:"input_kind,omitempty"`
+	DeltaMode      bool      `json:"delta_mode,omitempty"`
+	DeltaFiles     []string  `json:"delta_files,omitempty"`
 	DiffSHA256     string    `json:"diff_sha256,omitempty"`
 	DiffBytes      int       `json:"diff_bytes,omitempty"`
 	ChangedFiles   []string  `json:"changed_files,omitempty"`
@@ -100,16 +110,20 @@ type PreparedLensBundle struct {
 
 // HostEvalSubmissionResult summarizes deterministic PoC-gate & quarantine outcomes.
 type HostEvalSubmissionResult struct {
-	LensName             string              `json:"lens"`
-	InputKind            string              `json:"input_kind,omitempty"`
-	AcceptedCount        int                 `json:"accepted_count"`
-	DemotedNoPoCCount    int                 `json:"demoted_no_poc_count"`
-	DeduplicatedCount    int                 `json:"deduplicated_count"`
-	CheckedSurfacesCount int                 `json:"checked_surfaces_count"`
-	RubberStampRisk      bool                `json:"rubber_stamp_risk,omitempty"`
-	Warnings             []string            `json:"warnings,omitempty"`
-	Observations         []*brain.MemoryNode `json:"observations,omitempty"`
-	ReceiptID            string              `json:"receipt_id,omitempty"`
+	LensName             string                    `json:"lens"`
+	Lenses               []string                  `json:"lenses,omitempty"`
+	InputKind            string                    `json:"input_kind,omitempty"`
+	AcceptedCount        int                       `json:"accepted_count"`
+	DemotedNoPoCCount    int                       `json:"demoted_no_poc_count"`
+	DeduplicatedCount    int                       `json:"deduplicated_count"`
+	CheckedSurfacesCount int                       `json:"checked_surfaces_count"`
+	RubberStampRisk      bool                      `json:"rubber_stamp_risk,omitempty"`
+	PerLensCounts        map[string]SeverityCounts `json:"per_lens_counts,omitempty"`
+	TrailerLine          string                    `json:"trailer_line,omitempty"`
+	ResolvedPriorCount   int64                     `json:"resolved_prior_count,omitempty"`
+	Warnings             []string                  `json:"warnings,omitempty"`
+	Observations         []*brain.MemoryNode       `json:"observations,omitempty"`
+	ReceiptID            string                    `json:"receipt_id,omitempty"`
 }
 
 // HostEvaluator prepares fenced bundles and validates/ingests host-evaluated JSON findings.
@@ -134,24 +148,8 @@ func ParseAndSanitizeHostFindings(lensName string, rawContent string) (*ModelRes
 	enforceAll := normLens == "security-architect" || normLens == "red-team"
 	for i := range modelResp.Findings {
 		f := &modelResp.Findings[i]
-
-		// Defense-in-depth secret quarantine on remaining auxiliary fields.
-		if f.EntryPoint != "" {
-			if secRes, sErr := security.SanitizeMemory(f.EntryPoint); sErr != nil {
-				f.EntryPoint = "[REDACTED_PRIVATE_KEY]"
-			} else {
-				f.EntryPoint = secRes.SanitizedText
-			}
-		}
-		if f.SiblingInconsistency != "" {
-			if secRes, sErr := security.SanitizeMemory(f.SiblingInconsistency); sErr != nil {
-				f.SiblingInconsistency = "[REDACTED_PRIVATE_KEY]"
-			} else {
-				f.SiblingInconsistency = secRes.SanitizedText
-			}
-		}
-
-		if enforceAll {
+		sanitizeFindingAuxiliaryFields(f)
+		if enforceAll || f.Category == "exploit" {
 			EnforcePoCGate(f)
 		}
 	}
@@ -241,11 +239,6 @@ func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brai
 	if candidate == nil {
 		return nil, fmt.Errorf("candidate artifact is required")
 	}
-	if lens.PrefilterRegex != "" && lens.compiledRegex == nil {
-		if err := lens.Compile(); err != nil {
-			return nil, err
-		}
-	}
 	if strings.TrimSpace(projectName) == "" {
 		projectName = e.project
 	}
@@ -262,8 +255,12 @@ func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brai
 		}, nil
 	}
 
-	// 1. Zero-cost Pre-Filter Gate.
-	if !force && !lens.MatchesPrefilter(candidate.Content) {
+	// 1. Zero-cost Pre-Filter Gate (race-free, non-mutating regex evaluation).
+	matched, mErr := lens.matchesPrefilterSafe(candidate.Content)
+	if mErr != nil {
+		return nil, mErr
+	}
+	if !force && !matched {
 		return &PreparedLensBundle{
 			Skipped:    true,
 			SkipReason: SkipReasonPrefilterNoSinks,
@@ -286,8 +283,8 @@ func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brai
 	}
 	if len(siblings) == 0 && lensUsesSiblingEndpoints(lens.Name) && sanitizedCandidate.Metadata != nil {
 		if rp := strings.TrimSpace(sanitizedCandidate.Metadata["repo_path"]); rp != "" {
-			if cfRaw := strings.TrimSpace(sanitizedCandidate.Metadata["changed_files"]); cfRaw != "" {
-				siblings = ReadLocalSiblingFiles(rp, strings.Split(cfRaw, ","))
+			if cfList := extractCandidateFileList(sanitizedCandidate.Metadata, "changed_files_json", "changed_files"); len(cfList) > 0 {
+				siblings = ReadLocalSiblingFiles(rp, cfList)
 			}
 		}
 	}
@@ -307,33 +304,34 @@ func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brai
 	}
 
 	inputKind := classifyCandidateInputKind(sanitizedCandidate)
+	changedFiles, truncatedFiles, diffMode, isPartial, repoRootSHA := extractCandidateDiffClaims(sanitizedCandidate)
+	auditedFiles := computeAuditedFiles(changedFiles, truncatedFiles)
+	normLensName := strings.ToLower(strings.TrimSpace(lens.Name))
+
 	claims := EvalTokenClaims{
-		TokenID:      tokenID,
-		Project:      projectName,
-		Scope:        strings.TrimSpace(candidate.Scope),
-		SessionID:    strings.TrimSpace(candidate.SessionID),
-		LensName:     lens.Name,
-		TargetID:     strings.TrimSpace(candidate.ID),
-		TargetSHA256: targetSHA,
-		InputKind:    inputKind,
-		DiffBytes:    len(sanitizedCandidate.Content),
-		IssuedAt:     now,
-		ExpiresAt:    expiresAt,
+		TokenID:        tokenID,
+		Project:        projectName,
+		Scope:          strings.TrimSpace(candidate.Scope),
+		RepoRootSHA256: repoRootSHA,
+		SessionID:      strings.TrimSpace(candidate.SessionID),
+		LensName:       normLensName,
+		TargetID:       strings.TrimSpace(candidate.ID),
+		TargetSHA256:   targetSHA,
+		InputKind:      inputKind,
+		DiffMode:       diffMode,
+		DiffBytes:      len(sanitizedCandidate.Content),
+		IsPartialDiff:  isPartial,
+		TruncatedCount: len(truncatedFiles),
+		AuditedFiles:   auditedFiles,
+		IssuedAt:       now,
+		ExpiresAt:      expiresAt,
 	}
 	token, err := e.signToken(claims)
 	if err != nil {
 		return nil, err
 	}
 
-	var changedFiles, truncatedFiles, warnings []string
-	if sanitizedCandidate.Metadata != nil {
-		if cf := strings.TrimSpace(sanitizedCandidate.Metadata["changed_files"]); cf != "" {
-			changedFiles = strings.Split(cf, ",")
-		}
-		if tf := strings.TrimSpace(sanitizedCandidate.Metadata["truncated_files"]); tf != "" {
-			truncatedFiles = strings.Split(tf, ",")
-		}
-	}
+	var warnings []string
 	if inputKind == "inline_prose" {
 		warnings = append(warnings, "inline_prose_not_real_diff: pass repo_path and diff_mode='working' to bind audit to the actual git diff")
 	}
@@ -344,7 +342,7 @@ func (e *DefaultHostEvaluator) PrepareWithManager(ctx context.Context, mgr *brai
 	return &PreparedLensBundle{
 		EvalToken:      token,
 		Skipped:        false,
-		LensName:       lens.Name,
+		LensName:       normLensName,
 		InputKind:      inputKind,
 		DiffSHA256:     targetSHA,
 		DiffBytes:      len(sanitizedCandidate.Content),
@@ -404,48 +402,83 @@ func (e *DefaultHostEvaluator) SubmitWithManager(ctx context.Context, mgr *brain
 	}
 
 	// 5. Parse, sanitize, quarantine secrets, and enforce PoC gate via shared pipeline.
-	modelResp, err := ParseAndSanitizeHostFindings(claims.LensName, rawFindings)
+	var modelResp *ModelResponse
+	if claims.IsBatch() {
+		modelResp, err = ParseAndSanitizeBatchHostFindings(claims.Lenses, rawFindings)
+	} else {
+		modelResp, err = ParseAndSanitizeHostFindings(claims.LensName, rawFindings)
+	}
 	if err != nil {
 		return nil, err
 	}
 
+	activeLenses := claims.ActiveLenses()
+	lensLabel := BatchLensLabel(activeLenses)
+	validSurfaces := countValidCheckedSurfaces(modelResp.CheckedSurfaces)
+	minSurfaces := len(activeLenses)
+	if minSurfaces < 1 {
+		minSurfaces = 1
+	}
+
+	perLensCounts := make(map[string]SeverityCounts, len(activeLenses))
+	for _, l := range activeLenses {
+		perLensCounts[l] = SeverityCounts{}
+	}
+
 	result := &HostEvalSubmissionResult{
-		LensName:             claims.LensName,
+		LensName:             lensLabel,
 		InputKind:            claims.InputKind,
-		CheckedSurfacesCount: len(modelResp.CheckedSurfaces),
+		CheckedSurfacesCount: validSurfaces,
+		PerLensCounts:        perLensCounts,
+	}
+	if claims.IsBatch() {
+		result.Lenses = activeLenses
 	}
 	if claims.InputKind == "inline_prose" {
 		result.Warnings = append(result.Warnings, "audited inline_prose rather than real git_diff")
 	}
-	if len(modelResp.Findings) == 0 && len(modelResp.CheckedSurfaces) == 0 {
+	if validSurfaces < minSurfaces {
 		result.RubberStampRisk = true
-		result.Warnings = append(result.Warnings, "zero findings submitted with empty checked_surfaces; list inspected files/invariants to confirm a real audit")
+		result.Warnings = append(result.Warnings, fmt.Sprintf("insufficient checked_surfaces (%d valid unique >=8-char entries; required >=%d); list inspected files/invariants per lens to confirm a real audit", validSurfaces, minSurfaces))
 	}
 
 	if len(modelResp.Findings) == 0 {
+		result.TrailerLine = formatLensTrailer(activeLenses, perLensCounts, claims.Scope)
 		return result, nil
 	}
 
-	obsSessionID := claims.SessionID
-	if obsSessionID == "" {
-		obsSessionID = cleanSession
-	}
-	if obsSessionID == "" {
-		obsSessionID = "default"
-	}
+	obsSessionID := normalizeObsSessionID(claims.SessionID, cleanSession)
 
 	var parentIDs []string
 	if claims.TargetID != "" {
 		parentIDs = []string{claims.TargetID}
 	}
 
-	// 6. Persist verified derived observations with ComputeDedupHash idempotency.
-	for _, finding := range modelResp.Findings {
+	// 6. Persist verified derived observations with severity-preserving cross-lens & DB idempotency.
+	findingsToProcess := modelResp.Findings
+	if claims.IsBatch() {
+		var crossDropped int
+		findingsToProcess, crossDropped = deduplicateBatchFindings(claims.Project, claims.Scope, claims.TargetSHA256, modelResp.Findings)
+		result.DeduplicatedCount += crossDropped
+	}
+
+	for _, finding := range findingsToProcess {
+		findingLens := strings.ToLower(strings.TrimSpace(claims.LensName))
+		if claims.IsBatch() {
+			findingLens = finding.Lens
+		}
+
 		if finding.UnverifiedPoC {
 			result.DemotedNoPoCCount++
 		}
 
-		dedupHash := ComputeDedupHash(claims.Project, claims.LensName, claims.TargetSHA256, finding.Summary)
+		// Always attribute active severity counts before DB dedup skip so repeat submits against
+		// an unmodified diff never emit a false-clean "=0" trailer or zeroed receipt counts.
+		cnt := perLensCounts[findingLens]
+		cnt.Add(finding.Severity)
+		perLensCounts[findingLens] = cnt
+
+		dedupHash := ComputeDedupHash(claims.Project, findingLens, claims.TargetSHA256, finding.Summary)
 
 		if mgr != nil {
 			if existing, err := mgr.GetByDedupHash(ctx, dedupHash); err == nil && existing != nil {
@@ -454,8 +487,8 @@ func (e *DefaultHostEvaluator) SubmitWithManager(ctx context.Context, mgr *brain
 			}
 		}
 
-		obsContent := formatObservationContent(claims.LensName, finding)
-		meta := buildObservationMetadata(claims, finding)
+		obsContent := formatObservationContent(findingLens, finding)
+		meta := buildObservationMetadata(claims, findingLens, finding)
 
 		if mgr != nil {
 			obsNode, err := mgr.Remember(ctx, brain.RememberRequest{
@@ -466,7 +499,7 @@ func (e *DefaultHostEvaluator) SubmitWithManager(ctx context.Context, mgr *brain
 				Provenance:    brain.ProvenanceLocalWorkspace,
 				Metadata:      meta,
 				Derived:       true,
-				SourceLens:    claims.LensName,
+				SourceLens:    findingLens,
 				ParentIDs:     parentIDs,
 				Severity:      finding.Severity,
 				Status:        "open",
@@ -479,9 +512,12 @@ func (e *DefaultHostEvaluator) SubmitWithManager(ctx context.Context, mgr *brain
 			}
 			result.Observations = append(result.Observations, obsNode)
 		}
+
 		result.AcceptedCount++
 	}
 
+	result.PerLensCounts = perLensCounts
+	result.TrailerLine = formatLensTrailer(activeLenses, perLensCounts, claims.Scope)
 	return result, nil
 }
 
@@ -531,7 +567,35 @@ func (e *DefaultHostEvaluator) verifySignatureAndDecode(evalToken string) (*Eval
 		return nil, ErrEvalTokenInvalid
 	}
 
-	if claims.TokenID == "" || claims.LensName == "" || claims.TargetSHA256 == "" || claims.ExpiresAt.IsZero() {
+	if claims.TokenID == "" || claims.TargetSHA256 == "" || claims.ExpiresAt.IsZero() {
+		return nil, ErrEvalTokenInvalid
+	}
+	hasSingle := claims.LensName != ""
+	hasBatch := len(claims.Lenses) > 0
+	if hasSingle == hasBatch {
+		return nil, ErrEvalTokenInvalid
+	}
+	if hasSingle {
+		norm := strings.ToLower(strings.TrimSpace(claims.LensName))
+		if norm == "" || norm != claims.LensName {
+			return nil, ErrEvalTokenInvalid
+		}
+	}
+	if hasBatch {
+		if len(claims.Lenses) < 2 || len(claims.Lenses) > MaxBatchLenses {
+			return nil, ErrEvalTokenInvalid
+		}
+		for i, l := range claims.Lenses {
+			norm := strings.ToLower(strings.TrimSpace(l))
+			if norm == "" || norm != l {
+				return nil, ErrEvalTokenInvalid
+			}
+			if i > 0 && claims.Lenses[i-1] >= l {
+				return nil, ErrEvalTokenInvalid
+			}
+		}
+	}
+	if len(claims.AuditedFiles) > MaxAuditedFilesInClaims || len(claims.VerifyFixIDs) > MaxVerifyFixIDsInClaims {
 		return nil, ErrEvalTokenInvalid
 	}
 	return &claims, nil
@@ -681,115 +745,10 @@ func looksLikeSourceCode(s string) bool {
 }
 
 func recallContextForLens(ctx context.Context, mgr *brain.Manager, lens *LensConfig, candidate *brain.MemoryNode) []*brain.MemoryNode {
-	if mgr == nil || len(lens.RecallCategories) == 0 || strings.TrimSpace(candidate.Content) == "" {
+	if lens == nil {
 		return nil
 	}
-
-	var generalBuckets [][]*brain.MemoryNode
-	var radarBuckets [][]*brain.MemoryNode
-	seen := make(map[string]bool)
-	if candidate.ID != "" {
-		seen[candidate.ID] = true
-	}
-
-	falseDerived := false
-	radarScope := deriveRadarScope(candidate.Scope)
-
-	for _, cat := range lens.RecallCategories {
-		var recalled []*brain.SearchResult
-		var err error
-
-		if isRadarCategory(cat) {
-			// Bridge threat-radar baselines stored under sibling "<org>/radar" scope,
-			// which ModeAncestors would otherwise hard-exclude. Strictly restricted to
-			// industry_radar and threat_mitigation categories so sibling repo scopes stay isolated.
-			if radarScope != "" {
-				recalled, err = mgr.Recall(ctx, brain.RecallRequest{
-					Category:    cat,
-					Scope:       radarScope,
-					ScopeMode:   scope.ModeExact,
-					ActiveScope: radarScope,
-					Query:       candidate.Content,
-					Limit:       3,
-					MinScore:    0.0,
-					Hybrid:      true,
-					Derived:     &falseDerived,
-				})
-			}
-			// Fallback to ancestor/global scope for flat or vault-global radar memories.
-			if err != nil || len(recalled) == 0 {
-				var scMode scope.Mode
-				if candidate.Scope != "" {
-					scMode = scope.ModeAncestors
-				}
-				recalled, err = mgr.Recall(ctx, brain.RecallRequest{
-					Category:    cat,
-					Scope:       candidate.Scope,
-					ScopeMode:   scMode,
-					ActiveScope: candidate.Scope,
-					Query:       candidate.Content,
-					Limit:       3,
-					MinScore:    0.0,
-					Hybrid:      true,
-					Derived:     &falseDerived,
-				})
-			}
-		} else {
-			var scMode scope.Mode
-			if candidate.Scope != "" {
-				scMode = scope.ModeAncestors
-			}
-			recalled, err = mgr.Recall(ctx, brain.RecallRequest{
-				SessionID:   candidate.SessionID,
-				Category:    cat,
-				Scope:       candidate.Scope,
-				ScopeMode:   scMode,
-				ActiveScope: candidate.Scope,
-				Query:       candidate.Content,
-				Limit:       3,
-				MinScore:    0.0,
-				Hybrid:      true,
-				Derived:     &falseDerived,
-			})
-			if (err != nil || len(recalled) == 0) && candidate.SessionID != "" {
-				// Fallback to project-wide recall (preserving scope ancestor inheritance) so shared ADRs/RFCs are included.
-				recalled, err = mgr.Recall(ctx, brain.RecallRequest{
-					Category:    cat,
-					Scope:       candidate.Scope,
-					ScopeMode:   scMode,
-					ActiveScope: candidate.Scope,
-					Query:       candidate.Content,
-					Limit:       3,
-					MinScore:    0.0,
-					Hybrid:      true,
-					Derived:     &falseDerived,
-				})
-			}
-		}
-		if err != nil {
-			continue
-		}
-		var bucket []*brain.MemoryNode
-		for _, r := range recalled {
-			if r != nil && r.Node != nil && !r.Node.Derived && !seen[r.Node.ID] {
-				seen[r.Node.ID] = true
-				bucket = append(bucket, r.Node)
-			}
-		}
-		if len(bucket) > 0 {
-			if isRadarCategory(cat) {
-				radarBuckets = append(radarBuckets, bucket)
-			} else {
-				generalBuckets = append(generalBuckets, bucket)
-			}
-		}
-	}
-
-	// Round-robin interleave across category buckets so earlier categories never starve
-	// accepted-rfc, learning, knowledge-base, or decision nodes under MaxContextMemories.
-	out := roundRobinBuckets(generalBuckets, MaxContextMemories)
-	out = append(out, roundRobinBuckets(radarBuckets, MaxRadarMemories)...)
-	return out
+	return recallContextForCategories(ctx, mgr, lens.RecallCategories, candidate, MaxContextMemories)
 }
 
 func roundRobinBuckets(buckets [][]*brain.MemoryNode, limit int) []*brain.MemoryNode {
@@ -845,9 +804,9 @@ func formatObservationContent(lensName string, finding Finding) string {
 	return obsContent
 }
 
-func buildObservationMetadata(claims *EvalTokenClaims, finding Finding) map[string]string {
+func buildObservationMetadata(claims *EvalTokenClaims, findingLens string, finding Finding) map[string]string {
 	meta := map[string]string{
-		"lens":             claims.LensName,
+		"lens":             findingLens,
 		"severity":         finding.Severity,
 		"finding_category": finding.Category,
 		"project":          claims.Project,
@@ -857,8 +816,14 @@ func buildObservationMetadata(claims *EvalTokenClaims, finding Finding) map[stri
 	if claims.Scope != "" {
 		meta["scope"] = claims.Scope
 	}
+	if claims.RepoRootSHA256 != "" {
+		meta["repo_root_sha256"] = claims.RepoRootSHA256
+	}
 	if claims.InputKind != "" {
 		meta["input_kind"] = claims.InputKind
+	}
+	if claims.DiffMode != "" {
+		meta["diff_mode"] = claims.DiffMode
 	}
 	if finding.EntryPoint != "" {
 		meta["entry_point"] = finding.EntryPoint
