@@ -180,6 +180,7 @@ var (
 	reGitHubNoreply  = regexp.MustCompile(`(?i)^[0-9]+\+[a-z0-9-]+@users\.noreply\.github\.com$`)
 	reCodeImportPath = regexp.MustCompile(`^(?:https?://)?(?:github\.com|gitlab\.com|golang\.org|gopkg\.in|modernc\.org|google\.golang\.org)/[A-Za-z0-9._/\-]+$`)
 	reFileSymbolRef  = regexp.MustCompile(`^[A-Za-z0-9_./-]+\.(?:go|py|rs|kt|swift|ts|js|sh|yaml|yml|json|sql|md|rb|c|h)(?::[A-Za-z0-9_.*()-]+)?$`)
+	reKebabFilename  = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)+\.(?:go|py|rs|kt|swift|ts|js|sh|yaml|yml|json|sql|md|rb|c|h)$`)
 )
 
 func isBenignStructuredToken(word string) bool {
@@ -209,21 +210,94 @@ func isBenignStructuredToken(word string) bool {
 }
 
 // isBenignCodeLocationOrIdentifier returns true for pure alphabetic/underscore code identifiers
-// or file:symbol/file:line code references (such as "pkg/lenses/gitdiff.go:ReadLocalSiblingFiles")
-// that contain no opaque high-entropy secret segments.
+// or file:symbol/file:line code references (such as "pkg/lenses/gitdiff.go:ReadLocalSiblingFiles"
+// or date-prefixed kebab-case doc/source filenames) that contain no opaque high-entropy secret segments.
 func isBenignCodeLocationOrIdentifier(s string) bool {
 	if rePureAlphaIdent.MatchString(s) || reGitHubNoreply.MatchString(s) {
 		return true
 	}
 	if reFileSymbolRef.MatchString(s) {
+		var suspiciousTail strings.Builder
 		for _, seg := range strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == ':' }) {
-			if len(seg) >= 20 && !rePureAlphaIdent.MatchString(seg) && hasSecretCharMix(seg) && hasHighEntropySegment(seg, 20, 4.2) {
-				return false
+			if rePureAlphaIdent.MatchString(seg) || isBenignKebabFilenameSegment(seg) {
+				continue
 			}
+			if len(seg) >= 12 && hasSecretCharMix(seg) {
+				if len(seg) >= 20 && hasHighEntropySegment(seg, 20, 4.2) {
+					return false
+				}
+				suspiciousTail.WriteString(seg)
+			}
+		}
+		if tail := suspiciousTail.String(); len(tail) >= 24 && hasHighEntropySegment(tail, 24, 4.2) {
+			return false
 		}
 		return true
 	}
 	return false
+}
+
+// isBenignKebabFilenameSegment allows strictly lowercase hyphenated source/doc filenames
+// (e.g. "2026-12-03-coppermind-lens-convergence-batching-and-delta-audit-rfc.md" or
+// "03c-zero-api-key-host-evaluated-lenses.md") while rejecting uppercase, embedded opaque tokens,
+// or split multi-segment hex/alphanumeric credentials fail-closed.
+func isBenignKebabFilenameSegment(seg string) bool {
+	if !reKebabFilename.MatchString(seg) {
+		return false
+	}
+	dotIdx := strings.LastIndexByte(seg, '.')
+	if dotIdx <= 0 {
+		return false
+	}
+	parts := strings.Split(seg[:dotIdx], "-")
+	if len(parts) < 2 {
+		return false
+	}
+
+	idx := 0
+	// Allow a single leading YYYY-MM-DD date prefix.
+	if len(parts) >= 4 &&
+		len(parts[0]) == 4 && isAllDigits(parts[0]) &&
+		len(parts[1]) == 2 && isAllDigits(parts[1]) &&
+		len(parts[2]) == 2 && isAllDigits(parts[2]) {
+		idx = 3
+	}
+
+	alphaWords := 0
+	nonAlphaParts := 0
+	nonAlphaChars := 0
+	for _, p := range parts[idx:] {
+		if len(p) == 0 || len(p) > 24 {
+			return false
+		}
+		if isAllLowerAlpha(p) {
+			alphaWords++
+			continue
+		}
+		// Non-pure-alpha segments (e.g. "v2", "03c", "sha256", "ed25519") are strictly bounded
+		// so split hex/alphanumeric secrets cannot accumulate enough entropy to evade redaction.
+		if len(p) > 7 {
+			return false
+		}
+		nonAlphaParts++
+		nonAlphaChars += len(p)
+		if nonAlphaParts > 3 || nonAlphaChars > 8 {
+			return false
+		}
+	}
+	return alphaWords >= 2
+}
+
+func isAllLowerAlpha(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < 'a' || r > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 // splitCodeTokens breaks chained code expressions (e.g. ".setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG")

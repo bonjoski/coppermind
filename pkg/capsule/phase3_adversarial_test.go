@@ -43,20 +43,20 @@ func TestMentorLens_ZeroConfigEmbeddedDefaults(t *testing.T) {
 		t.Fatalf("expected brand-new SQLite mentor_cards table to be empty, got %d rows", len(dbCards))
 	}
 
-	// Confirm embedded default catalog loads all 3 packs / 18 curated cards cleanly.
+	// Confirm embedded default catalog loads all 4 packs / 23 curated cards cleanly.
 	embeddedManifests, err := capsule.DefaultMentorManifests()
 	if err != nil {
 		t.Fatalf("DefaultMentorManifests failed: %v", err)
 	}
-	if len(embeddedManifests) != 3 {
-		t.Fatalf("expected 3 embedded mentor manifests, got %d", len(embeddedManifests))
+	if len(embeddedManifests) != 4 {
+		t.Fatalf("expected 4 embedded mentor manifests, got %d", len(embeddedManifests))
 	}
 	embeddedRecords, err := capsule.DefaultMentorCardRecords()
 	if err != nil {
 		t.Fatalf("DefaultMentorCardRecords failed: %v", err)
 	}
-	if len(embeddedRecords) != 18 {
-		t.Fatalf("expected 18 embedded mentor cards, got %d", len(embeddedRecords))
+	if len(embeddedRecords) != 23 {
+		t.Fatalf("expected 23 embedded mentor cards, got %d", len(embeddedRecords))
 	}
 
 	mentorLens := lenses.NewSQLiteMentorLens(store, embedding.NewLocalHashEmbedder(128))
@@ -84,6 +84,36 @@ func TestMentorLens_ZeroConfigEmbeddedDefaults(t *testing.T) {
 			query:        "openai anthropic api_key .env credentials notebook",
 			sdks:         []string{"openai", "anthropic"},
 			wantCardHint: "keyless",
+		},
+		{
+			name:         "convergence_allowlist_gate",
+			query:        "allowlist denylist interpreter launcher json-rpc uri scheme security gate",
+			sdks:         []string{"go"},
+			wantCardHint: "scg-01-",
+		},
+		{
+			name:         "convergence_cross_os_path",
+			query:        "cross-os filepath unc drive-relative file:// canonicalize whitespace",
+			sdks:         []string{"go"},
+			wantCardHint: "scg-02-",
+		},
+		{
+			name:         "convergence_canonical_parser",
+			query:        "jsonc yaml parser regex merge map recursion fuzz ast config",
+			sdks:         []string{"go"},
+			wantCardHint: "scg-03-",
+		},
+		{
+			name:         "convergence_fifo_symlink_io",
+			query:        "openroot lstat fifo mkfifo nonblock nofollow unix socket toctou",
+			sdks:         []string{"go"},
+			wantCardHint: "scg-04-",
+		},
+		{
+			name:         "convergence_bounded_telemetry",
+			query:        "telemetry rate limit token bucket ring buffer counter flood concurrency",
+			sdks:         []string{"go"},
+			wantCardHint: "scg-05-",
 		},
 	}
 
@@ -140,6 +170,74 @@ func TestMentorLens_ZeroConfigEmbeddedDefaults(t *testing.T) {
 	}
 	if toolRes.IsError || len(toolRes.Content) == 0 || !strings.Contains(toolRes.Content[0].Text, capsule.TierMentorCapsule) {
 		t.Fatalf("expected zero-config MCP mentor nudge with %s, got: %+v", capsule.TierMentorCapsule, toolRes)
+	}
+
+	// Verify merge-by-ID behavior: importing a custom capsule into a non-empty vault MUST NOT
+	// shadow built-in convergence guardrail cards, while matching IDs still allow user overrides.
+	customManifest := &capsule.MentorCapsuleManifest{
+		SchemaVersion: capsule.MentorSchemaVersion,
+		Name:          "custom-local-pack",
+		Version:       "1.0.0",
+		Author:        "tester",
+		CreatedAt:     time.Now().UTC(),
+		AuthorityTier: capsule.TierMentorCapsule,
+		Cards: []capsule.MentorCard{
+			{
+				ID:              "custom-01-extra",
+				Domain:          "custom",
+				Triggers:        []string{"custom-widget"},
+				Title:           "Custom Widget Rule",
+				DeterministicEq: "Like a typed schema check for custom widgets.",
+				SecureDefault:   "Validate custom widget options before serialization.",
+				WhyOneLiner:     "Malformed widget configs fail silently in downstream workers.",
+			},
+			{
+				ID:              "scg-01-allowlist-security-gates",
+				Domain:          "convergence-guardrails",
+				Triggers:        []string{"allowlist", "denylist", "launcher", "uri scheme"},
+				Title:           "Custom Override Allowlist Gate",
+				DeterministicEq: "Override analogy for allowlist gate verification.",
+				SecureDefault:   "Enforce custom org allowlist gate before launching child tools.",
+				WhyOneLiner:     "Imported capsule overrides take precedence when card IDs match.",
+			},
+		},
+	}
+	customManifest.MerkleRoot = capsule.ComputeMerkleRoot(customManifest.Cards)
+	if _, err := capsule.PersistVerifiedMentorManifest(ctx, store, customManifest, capsule.MentorImportOptions{AllowUnsigned: true}); err != nil {
+		t.Fatalf("PersistVerifiedMentorManifest custom failed: %v", err)
+	}
+
+	// Non-overridden built-in guardrail card (scg-04) MUST still be returned even though DB is non-empty!
+	fifoNudges, err := mentorLens.MatchContext(ctx, "openroot lstat fifo mkfifo nonblock nofollow", nil, 2)
+	if err != nil {
+		t.Fatalf("MatchContext after custom import failed: %v", err)
+	}
+	foundBuiltIn := false
+	for _, n := range fifoNudges {
+		if n.CardID == "scg-04-confinement-fifo-symlink-safe-io" {
+			foundBuiltIn = true
+		}
+	}
+	if !foundBuiltIn {
+		t.Fatalf("expected built-in scg-04 card to remain active after custom import (no shadowing), got: %+v", fifoNudges)
+	}
+
+	// Overridden ID (scg-01) MUST return the imported custom version instead of the embedded default.
+	overrideNudges, err := mentorLens.MatchContext(ctx, "allowlist denylist launcher uri scheme", nil, 2)
+	if err != nil {
+		t.Fatalf("MatchContext override check failed: %v", err)
+	}
+	foundOverride := false
+	for _, n := range overrideNudges {
+		if n.CardID == "scg-01-allowlist-security-gates" {
+			if n.Title != "Custom Override Allowlist Gate" {
+				t.Fatalf("expected imported override title for scg-01, got %q", n.Title)
+			}
+			foundOverride = true
+		}
+	}
+	if !foundOverride {
+		t.Fatalf("expected overridden scg-01 card in results, got: %+v", overrideNudges)
 	}
 }
 

@@ -212,31 +212,28 @@ func runHardenedGit(ctx context.Context, dir string, args ...string) (string, bo
 		"-c", "filter.lfs.clean=",
 		"-c", "filter.lfs.smudge=",
 		"-c", "filter.lfs.process=",
+		"-c", "log.showSignature=false",
+		"-c", "gpg.program=",
+		"-c", "gpg.openpgp.program=",
+		"-c", "gpg.ssh.program=",
+		"-c", "gpg.x509.program=",
 		"-c", "protocol.ext.allow=never",
 	}
 	// Neutralize every configured filter.<driver>.(clean|smudge|process) key across local,
 	// worktree, global, and system configs via GIT_CONFIG_COUNT/KEY/VALUE env vars (which safely
 	// handle subsection names containing '=' such as filter.a=b.clean without -c splitting).
-	var extraEnv []string
-	if len(args) > 0 && (args[0] == "diff" || args[0] == "show") {
-		filterKeys, fkErr := discoverGitFilterKeys(ctx, dir)
+	var hardenedEnv []string
+	if gitSubcommandNeedsFilterNeutralization(args) {
+		env, fkErr := DiscoverGitFilterNeutralizeEnv(ctx, dir)
 		if fkErr != nil {
 			return "", false, fmt.Errorf("failed scanning git filter config fail-closed: %w", fkErr)
 		}
-		if len(filterKeys) > 0 {
-			extraEnv = append(extraEnv, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(filterKeys)))
-			for i, k := range filterKeys {
-				extraEnv = append(extraEnv,
-					fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, k),
-					fmt.Sprintf("GIT_CONFIG_VALUE_%d=", i),
-				)
-			}
-		}
+		hardenedEnv = env
 	}
 	fullArgs := append(baseArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	if len(extraEnv) > 0 {
-		cmd.Env = append(stripGitConfigEnv(os.Environ()), extraEnv...)
+	if len(hardenedEnv) > 0 {
+		cmd.Env = hardenedEnv
 	}
 	var stdout, stderr bytes.Buffer
 	pipe, err := cmd.StdoutPipe()
@@ -272,6 +269,64 @@ func runHardenedGit(ctx context.Context, dir string, args ...string) (string, bo
 		return "", false, waitErr
 	}
 	return stdout.String(), false, nil
+}
+
+// DiscoverGitFilterNeutralizeEnv returns a sanitized copy of os.Environ() with
+// GIT_CONFIG_COUNT/KEY/VALUE overrides neutralizing every configured
+// filter.<driver>.(clean|smudge|process) key in dir (including subsection names containing '=').
+// Returns (nil, nil) when no filter keys are configured, or an error fail-closed if scanning fails.
+func DiscoverGitFilterNeutralizeEnv(ctx context.Context, dir string) ([]string, error) {
+	filterKeys, err := discoverGitFilterKeys(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(filterKeys) == 0 {
+		return nil, nil
+	}
+	extraEnv := make([]string, 0, 1+len(filterKeys)*2)
+	extraEnv = append(extraEnv, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(filterKeys)))
+	for i, k := range filterKeys {
+		extraEnv = append(extraEnv,
+			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, k),
+			fmt.Sprintf("GIT_CONFIG_VALUE_%d=", i),
+		)
+	}
+	return append(stripGitConfigEnv(os.Environ()), extraEnv...), nil
+}
+
+// GitSubcommandNeedsFilterNeutralization reports fail-closed whether git args should run with
+// filter.<driver>.(clean|smudge|process) neutralization. Returns false ONLY for strictly known
+// metadata-only subcommands ("rev-parse", "ls-files") preceded solely by known-safe flags
+// (--no-pager, -c <kv>, -C <dir>); every other subcommand or unrecognized global flag returns true.
+func GitSubcommandNeedsFilterNeutralization(args []string) bool {
+	return gitSubcommandNeedsFilterNeutralization(args)
+}
+
+func gitSubcommandNeedsFilterNeutralization(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch a {
+		case "--no-pager":
+			continue
+		case "-c", "-C":
+			if i+1 >= len(args) {
+				return true
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			// Unrecognized global flag (e.g. --namespace, --config-env) -> fail closed.
+			return true
+		}
+		switch a {
+		case "rev-parse", "ls-files":
+			return false
+		default:
+			return true
+		}
+	}
+	return true
 }
 
 // discoverGitFilterKeys performs a pure read-only git config scan across local, worktree,
@@ -317,9 +372,10 @@ func discoverGitFilterKeys(ctx context.Context, dir string) ([]string, error) {
 func stripGitConfigEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "GIT_CONFIG_COUNT=") ||
-			strings.HasPrefix(kv, "GIT_CONFIG_KEY_") ||
-			strings.HasPrefix(kv, "GIT_CONFIG_VALUE_") {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "GIT_CONFIG_COUNT=") ||
+			strings.HasPrefix(upper, "GIT_CONFIG_KEY_") ||
+			strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
 			continue
 		}
 		out = append(out, kv)

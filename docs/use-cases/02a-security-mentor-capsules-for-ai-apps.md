@@ -20,7 +20,7 @@ Developers who instinctively parameterize SQL queries often hit unfamiliar failu
 
 ## Zero-Config Local Quickstart (Out of the Box)
 
-All **3 curated v1.0 mentor packs (18 cards)** plus the **10 PO abuse-case criteria** are embedded directly into the `coppermind` binary via `//go:embed`. On a brand-new workstation with an empty local SQLite vault, passive ideation nudges work **immediately with zero setup**:
+All **4 curated v1.0 mentor packs (23 cards — including 5 shift-left convergence guardrails)** plus the **10 PO abuse-case criteria** are embedded directly into the `coppermind` binary via `//go:embed`. On a brand-new workstation with an empty local SQLite vault, passive ideation nudges work **immediately with zero setup**:
 
 ### 1. Run Passive Mentor Recall Immediately (`< 5ms`, `<= 120` tokens/nudge)
 
@@ -47,7 +47,7 @@ Copy the relevant snippet from [`starter-pack/`](../../starter-pack/) into your 
 * [`starter-pack/.cursorrules.snippet`](../../starter-pack/.cursorrules.snippet) — Cursor
 * [`starter-pack/CLAUDE.md.snippet`](../../starter-pack/CLAUDE.md.snippet) — Claude Code
 
-Over MCP, your assistant calls `coppermind_recall` with `lens="mentor"` (which also falls back automatically to the 18 embedded defaults until custom capsules are imported):
+Over MCP, your assistant calls `coppermind_recall` with `lens="mentor"` (which always merges the 23 embedded default cards by ID alongside any imported custom capsules, while letting imported overrides win on matching card IDs):
 ```json
 {
   "name": "coppermind_recall",

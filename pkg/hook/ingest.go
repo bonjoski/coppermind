@@ -2,6 +2,7 @@ package hook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -138,10 +139,16 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 	commitMsg, _ := runGit(ctx, repoRoot, "log", "-1", "--pretty=%s", commitSHA)
 	commitTrailers, _ := runGit(ctx, repoRoot, "log", "-1", "--pretty=%(trailers:key=Coppermind-Lenses,valueonly)", commitSHA)
 	commitAuthor, _ := runGit(ctx, repoRoot, "log", "-1", "--pretty=%an", commitSHA)
-	sigValid, _ := runGit(ctx, repoRoot, "log", "-1", "--pretty=%G?", commitSHA)
+	sigValid := verifyCommitSignatureSafe(ctx, repoRoot, commitSHA)
 	branchName, _ := runGit(ctx, repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
-	diffFiles, _ := runGit(ctx, repoRoot, "diff-tree", "--no-commit-id", "--name-status", "-r", commitSHA)
-	diffPatch, _ := runGit(ctx, repoRoot, "show", "--no-color", "--unified=1", "--format=", commitSHA)
+	diffFiles, err := runGit(ctx, repoRoot, "diff-tree", "--no-commit-id", "--name-status", "-r", commitSHA)
+	if err != nil {
+		return nil, fmt.Errorf("failed reading commit file list fail-closed: %w", err)
+	}
+	diffPatch, err := runGit(ctx, repoRoot, "show", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=1", "--format=", commitSHA)
+	if err != nil {
+		return nil, fmt.Errorf("failed reading commit diff fail-closed: %w", err)
+	}
 
 	commitMsg = strings.TrimSpace(commitMsg)
 	commitAuthor = strings.TrimSpace(commitAuthor)
@@ -371,6 +378,67 @@ func parseZeroFindingLenses(trailerText string) map[string]bool {
 	return out
 }
 
+// verifyCommitSignatureSafe verifies HEAD commit signature status (%G?) ONLY after confirming
+// no untrusted repo-local or worktree git config overrides gpg.*.program or allowedSignersFile.
+// Fails closed ("") on any repo-local/worktree override or config scan error so malicious
+// .git/config files can neither execute arbitrary gpg.program binaries nor forge GOODSIG status.
+func verifyCommitSignatureSafe(ctx context.Context, repoRoot, commitSHA string) string {
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	scanDir := repoRoot
+	if scanDir == "" {
+		scanDir = "."
+	}
+	scanCmd := exec.CommandContext(tctx, "git",
+		"--no-pager",
+		"-C", scanDir,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath="+os.DevNull,
+		"config", "--show-scope", "--includes", "--name-only", "--get-regexp",
+		`^gpg(\..+)?\.`,
+	)
+	out, err := scanCmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			// Unexpected git config error -> fail closed as unsigned.
+			return ""
+		}
+	} else {
+		for _, line := range strings.Split(string(out), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			fields := strings.Fields(trimmed)
+			if len(fields) == 0 {
+				continue
+			}
+			scopeName := strings.ToLower(fields[0])
+			// Allow ONLY host-owned global/system GPG configuration; reject local/worktree/command overrides.
+			if scopeName != "global" && scopeName != "system" {
+				return ""
+			}
+		}
+	}
+
+	verifyCmd := exec.CommandContext(tctx, "git",
+		"--no-pager",
+		"-C", scanDir,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath="+os.DevNull,
+		"-c", "core.quotepath=false",
+		"-c", "protocol.ext.allow=never",
+		"log", "-1", "--pretty=%G?", commitSHA,
+	)
+	sigOut, sErr := verifyCmd.Output()
+	if sErr != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(sigOut))
+}
+
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -379,12 +447,36 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=" + os.DevNull,
 		"-c", "core.quotepath=false",
+		"-c", "diff.external=",
+		"-c", "filter.lfs.clean=",
+		"-c", "filter.lfs.smudge=",
+		"-c", "filter.lfs.process=",
+		"-c", "log.showSignature=false",
+		"-c", "gpg.program=",
+		"-c", "gpg.openpgp.program=",
+		"-c", "gpg.ssh.program=",
+		"-c", "gpg.x509.program=",
 		"-c", "protocol.ext.allow=never",
+	}
+	var hardenedEnv []string
+	if lenses.GitSubcommandNeedsFilterNeutralization(args) {
+		scanDir := dir
+		if scanDir == "" {
+			scanDir = "."
+		}
+		env, fkErr := lenses.DiscoverGitFilterNeutralizeEnv(tctx, scanDir)
+		if fkErr != nil {
+			return "", fmt.Errorf("failed scanning git filter config fail-closed: %w", fkErr)
+		}
+		hardenedEnv = env
 	}
 	fullArgs := append(hardened, args...)
 	cmd := exec.CommandContext(tctx, "git", fullArgs...)
 	if dir != "" {
 		cmd.Dir = dir
+	}
+	if len(hardenedEnv) > 0 {
+		cmd.Env = hardenedEnv
 	}
 	out, err := cmd.Output()
 	if err != nil {

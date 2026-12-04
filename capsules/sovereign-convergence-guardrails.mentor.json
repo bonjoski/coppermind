@@ -1,0 +1,131 @@
+{
+  "schema_version": "bonjoski-mentor-v1",
+  "name": "sovereign-convergence-guardrails",
+  "version": "1.0.0",
+  "author": "bonjoski",
+  "created_at": "2026-12-04T00:00:00Z",
+  "authority_tier": "TIER_2_MENTOR_CAPSULE",
+  "merkle_root": "18954ac4763290c0f92a617e749a62f69d5295269cb8bf95b18e8db3ea038ebe",
+  "cards": [
+    {
+      "id": "scg-01-allowlist-security-gates",
+      "domain": "convergence-guardrails",
+      "triggers": [
+        "allowlist",
+        "denylist",
+        "blacklist",
+        "launcher",
+        "interpreter",
+        "json-rpc",
+        "rpc",
+        "uri scheme",
+        "command filter",
+        "security gate"
+      ],
+      "title": "Allowlist-Only Security Gates",
+      "deterministic_analogy": "Firewall rules default to DROP and permit known ports; never try to enumerate every dangerous launcher or URI scheme.",
+      "secure_default": "Use explicit default-deny allowlists for CLI/interpreter launchers, JSON-RPC methods, and URI schemes instead of patching denylists.",
+      "why_one_liner": "Denylists fail open against aliases, flags, casing, and wrappers, triggering repeated bypasses across audit rounds.",
+      "code_snippet": "var allowedSchemes = map[string]bool{\"https\": true, \"file\": true}\nif !allowedSchemes[strings.ToLower(u.Scheme)] {\n  return ErrDisallowedScheme\n}",
+      "kata_ref": "kata-06-allowlist-gates",
+      "cwe_or_owasp": "CWE-184"
+    },
+    {
+      "id": "scg-02-cross-os-path-uri-canonicalization",
+      "domain": "convergence-guardrails",
+      "triggers": [
+        "path",
+        "filepath",
+        "uri",
+        "file://",
+        "windows",
+        "unc",
+        "drive-relative",
+        "whitespace",
+        "canonicalize",
+        "cross-os",
+        "path traversal"
+      ],
+      "title": "Cross-OS Path & RFC 8089 URI Canonicalization",
+      "deterministic_analogy": "Validate normalized canonical paths before comparison, like checking resolved addresses before applying firewall rules.",
+      "secure_default": "Reject leading/trailing whitespace, drive-relative (C:foo), UNC (\\\\host\\share, file:////host), dot-smuggled paths, and OS-mismatched delimiters.",
+      "why_one_liner": "Cross-OS path quirks silently bypass prefix checks on Windows or POSIX, letting untrusted URIs escape workspace boundaries.",
+      "code_snippet": "if p != strings.TrimSpace(p) || strings.HasPrefix(p, \"\\\\\\\\\") || strings.HasPrefix(p, \"//\") {\n  return ErrUnsafePath\n}",
+      "kata_ref": "kata-06-cross-os-paths",
+      "cwe_or_owasp": "CWE-22"
+    },
+    {
+      "id": "scg-03-canonical-parsers-deterministic-merge",
+      "domain": "convergence-guardrails",
+      "triggers": [
+        "parser",
+        "json",
+        "jsonc",
+        "yaml",
+        "toml",
+        "regex",
+        "merge",
+        "map",
+        "recursion",
+        "fuzz",
+        "ast",
+        "config"
+      ],
+      "title": "Canonical Parsers & Deterministic Tree Merging",
+      "deterministic_analogy": "Never guard a database with a regex; parse once into a canonical AST and enforce invariants on the parsed tree.",
+      "secure_default": "Avoid regex pre-checks alongside full parsers; sort Go map keys before merging, cap recursion/segments, reject overwrites/empty keys, and fuzz parsers.",
+      "why_one_liner": "Parser differentials, random Go map order, and unbounded nesting create silent policy bypasses and stack-exhaustion DoS.",
+      "code_snippet": "keys := slices.Sorted(maps.Keys(override))\nfor _, k := range keys {\n  if strings.TrimSpace(k) == \"\" || depth > maxDepth {\n    return ErrInvalidTree\n  }\n}",
+      "kata_ref": "kata-06-canonical-parsers",
+      "cwe_or_owasp": "CWE-436"
+    },
+    {
+      "id": "scg-04-confinement-fifo-symlink-safe-io",
+      "domain": "convergence-guardrails",
+      "triggers": [
+        "openroot",
+        "symlink",
+        "fifo",
+        "mkfifo",
+        "nonblock",
+        "nofollow",
+        "lstat",
+        "unix socket",
+        "confinement",
+        "toctou",
+        "workspace"
+      ],
+      "title": "Confinement & FIFO/Symlink-Safe Cross-OS I/O",
+      "deterministic_analogy": "Check the badge before opening the door and re-verify inside: Lstat, non-blocking open, and post-open fstat prevent hangs and swaps.",
+      "secure_default": "Use os.OpenRoot with root.Lstat, build-tagged Unix O_NONBLOCK|O_NOFOLLOW, and post-open f.Stat().Mode().IsRegular(); avoid wildcard Unix socket allows.",
+      "why_one_liner": "Opening an untrusted FIFO blocks openat(2) indefinitely, while symlink swaps and wildcard socket rules let attackers escape confinement.",
+      "code_snippet": "info, err := root.Lstat(rel)\nif err != nil || !info.Mode().IsRegular() { return ErrUnsafeFile }\nf, err := openRegularNoFollowNonBlock(root, rel)\nif st, err := f.Stat(); err != nil || !st.Mode().IsRegular() { return ErrUnsafeFile }",
+      "kata_ref": "kata-06-fifo-symlink-io",
+      "cwe_or_owasp": "CWE-367"
+    },
+    {
+      "id": "scg-05-bounded-telemetry-concurrency",
+      "domain": "convergence-guardrails",
+      "triggers": [
+        "telemetry",
+        "rate limit",
+        "token bucket",
+        "ring buffer",
+        "counter",
+        "logging",
+        "alert",
+        "concurrency",
+        "flood",
+        "dos",
+        "backpressure"
+      ],
+      "title": "Bounded Telemetry Under N=8 Concurrency",
+      "deterministic_analogy": "Use a sliding rate limiter rather than a lifetime fuse so one noisy burst cannot permanently blind your alarms.",
+      "secure_default": "Use time-windowed token buckets or bounded ring buffers with dropped-event counters instead of monotonic process-lifetime alert caps.",
+      "why_one_liner": "A process-lifetime cap is trivially exhausted by a short burst of invalid requests, blinding security telemetry across concurrent sessions.",
+      "code_snippet": "if !limiter.Allow(time.Now()) {\n  droppedEvents.Add(1)\n  return\n}",
+      "kata_ref": "kata-06-bounded-telemetry",
+      "cwe_or_owasp": "CWE-779"
+    }
+  ]
+}

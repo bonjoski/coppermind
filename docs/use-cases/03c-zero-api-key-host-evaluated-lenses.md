@@ -83,13 +83,13 @@ Each prompt accepts optional arguments (`target_id`, `file_path`, `content`, `pr
 
 > **Best Practice (Avoid Self-Grading Bias):** For non-trivial code, workflow, or policy changes, delegate `coppermind_lens_prepare` → `coppermind_lens_submit` to a **fresh read-only subagent** that did *not* author the code. Always pass `repo_path` + `diff_mode: "working"` so Coppermind binds `eval_token` to the actual `git diff` (up to `24,000` prioritized chars, auto-skipping lockfiles) instead of a prose summary.
 
-#### Step 1: Prepare the Real-Diff Fenced Bundle
-Your auditor agent calls `coppermind_lens_prepare`:
+#### Step 1: Prepare a Batched Multi-Lens Real-Diff Bundle (1 Call for All 4 Lenses)
+Your auditor agent calls `coppermind_lens_prepare` with `lenses` (`2..6` lenses in one call, replacing 4 separate prepares):
 ```json
 {
   "name": "coppermind_lens_prepare",
   "arguments": {
-    "lens": "security-architect",
+    "lenses": ["security-architect", "systems-architect", "drift-auditor", "red-team"],
     "repo_path": "/path/to/repo",
     "diff_mode": "working",
     "scope": "myorg/myrepo",
@@ -97,13 +97,13 @@ Your auditor agent calls `coppermind_lens_prepare`:
   }
 }
 ```
-* Coppermind reads the real working-tree diff directly via hardened `git` (`core.fsmonitor=false`, `core.hooksPath=/dev/null`), auto-skips lockfiles/generated artifacts, prioritizes high-risk source hunks within `24,000` chars, and records any omitted files in `truncated_files`.
-* If the diff contains no sensitive sinks (and `force` is `false`), Coppermind returns `{"skipped": true, "skip_reason": "prefilter_no_sinks"}`, saving **100% of host LLM tokens**.
-* Otherwise, Coppermind runs code-aware secret redaction (preserving legitimate symbols/enums while redacting credentials), bridges `<industry_radar_baseline>` from `<org>/radar`, recalls `accepted-rfc`/`architecture`/`knowledge-base`/`learning` invariants via `ModeAncestors`, scopes `<sibling_endpoints>` strictly to the current repo (with `os.OpenRoot` local same-dir fallback), and returns `eval_token` first in a compact bundle.
+* Coppermind reads the real working-tree diff once via hardened `git` (`core.fsmonitor=false`, `core.hooksPath=/dev/null`, `diff.external=`, and `GIT_CONFIG_COUNT/KEY/VALUE` filter neutralization), auto-skips lockfiles/generated artifacts, prioritizes high-risk source hunks within `24,000` chars, and records any omitted files in `truncated_files`.
+* For single-lens runs (`"lens": "security-architect"`), if the diff contains no sensitive sinks (and `force` is `false`), Coppermind returns `{"skipped": true, "skip_reason": "prefilter_no_sinks"}`, saving **100% of host LLM tokens**.
+* Otherwise, Coppermind runs code-aware secret redaction (preserving legitimate symbols, enums, and date-prefixed kebab-case filenames while redacting credentials), bridges `<industry_radar_baseline>` from `<org>/radar`, recalls `accepted-rfc`/`architecture`/`knowledge-base`/`learning` invariants via `ModeAncestors`, scopes `<sibling_endpoints>` strictly to the current repo (with `os.OpenRoot` local same-dir fallback), and returns `eval_token` first in a compact bundle.
 * Passing a prose-only `content` summary without `repo_path` emits `input_kind: "inline_prose"` and a warning.
 
-#### Step 2: Host AI Evaluates & Submits Strict JSON Findings + `checked_surfaces`
-Using its existing subscription, the auditor evaluates the real diff (reading surrounding call sites on disk as needed) and calls `coppermind_lens_submit`:
+#### Step 2: Host AI Evaluates & Submits Batched Findings + `checked_surfaces`
+Using its existing subscription, the auditor evaluates the real diff (reading surrounding call sites on disk as needed) and calls `coppermind_lens_submit` once with per-finding `"lens"` attribution:
 ```json
 {
   "name": "coppermind_lens_submit",
@@ -114,6 +114,7 @@ Using its existing subscription, the auditor evaluates the real diff (reading su
     "findings_json": {
       "findings": [
         {
+          "lens": "security-architect",
           "severity": "high",
           "category": "differential_auth",
           "entry_point": "pkg/api/delete_item.go:DeleteItemHandler",
@@ -124,23 +125,53 @@ Using its existing subscription, the auditor evaluates the real diff (reading su
         }
       ],
       "checked_surfaces": [
-        "pkg/api/delete_item.go:DeleteItemHandler",
-        "tenant auth parity vs pkg/api/get_item.go"
+        "pkg/api/delete_item.go:DeleteItemHandler auth parity",
+        "pkg/api/delete_item.go concurrency and error paths",
+        "ADR and schema drift check vs accepted RFCs",
+        "red-team exploit probe on item deletion route"
       ]
     }
   }
 }
 ```
-> Submitting zero findings with an empty `checked_surfaces` array sets `"rubber_stamp_risk": true` in the submission response so pre-commit gates can flag unverified rubber-stamp passes.
+> **Uniform Anti-Rubber-Stamp Guard:** Submitting fewer than `max(1, len(lenses))` unique valid (`>=8`-char) `checked_surfaces` sets `"rubber_stamp_risk": true` (even when `info`/`low` findings are present), preventing rubber-stamp passes and blocking automatic observation resolution. Duplicate cross-lens findings on the same `entry_point` + `summary` are canonically deduplicated (keeping the highest severity) and summarized into `per_lens_counts` plus a copy-pasteable `trailer_line`.
 
-#### Step 3: Manage Observations & Pending Commit Inbox
+#### Step 3: Round 2 Incremental Delta Re-Verification (`since_eval_token` & Auto-Resolve)
+After fixing Round 1 findings, pass the Round 1 `eval_token` as `since_eval_token` (valid for 60 minutes for delta lineage on the same worktree/scope/session):
+```json
+{
+  "name": "coppermind_lens_prepare",
+  "arguments": {
+    "lenses": ["security-architect", "systems-architect", "drift-auditor", "red-team"],
+    "repo_path": "/path/to/repo",
+    "diff_mode": "working",
+    "scope": "myorg/myrepo",
+    "session_id": "sess_01JDEVLOCAL",
+    "since_eval_token": "cmlens1.<round1_payload>.<round1_hmac>"
+  }
+}
+```
+* Coppermind hashes working-tree files safely via `os.OpenRoot` (`Lstat` + Unix `O_NONBLOCK|O_NOFOLLOW` + post-open `f.Stat().Mode().IsRegular()`), sends only files modified/deleted since Round 1 (plus any Round 1 `truncated_files`, failing closed to full diff if `>50%` of files changed or `>512` files), and injects an XML-fenced `<verify_fixes>` block listing Round 1's open working observations (HMAC-bound into `claims.verify_fix_ids`).
+* When the Round 2 submit passes cleanly (zero `high`/`critical`, zero PoC-demoted findings, zero truncated files, `rubber_stamp_risk: false`), Coppermind **automatically resolves** superseded prior-round `pre_commit_working` observations for that exact worktree (`repo_root_sha256`), returning `"resolved_prior_count"` and a ready-to-sign `Coppermind-Lenses:` trailer line.
+
+#### Step 4: Manage Observations & Bulk Scope Hygiene
 ```bash
 # List unresolved high/critical findings (severity filtered in SQL before LIMIT)
 coppermind observations --status open --min-severity high
 
+# Bulk-resolve superseded observations in one scope (supports --before, --dry-run, --yes)
+coppermind observations --resolve-scope myorg/myrepo --before 24h --dry-run
+coppermind observations --resolve-scope myorg/myrepo --before 24h --yes
+
 # Prune stale legacy inbox tickets (supports --dry-run, --older-than 7d, --all)
 coppermind inbox prune --older-than 7d --dry-run
 coppermind inbox prune --older-than 7d
+```
+
+#### Shift-Left Pre-Coding Guardrails (`lens="mentor"`)
+Before writing parsers, path/URI validators, confinement I/O, or telemetry loops, query Coppermind's built-in convergence guardrail cards (always merged by ID alongside any imported capsules):
+```bash
+coppermind recall --lens mentor "cross-os filepath uri canonicalization openroot fifo"
 ```
 
 ---
@@ -150,10 +181,20 @@ coppermind inbox prune --older-than 7d
 `coppermind_lens_submit` returns a deterministic JSON summary:
 ```json
 {
-  "lens": "security-architect",
+  "lens": "batch(4)",
+  "lenses": ["security-architect", "systems-architect", "drift-auditor", "red-team"],
   "accepted_count": 1,
   "demoted_no_poc_count": 0,
   "deduplicated_count": 0,
+  "checked_surfaces_count": 4,
+  "per_lens_counts": {
+    "security-architect": { "high": 1 },
+    "systems-architect": {},
+    "drift-auditor": {},
+    "red-team": {}
+  },
+  "trailer_line": "Coppermind-Lenses: security-architect=0c/1h/0m/0l, systems-architect=0, drift-auditor=0, red-team=0 (scope=myorg/myrepo)",
+  "resolved_prior_count": 0,
   "receipt_id": "rcpt_8f2a9c..."
 }
 ```
@@ -168,7 +209,7 @@ coppermind observations --status open --min-severity high
 ## 7. Security Invariants & Blast Radius
 
 Even if untrusted code inside `<untrusted_artifact>` attempts indirect prompt injection against the host AI model, deterministic Go code inside `coppermind_lens_submit` enforces:
-1. **Single-Use Cryptographic Token Binding (`eval_token`):** Signed with a per-process 256-bit CSPRNG HMAC-SHA256 key (`hmac.Equal`), 15-minute TTL, bound to `(project, lens, target_sha256, session_id)`, and tracked in a 16-shard lock-striped replay cache for zero contention across $N=8$ parallel subagents. Forged, expired, mismatched, or replayed tokens fail closed with `UB-MCP-v1` `exit_code: 10` (`COPPERMIND_EVAL_TOKEN_DENY`).
+1. **Single-Use Cryptographic Token Binding (`eval_token`):** Signed with a per-process 256-bit CSPRNG HMAC-SHA256 key (`hmac.Equal`), 15-minute single-use submit TTL (and 60-minute delta lineage TTL for `since_eval_token`), bound to `(project, scope, lens|lenses, repo_sha, target_sha256, session_id, vfix_ids)`, and tracked in a 16-shard lock-striped replay cache for zero contention across $N=8$ parallel subagents. Forged, expired, mismatched, or replayed tokens fail closed with `UB-MCP-v1` `exit_code: 10` (`COPPERMIND_EVAL_TOKEN_DENY`).
 2. **Pre-Prompt & Post-Submit Secret Quarantine:** Raw private keys and API credentials are redacted before leaving `coppermind_lens_prepare` and quarantined again in `coppermind_lens_submit` before reaching SQLite.
 3. **Deterministic PoC Gate (`EnforcePoCGate`):** Any `medium`, `high`, or `critical` security finding lacking an actionable, executable reproduction command/payload is automatically demoted to `info` (`unverified_poc: true`).
 4. **Epistemic Ceiling & Loop Prevention:** Submitted observations are stored strictly with `derived: true` and `authority_tier: "TIER_3_DERIVED"`, can never overwrite `TIER_0`/`TIER_1` invariants, never trigger recursive re-indexing, and deduplicate idempotently via `SHA256(project:lens:target_sha256:summary)`.

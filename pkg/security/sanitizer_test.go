@@ -208,4 +208,105 @@ func TestSanitizeMemory_Gate2AdversarialRegressions(t *testing.T) {
 	if strings.Contains(res.SanitizedText, "A9kL2pQmR5tY8wZa3v") {
 		t.Errorf("multi-segment github.com secret bypassed Step 4 redaction: %q", res.SanitizedText)
 	}
+
+	// 7. Benign date-prefixed and numbered kebab-case filenames MUST be preserved (both Step 2 & Step 4)
+	benignKebab := []string{
+		"2026-12-03-coppermind-lens-convergence-batching-and-delta-audit-rfc.md",
+		"docs/plans/accepted/2026-12-03-coppermind-lens-convergence-batching-and-delta-audit-rfc.md:L10-L20",
+		"docs/use-cases/03c-zero-api-key-host-evaluated-lenses.md",
+		"docs/2026-12-03-ed25519-hardening-guide.md",
+		"pkg/2026-12-03-cross-os-path-canonicalization-helper.go",
+	}
+	for _, fn := range benignKebab {
+		// Step 2 standalone single token
+		standalone, sErr := SanitizeMemory(fn)
+		if sErr != nil {
+			t.Fatalf("Step 2 falsely rejected benign kebab filename %q: %v", fn, sErr)
+		}
+		if standalone.SanitizedText != fn || standalone.RedactedCount != 0 {
+			t.Errorf("Step 2/4 mutated benign kebab filename %q -> %q (redacted=%d)", fn, standalone.SanitizedText, standalone.RedactedCount)
+		}
+		// Step 4 embedded in prose/diff
+		embedded, eErr := SanitizeMemory("Reviewed file " + fn + " for accuracy")
+		if eErr != nil {
+			t.Fatalf("Step 4 errored on embedded kebab filename %q: %v", fn, eErr)
+		}
+		if !strings.Contains(embedded.SanitizedText, fn) || embedded.RedactedCount != 0 {
+			t.Errorf("Step 4 falsely redacted benign kebab filename %q -> %q", fn, embedded.SanitizedText)
+		}
+	}
+
+	// 8. Secrets smuggled inside kebab-case filenames MUST still be redacted fail-closed
+	smuggled := []struct {
+		name      string
+		input     string
+		mustStrip string
+	}{
+		{
+			name:      "mixed_case_opaque_token_in_filename",
+			input:     "file docs/2026-12-03-X9kL2pQmR5tY8wZa3vB7cD1eF4gH6jN0.md",
+			mustStrip: "X9kL2pQmR5tY8wZa3vB7cD1eF4gH6jN0",
+		},
+		{
+			name:      "lowercase_long_alnum_secret_in_filename",
+			input:     "file docs/2026-12-03-x9kl2pqmr5ty8wza3vb7cd1ef4gh6jn0.md",
+			mustStrip: "x9kl2pqmr5ty8wza3vb7cd1ef4gh6jn0",
+		},
+		{
+			name:      "split_multi_segment_hex_secret_in_filename",
+			input:     "file docs/foo-bar-a9k2-m5p8-q3w7-z4x9-b1c6-d8e2.md",
+			mustStrip: "a9k2-m5p8-q3w7-z4x9-b1c6-d8e2",
+		},
+		{
+			name:      "deterministic_openai_key_in_filename",
+			input:     "file docs/2026-12-03-sk-proj-1234567890abcdef1234567890abcdef.md",
+			mustStrip: "sk-proj-1234567890abcdef1234567890abcdef",
+		},
+		{
+			name:      "secret_in_parent_directory_before_benign_kebab_file",
+			input:     "file X9kL2pQmR5tY8wZa3vB7cD1eF4gH6jN0/2026-12-03-clean-doc-title.md",
+			mustStrip: "X9kL2pQmR5tY8wZa3vB7cD1eF4gH6jN0",
+		},
+		{
+			name:      "multi_segment_sub20_secret_split_across_path_dirs",
+			input:     "leaked A9kL2pQmR5tY8wZa3v/B7cD1eF4gH6jN0xM2q/2026-12-03-clean-doc.md",
+			mustStrip: "A9kL2pQmR5tY8wZa3v",
+		},
+	}
+	for _, tc := range smuggled {
+		t.Run(tc.name, func(t *testing.T) {
+			got, sErr := SanitizeMemory(tc.input)
+			if sErr != nil {
+				// Rejecting fail-closed is also acceptable.
+				return
+			}
+			if strings.Contains(got.SanitizedText, tc.mustStrip) || got.RedactedCount == 0 {
+				t.Errorf("kebab filename exemption leaked secret %q: %q", tc.mustStrip, got.SanitizedText)
+			}
+		})
+	}
+
+	// Standalone multi-segment <20-char path secret MUST fail closed in Step 2 as well
+	if _, sErr := SanitizeMemory("A9kL2pQmR5tY8wZa3v/B7cD1eF4gH6jN0xM2q/a.go"); !errors.Is(sErr, ErrSecretRejected) {
+		t.Fatalf("expected standalone multi-segment path secret to fail closed in Step 2, got: %v", sErr)
+	}
+}
+
+func FuzzSanitizeMemory_KebabFilenameNeverLeaksKnownSecrets(f *testing.F) {
+	f.Add("2026-12-03-coppermind-lens-convergence-rfc.md")
+	f.Add("docs/foo-bar-a9k2-m5p8-q3w7.md")
+	f.Add("docs/2026-12-03-X9kL2pQmR5tY8wZa3vB7cD1eF4gH6jN0.md")
+	f.Fuzz(func(t *testing.T, prefix string) {
+		if strings.ContainsAny(prefix, "\x00\r\n") || len(prefix) > 128 {
+			return
+		}
+		// Never panic on arbitrary filename-like input
+		_, _ = SanitizeMemory(prefix)
+		// Any embedded deterministic credential must NEVER survive sanitization
+		secret := "sk-proj-1234567890abcdef1234567890abcdef"
+		res, err := SanitizeMemory("note " + prefix + "-" + secret + ".md")
+		if err == nil && strings.Contains(res.SanitizedText, secret) {
+			t.Fatalf("leaked OpenAI key through filename prefix %q: %q", prefix, res.SanitizedText)
+		}
+	})
 }

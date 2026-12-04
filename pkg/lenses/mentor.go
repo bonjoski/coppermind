@@ -76,6 +76,9 @@ func NewSQLiteMentorLens(store brain.MemoryStore, embedder brain.Embedder) *SQLi
 	if embedder == nil {
 		embedder = embedding.NewLocalHashEmbedder(128)
 	}
+	// Pre-warm the process-wide sync.Once embedded default catalog at lens construction time
+	// so N=8 concurrent first-turn MatchContext readers never stall behind one-time verification.
+	_, _ = capsule.DefaultMentorCardRecords()
 	return &SQLiteMentorLens{
 		store:    accessor,
 		embedder: embedder,
@@ -112,10 +115,24 @@ func (l *SQLiteMentorLens) loadIndexedCards(ctx context.Context) ([]indexedMento
 			return nil, err
 		}
 	}
-	if len(records) == 0 {
-		records, err = capsule.DefaultMentorCardRecords()
-		if err != nil {
-			return nil, fmt.Errorf("failed loading built-in mentor defaults: %w", err)
+	// Always merge built-in default mentor cards by ID even when a vault already has imported
+	// capsules so newly shipped guardrail cards are never shadowed by older imported packs.
+	// User-imported DB cards with matching IDs take precedence over embedded defaults.
+	defaultRecords, dErr := capsule.DefaultMentorCardRecords()
+	if dErr != nil {
+		if len(records) == 0 {
+			return nil, fmt.Errorf("failed loading built-in mentor defaults: %w", dErr)
+		}
+	} else if len(defaultRecords) > 0 {
+		seenIDs := make(map[string]struct{}, len(records))
+		for _, rec := range records {
+			seenIDs[rec.Card.ID] = struct{}{}
+		}
+		for _, def := range defaultRecords {
+			if _, exists := seenIDs[def.Card.ID]; !exists {
+				records = append(records, def)
+				seenIDs[def.Card.ID] = struct{}{}
+			}
 		}
 	}
 
@@ -155,7 +172,7 @@ func (l *SQLiteMentorLens) Match(query string, detectedSDKs []string, maxCards i
 }
 
 // MatchContext executes hybrid trigger/keyword + cosine semantic matching lock-free over SQLite WAL
-// (automatically falling back to the 18 embedded curated v1.0 mentor cards when mentor_cards is empty).
+// (automatically merging the 23 embedded curated v1.0 mentor cards by ID with imported cards).
 func (l *SQLiteMentorLens) MatchContext(ctx context.Context, query string, detectedSDKs []string, maxCards int) ([]MentorNudge, error) {
 	if strings.TrimSpace(query) == "" && len(detectedSDKs) == 0 {
 		return nil, fmt.Errorf("mentor lens requires a non-empty query or detected SDKs")

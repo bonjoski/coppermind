@@ -114,7 +114,10 @@ func tryAutoResolveWorkingObservations(
 	//    maps cleanly to claims.AuditedFiles OR whose ID is in BOTH opts.ResolvedObservationIDs
 	//    AND HMAC-signed claims.VerifyFixIDs (never wiping untouched files' findings).
 	if claims.IsPartialDiff {
-		eligibleIDs := selectPartialDiffEligibleIDs(ctx, resolver, filter, claims, opts)
+		eligibleIDs, err := selectPartialDiffEligibleIDs(ctx, resolver, filter, claims, opts)
+		if err != nil {
+			return 0, err
+		}
 		filter.RestrictToIDs = true
 		filter.AllowedIDs = eligibleIDs
 		if len(eligibleIDs) == 0 {
@@ -131,10 +134,13 @@ func selectPartialDiffEligibleIDs(
 	baseFilter storage.WorkingResolveFilter,
 	claims *EvalTokenClaims,
 	opts *SubmitOptions,
-) []string {
+) ([]string, error) {
 	nodes, err := resolver.ListWorkingObservations(ctx, baseFilter)
-	if err != nil || len(nodes) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if len(nodes) == 0 {
+		return nil, nil
 	}
 
 	auditedSet := make(map[string]bool, len(claims.AuditedFiles))
@@ -170,7 +176,7 @@ func selectPartialDiffEligibleIDs(
 			eligible = append(eligible, n.ID)
 		}
 	}
-	return eligible
+	return eligible, nil
 }
 
 func normalizeRelPathForMatch(p string) string {

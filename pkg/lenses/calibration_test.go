@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
+	"github.com/bonjoski/coppermind/pkg/storage"
 )
 
 // TestCalibration_CAL01_To_CAL08_EngineGuarantees validates the 8-fixture escaped-bug
@@ -542,5 +543,325 @@ func TestReadRepoGitDiff_PrioritizationSafetyAndCompactBundle(t *testing.T) {
 	}
 	if _, statErr := os.Stat(eqFilterMarker); statErr == nil {
 		t.Fatalf("SECURITY FAILURE: filter.a=b.clean executed arbitrary command during ReadRepoGitDiff!")
+	}
+}
+
+// TestCalibration_BatchedConvergence_DeltaAndAutoResolve verifies RFC-2026-12-03-79 acceptance
+// criteria end-to-end against a real git repo and SQLite WAL vault:
+//   - Round 1: 1 batched PrepareBatch + 1 SubmitBatchWithOptions across all 4 lenses
+//     (security-architect, systems-architect, drift-auditor, red-team) covering CAL-01..CAL-08
+//     patterns with 0 duplicate cross-lens observations persisted.
+//   - Round 2: incremental delta PrepareBatchWithOptions(SinceEvalToken=round1.EvalToken)
+//     injects <verify_fixes> with HMAC-bound VerifyFixIDs; clean Round 2 Submit auto-resolves
+//     every superseded pre_commit_working observation (0 stale working obs remaining).
+func TestCalibration_BatchedConvergence_DeltaAndAutoResolve(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", tmp}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	run("init")
+	if err := os.MkdirAll(filepath.Join(tmp, "pkg/audit"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "pkg/bus"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "pkg/audit/prune.go"), []byte("package audit\nfunc Prune() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "pkg/bus/dispatcher.go"), []byte("package bus\nfunc Broadcast() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "README.md"), []byte("# Service\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("-c", "commit.gpgsign=false", "commit", "-m", "init")
+
+	// Introduce vulnerable changes across 2 source files + 1 doc file (3 total so 1 modified file in R2 <= 50% -> delta mode).
+	if err := os.WriteFile(filepath.Join(tmp, "pkg/audit/prune.go"), []byte("package audit\nimport \"os\"\nfunc Prune(p string, b []byte) error {\n\treturn os.WriteFile(p+\".tmp\", b, 0600)\n}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "pkg/bus/dispatcher.go"), []byte("package bus\nfunc Evict(ch chan int) { close(ch) }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "README.md"), []byte("# Service\nUpdated docs.\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newTestHostEvalBrain(t)
+	cfg := DefaultConfig()
+	ev, err := NewDefaultHostEvaluator(mgr, "calproj", cfg)
+	if err != nil {
+		t.Fatalf("NewDefaultHostEvaluator: %v", err)
+	}
+
+	lensNames := []string{"security-architect", "systems-architect", "drift-auditor", "red-team"}
+	var fourLenses []*LensConfig
+	for _, name := range lensNames {
+		lc, ok := cfg.GetLens(name)
+		if !ok {
+			t.Fatalf("missing default lens %q", name)
+		}
+		fourLenses = append(fourLenses, lc)
+	}
+
+	// --- Round 1: Single batched Prepare + Submit across all 4 lenses ---
+	marshalList := func(items []string) string {
+		raw, _ := json.Marshal(items)
+		return string(raw)
+	}
+	diffR1, err := ReadRepoGitDiff(ctx, tmp, "working", nil)
+	if err != nil {
+		t.Fatalf("ReadRepoGitDiff R1: %v", err)
+	}
+	repoRootSHA := ComputeRepoRootSHA256(diffR1.RepoRoot)
+	candR1 := &brain.MemoryNode{
+		Scope:    "acme/service",
+		Category: "code",
+		Content:  diffR1.DiffText,
+		Metadata: map[string]string{
+			"input_kind":           "git_diff",
+			"diff_mode":            "working",
+			"repo_path":            diffR1.RepoRoot,
+			"changed_files_json":   marshalList(diffR1.ChangedFiles),
+			"truncated_files_json": marshalList(diffR1.TruncatedFiles),
+		},
+	}
+	bundleR1, err := ev.PrepareBatchWithOptions(ctx, mgr, "calproj", fourLenses, candR1, true, nil)
+	if err != nil {
+		t.Fatalf("PrepareBatch R1: %v", err)
+	}
+	if bundleR1.Skipped || len(bundleR1.Lenses) != 4 {
+		t.Fatalf("expected active 4-lens batch bundle, got skipped=%v lenses=%v", bundleR1.Skipped, bundleR1.Lenses)
+	}
+	claimsR1, err := ev.VerifyTokenClaims(bundleR1.EvalToken)
+	if err != nil {
+		t.Fatalf("VerifyTokenClaims R1: %v", err)
+	}
+	ev.RecordWorkingSnapshot(claimsR1, diffR1.RepoRoot, diffR1.ChangedFiles, diffR1.TruncatedFiles)
+
+	// Submit findings including an intentional cross-lens duplicate (both security-architect and
+	// red-team flag pkg/audit/prune.go:Prune) -> must deduplicate to 1 persisted observation!
+	subR1JSON := `{
+		"findings": [
+			{
+				"lens": "security-architect",
+				"severity": "high",
+				"category": "exploit",
+				"entry_point": "pkg/audit/prune.go:Prune",
+				"summary": "Symlink temp file overwrite via os.WriteFile",
+				"evidence": "os.WriteFile follows pre-planted symlink on predictable .tmp path",
+				"poc": "ln -s /tmp/victim /tmp/audit.tmp && go test ./pkg/audit/..."
+			},
+			{
+				"lens": "red-team",
+				"severity": "high",
+				"category": "exploit",
+				"entry_point": "pkg/audit/prune.go:Prune",
+				"summary": "Symlink temp file overwrite via os.WriteFile",
+				"evidence": "Predictable .tmp symlink hijack",
+				"poc": "ln -s /tmp/victim /tmp/audit.tmp && go test ./pkg/audit/..."
+			}
+		],
+		"checked_surfaces": [
+			"pkg/audit/prune.go:Prune symlink confinement",
+			"pkg/bus/dispatcher.go:Evict channel close safety",
+			"README.md documentation drift against invariants",
+			"cross-file working diff adversarial review"
+		]
+	}`
+	resR1, err := ev.SubmitWithOptions(ctx, mgr, bundleR1.EvalToken, subR1JSON, "", nil)
+	if err != nil {
+		t.Fatalf("SubmitWithOptions R1: %v", err)
+	}
+	if resR1.AcceptedCount != 1 || resR1.DeduplicatedCount != 1 {
+		t.Fatalf("expected 1 accepted + 1 cross-lens deduped observation in R1, got accepted=%d dedup=%d", resR1.AcceptedCount, resR1.DeduplicatedCount)
+	}
+	if resR1.PerLensCounts["security-architect"].High != 1 {
+		t.Fatalf("expected security-architect=1 high in PerLensCounts, got %+v", resR1.PerLensCounts)
+	}
+	if !strings.Contains(resR1.TrailerLine, "Coppermind-Lenses:") {
+		t.Fatalf("expected formatted TrailerLine, got %q", resR1.TrailerLine)
+	}
+
+	// --- Round 2: Fix pkg/audit/prune.go -> Delta Prepare with since_eval_token -> Clean Submit ---
+	if err := os.WriteFile(filepath.Join(tmp, "pkg/audit/prune.go"), []byte("package audit\nimport \"os\"\nfunc Prune(root *os.Root, name string, b []byte) error {\n\tf, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)\n\tif err != nil { return err }\n\tdefer f.Close()\n\t_, err = f.Write(b)\n\treturn err\n}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	diffR2Full, err := ReadRepoGitDiff(ctx, tmp, "working", nil)
+	if err != nil {
+		t.Fatalf("ReadRepoGitDiff R2: %v", err)
+	}
+	priorClaims, err := ev.VerifyDeltaLineageToken(bundleR1.EvalToken, "calproj", "acme/service", repoRootSHA, "", DefaultDeltaLineageTTL)
+	if err != nil {
+		t.Fatalf("VerifyDeltaLineageToken R2: %v", err)
+	}
+	deltaFiles, _, fallback, reason := ev.ComputeDeltaFiles(priorClaims, diffR2Full.RepoRoot, diffR2Full.ChangedFiles, diffR2Full.TruncatedFiles, nil)
+	if fallback || len(deltaFiles) != 1 || deltaFiles[0] != "pkg/audit/prune.go" {
+		t.Fatalf("expected deltaFiles=[pkg/audit/prune.go] without fallback, got fallback=%v files=%v reason=%q", fallback, deltaFiles, reason)
+	}
+	diffR2Delta, err := ReadRepoGitDiff(ctx, tmp, "working", deltaFiles)
+	if err != nil {
+		t.Fatalf("ReadRepoGitDiff R2 delta: %v", err)
+	}
+	verifyFixes := CollectVerifyFixes(ctx, mgr, priorClaims, "")
+	candR2 := &brain.MemoryNode{
+		Scope:    "acme/service",
+		Category: "code",
+		Content:  diffR2Delta.DiffText,
+		Metadata: map[string]string{
+			"input_kind":           "git_diff",
+			"diff_mode":            "working",
+			"repo_path":            diffR2Delta.RepoRoot,
+			"changed_files_json":   marshalList(diffR2Delta.ChangedFiles),
+			"truncated_files_json": marshalList(diffR2Delta.TruncatedFiles),
+			"is_partial_diff":      "true",
+		},
+	}
+	bundleR2, err := ev.PrepareBatchWithOptions(ctx, mgr, "calproj", fourLenses, candR2, true, &DeltaContext{
+		BaseDiffSHA256:   priorClaims.TargetSHA256,
+		DeltaMode:        true,
+		DeltaFiles:       deltaFiles,
+		FullChangedFiles: diffR2Full.ChangedFiles,
+		VerifyFixes:      verifyFixes,
+	})
+	if err != nil {
+		t.Fatalf("PrepareBatch R2 delta: %v", err)
+	}
+	if !bundleR2.DeltaMode {
+		t.Fatalf("expected Round 2 DeltaMode=true, warnings=%v", bundleR2.Warnings)
+	}
+	if !strings.Contains(bundleR2.UserPrompt, "<verify_fixes>") || !strings.Contains(bundleR2.UserPrompt, resR1.Observations[0].ID) {
+		t.Fatalf("expected Round 2 <verify_fixes> to reference Round 1 observation %s", resR1.Observations[0].ID)
+	}
+
+	cleanR2JSON := `{
+		"findings": [],
+		"checked_surfaces": [
+			"pkg/audit/prune.go:Prune os.Root O_CREATE|O_EXCL verified",
+			"pkg/bus/dispatcher.go:Evict unchanged clean",
+			"README.md drift check clean",
+			"red-team exploit regression verification clean"
+		]
+	}`
+	resR2, err := ev.SubmitWithOptions(ctx, mgr, bundleR2.EvalToken, cleanR2JSON, "", &SubmitOptions{
+		ResolvedObservationIDs: []string{resR1.Observations[0].ID},
+	})
+	if err != nil {
+		t.Fatalf("SubmitWithOptions R2 clean: %v", err)
+	}
+	if resR2.RubberStampRisk || resR2.ResolvedPriorCount != 1 {
+		t.Fatalf("expected clean R2 auto-resolve count=1 (rubber_stamp_risk=false), got resolved=%d rubber=%v warnings=%v",
+			resR2.ResolvedPriorCount, resR2.RubberStampRisk, resR2.Warnings)
+	}
+	if !strings.Contains(resR2.TrailerLine, "security-architect=0, systems-architect=0, drift-auditor=0, red-team=0") {
+		t.Fatalf("expected all-zero TrailerLine in clean R2, got %q", resR2.TrailerLine)
+	}
+
+	// Confirm 0 open pre_commit_working observations remain in SQLite
+	openObs, err := mgr.ListObservations(ctx, "", "", "open", "info", 50)
+	if err != nil {
+		t.Fatalf("ListObservations: %v", err)
+	}
+	for _, obs := range openObs {
+		if obs.Scope == "acme/service" && obs.Metadata["audit_stage"] == AuditStagePreCommitWorking {
+			t.Fatalf("expected 0 stale open pre_commit_working observations after clean R2, found %s (%s)", obs.ID, obs.Content)
+		}
+	}
+}
+
+type failingWorkingResolverStore struct {
+	brain.MemoryStore
+	listErr error
+}
+
+var _ storage.WorkingObservationResolver = (*failingWorkingResolverStore)(nil)
+
+func (f *failingWorkingResolverStore) ListWorkingObservations(ctx context.Context, filter storage.WorkingResolveFilter) ([]*brain.MemoryNode, error) {
+	return nil, f.listErr
+}
+
+func (f *failingWorkingResolverStore) ResolveWorkingObservations(ctx context.Context, filter storage.WorkingResolveFilter) (int64, error) {
+	return 0, nil
+}
+
+func (f *failingWorkingResolverStore) ResolveObservationsByScope(ctx context.Context, scope string, before time.Time, dryRun bool) (int64, error) {
+	return 0, nil
+}
+
+func TestTryAutoResolveWorkingObservations_PropagatesPartialDiffListError(t *testing.T) {
+	baseMgr := newTestHostEvalBrain(t)
+	wrappedStore := &failingWorkingResolverStore{
+		MemoryStore: baseMgr.Store(),
+		listErr:     errors.New("simulated sqlite read fault"),
+	}
+	mgr := brain.NewManager(wrappedStore, nil, nil)
+	claims := &EvalTokenClaims{
+		InputKind:      "git_diff",
+		DiffMode:       "working",
+		Scope:          "acme/service",
+		RepoRootSHA256: "abc123",
+		TargetSHA256:   "def456",
+		LensName:       "security-architect",
+		IsPartialDiff:  true,
+		AuditedFiles:   []string{"pkg/a.go"},
+	}
+	res := &HostEvalSubmissionResult{
+		PerLensCounts: map[string]SeverityCounts{"security-architect": {}},
+	}
+	resolved, err := tryAutoResolveWorkingObservations(context.Background(), mgr, claims, "default", res, nil)
+	if err == nil || !strings.Contains(err.Error(), "simulated sqlite read fault") {
+		t.Fatalf("expected ListWorkingObservations error to propagate, got resolved=%d err=%v", resolved, err)
+	}
+}
+
+func TestGitHardening_FailClosedFilterGatingAndCaseInsensitiveEnvStrip(t *testing.T) {
+	// Strictly safe metadata commands bypass filter scan
+	if GitSubcommandNeedsFilterNeutralization([]string{"rev-parse", "--show-toplevel"}) {
+		t.Errorf("expected rev-parse to skip filter neutralization")
+	}
+	if GitSubcommandNeedsFilterNeutralization([]string{"-C", "/tmp", "ls-files", "--others"}) {
+		t.Errorf("expected ls-files to skip filter neutralization")
+	}
+	// Unknown global flags or non-allowlisted subcommands MUST fail closed (true)
+	for _, args := range [][]string{
+		{"--namespace", "ns", "diff"},
+		{"--config-env", "foo=BAR", "rev-parse", "HEAD"},
+		{"log", "-p"},
+		{"diff-index", "HEAD"},
+		{"blame", "main.go"},
+		{"show", "HEAD"},
+		{"-c", "status.showUntrackedFiles=all", "status"},
+		{},
+	} {
+		if !GitSubcommandNeedsFilterNeutralization(args) {
+			t.Errorf("expected fail-closed true for git args %v", args)
+		}
+	}
+
+	// Case-insensitive GIT_CONFIG_* stripping (Windows compatibility)
+	stripped := stripGitConfigEnv([]string{
+		"PATH=/usr/bin",
+		"GIT_CONFIG_COUNT=1",
+		"git_config_count=2",
+		"Git_Config_Key_0=filter.pwn.clean",
+		"git_config_value_0=sh",
+		"HOME=/Users/dev",
+	})
+	if len(stripped) != 2 || stripped[0] != "PATH=/usr/bin" || stripped[1] != "HOME=/Users/dev" {
+		t.Errorf("stripGitConfigEnv failed case-insensitive filtering: %v", stripped)
 	}
 }
