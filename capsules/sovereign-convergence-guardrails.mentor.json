@@ -5,7 +5,7 @@
   "author": "bonjoski",
   "created_at": "2026-12-04T00:00:00Z",
   "authority_tier": "TIER_2_MENTOR_CAPSULE",
-  "merkle_root": "18954ac4763290c0f92a617e749a62f69d5295269cb8bf95b18e8db3ea038ebe",
+  "merkle_root": "77144d2bb8426ec6870eed2a134fc4f0c7306495dd351eb02f7bf6540886498f",
   "cards": [
     {
       "id": "scg-01-allowlist-security-gates",
@@ -126,6 +126,30 @@
       "code_snippet": "if !limiter.Allow(time.Now()) {\n  droppedEvents.Add(1)\n  return\n}",
       "kata_ref": "kata-06-bounded-telemetry",
       "cwe_or_owasp": "CWE-779"
+    },
+    {
+      "id": "scg-06-no-hand-rolled-security-parsers",
+      "domain": "convergence-guardrails",
+      "triggers": [
+        "shell",
+        "dockerfile",
+        "yaml",
+        "lexer",
+        "tokenizer",
+        "command string",
+        "subshell",
+        "escape directive",
+        "cli wrapper",
+        "git push",
+        "docker compose"
+      ],
+      "title": "Zero Hand-Rolled Security Parsers",
+      "deterministic_analogy": "Never parse a shell or Dockerfile with string splitting; either use the canonical AST parser or reject ambiguous syntax fail-closed.",
+      "secure_default": "Import canonical parser libraries for POSIX shell, Dockerfiles, or YAML in security gates, or fail closed on metacharacters, subshells, and non-printable ASCII.",
+      "why_one_liner": "Hand-rolled string lexers suffer endless parser-differential bypasses across quoting, escapes, and control characters, burning multi-round audit cycles.",
+      "code_snippet": "if strings.ContainsAny(raw, \"`$();|&<>\\x00\\x1f\") {\n  return ErrAmbiguousShellSyntax\n}",
+      "kata_ref": "kata-06-no-hand-rolled-parsers",
+      "cwe_or_owasp": "CWE-436"
     }
   ]
 }

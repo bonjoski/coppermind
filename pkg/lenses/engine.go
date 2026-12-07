@@ -173,14 +173,18 @@ func (e *Engine) ProcessCandidate(ctx context.Context, lens *LensConfig, candida
 		return nil, nil // Silently bypassed with 0 LLM cost
 	}
 
-	// 2. Recall Context Memories across configured categories
+	// 2. Recall Context Memories across configured categories (bounded query prevents FTS5 storms)
 	var contextMemories []*brain.MemoryNode
 	if e.manager != nil && len(lens.RecallCategories) > 0 {
+		recallQuery := extractLensRecallQuery(candidate, MaxLensRecallQueryChars)
 		for _, cat := range lens.RecallCategories {
+			if recallQuery == "" {
+				break
+			}
 			recalled, err := e.manager.Recall(ctx, brain.RecallRequest{
 				SessionID: candidate.SessionID,
 				Category:  cat,
-				Query:     candidate.Content,
+				Query:     recallQuery,
 				Limit:     3,
 				MinScore:  0.3,
 			})

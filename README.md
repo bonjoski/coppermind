@@ -136,9 +136,9 @@ coppermind recall --include-observations "sandbox configuration"
 coppermind observations --status open --min-severity high
 coppermind observations --resolve <observation-id>
 
-# Automated Git Post-Commit Hook with background lens evaluation
-coppermind hook install
-coppermind hook check
+# Automated Git Post-Commit Hook bound to a specific vault with background lens evaluation
+coppermind hook install --project github
+coppermind hook check --project github
 ```
 
 In MCP:
@@ -262,11 +262,11 @@ Every primary developer use case is backed by dedicated, copy-pasteable recipes 
 | Use Case | Scenario & Quick Recipe | Full Guide |
 | :--- | :--- | :--- |
 | **Cross-Session Persistent Memory & Retrieval** | Store and query architectural facts via hybrid vector search:<br/>`coppermind remember` && `coppermind recall "<query>"` | [Guide](docs/use-cases/01-cross-session-memory.md) |
-| **Security Mentor Capsules for AI & Web Apps** | Zero-config 23 embedded v1.0 mentor cards across 4 packs (including 5 shift-left convergence guardrails, always merged by ID, `<= 120`-token passive nudges), plus Ed25519 capsule signing and lesson distillation:<br/>`coppermind recall --lens mentor "allowlist cross-os filepath openroot"`<br/>`coppermind capsule keygen --out ./keys && coppermind capsule sign --in capsules/ai-app-and-rag-safety.mentor.json --key ./keys/ed25519.key`<br/>`coppermind distill --from-file lesson-to-capsule.md --out-dir ./distilled` | [Guide](docs/use-cases/02a-security-mentor-capsules-for-ai-apps.md) |
+| **Security Mentor Capsules for AI & Web Apps** | Zero-config 24 embedded v1.0 mentor cards across 4 packs (including 6 shift-left convergence guardrails, always merged by ID, `<= 120`-token passive nudges), plus Ed25519 capsule signing and lesson distillation:<br/>`coppermind recall --lens mentor "allowlist cross-os filepath openroot parser"`<br/>`coppermind capsule keygen --out ./keys && coppermind capsule sign --in capsules/ai-app-and-rag-safety.mentor.json --key ./keys/ed25519.key`<br/>`coppermind distill --from-file lesson-to-capsule.md --out-dir ./distilled` | [Guide](docs/use-cases/02a-security-mentor-capsules-for-ai-apps.md) |
 | **Product Owner Abuse-Case Acceptance Criteria** | Generate `<= 3` jargon-free `Given / When / Then` safety acceptance criteria (`<= 180` tokens, ephemeral) from a user story or 5-Q triggers:<br/>`coppermind requirements --story "AI refund assistant" --triggers ai_rag_context,ai_state_mutation` | [Guide](docs/use-cases/03a-product-owner-abuse-case-criteria.md) |
-| **Automated Git Post-Commit Reflection** | Ingest commit diffs and flag architectural drifts automatically:<br/>`coppermind hook install` && `coppermind observations` | [Guide](docs/use-cases/02b-git-hook-reflection.md) |
+| **Automated Git Post-Commit Reflection** | Ingest commit diffs and auto-resolve signed working-tree observations in a specific vault:<br/>`coppermind hook install --project <vault>` && `coppermind observations` | [Guide](docs/use-cases/02b-git-hook-reflection.md) |
 | **Multi-Perspective Analytical Threat Lenses** | Stress-test RFCs with automated Devil's Advocate and Red Team lenses:<br/>`coppermind radar --lenses all --file <doc>` | [Guide](docs/use-cases/03b-analytical-threat-lenses.md) |
-| **Zero-API-Key Adversarial Lenses** | Run batched 4-lens pre-commit audits (`lenses: ["security-architect", "systems-architect", "drift-auditor", "red-team"]`) in 1 prepare + 1 submit with Round 2 `since_eval_token` delta `<verify_fixes>`, worktree-scoped auto-resolution, and bulk scope cleanup:<br/>`coppermind_lens_prepare` → `coppermind_lens_submit` && `coppermind observations --resolve-scope <scope> --before 24h --dry-run` | [Guide](docs/use-cases/03c-zero-api-key-host-evaluated-lenses.md) |
+| **Zero-API-Key Adversarial Lenses** | Run batched 4-lens pre-commit audits (`preset: "gate2"`) in 1 prepare + 1 submit with advisory risk-profile routing (`express`/`standard`/`adversarial`), Round 2 `since_eval_token` delta `<verify_fixes>`, Round-3 `<circuit_breaker>`, worktree-scoped auto-resolution, and bulk scope cleanup:<br/>`coppermind_lens_prepare` → `coppermind_lens_submit` && `coppermind observations --resolve-scope <scope> --before 24h --dry-run` | [Guide](docs/use-cases/03c-zero-api-key-host-evaluated-lenses.md) |
 | **Exporting Signed Knowledge Capsules** | Create immutable, signed `.capsule` archives linking memory to release tags:<br/>`coppermind export-capsule --sign` | [Guide](docs/use-cases/04-signed-knowledge-capsules.md) |
 | **Episodic Scratchpad Integrity & Observation Quarantine** | Verify Ed25519 signatures, defang XML tool reflections, and quarantine untrusted observations:<br/>`coppermind remember` && `coppermind recall` | [Guide](docs/use-cases/05-episodic-scratchpad-integrity.md) |
 | **Pure-Go Static Neural Recall & Temporal Filtering** | Install offline `CMVEC1` embeddings, reindex in micro-batches, and run temporal recall with `--explain`:<br/>`coppermind models pull sovereign-dev-256 && coppermind reindex-vectors && coppermind recall --since 7d --explain "<query>"` | [Guide](docs/use-cases/06-static-neural-recall-and-reranking.md) |

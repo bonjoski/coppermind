@@ -874,19 +874,27 @@ func (s *PostgresStore) RecallHybrid(ctx context.Context, query string, queryVec
 		nodesByID[r.Node.ID] = r.Node
 	}
 
-	// 2. Full text search (scope-filtered so FTS limit is not consumed by sibling branches)
+	// 2. Full text search (scope-filtered, bounded query length & timeout for DoS resilience)
+	boundedQuery := query
+	if len(boundedQuery) > 4096 {
+		cut := 4096
+		for cut > 0 && (boundedQuery[cut]&0xC0) == 0x80 {
+			cut--
+		}
+		boundedQuery = boundedQuery[:cut]
+	}
 	ftsQuery := fmt.Sprintf(`
 	SELECT %s
 	FROM memory_nodes
 	WHERE to_tsvector('english', content) @@ plainto_tsquery('english', $1)`, postgresMemoryColumns)
-	ftsArgs := []any{query}
+	ftsArgs := []any{boundedQuery}
 	ftsIdx := 2
 	ftsQuery, ftsArgs, _ = appendPostgresScopePredicate(ftsQuery, ftsArgs, ftsIdx, filter.Scope, filter.ScopeMode)
 	ftsQuery += " LIMIT 50;"
 	ftsRanks := make(map[string]int)
-	rows, err := s.db.QueryContext(ctx, ftsQuery, ftsArgs...)
+	ftsCtx, ftsCancel := context.WithTimeout(ctx, 5*time.Second)
+	rows, err := s.db.QueryContext(ftsCtx, ftsQuery, ftsArgs...)
 	if err == nil {
-		defer rows.Close()
 		rankIdx := 0
 		for rows.Next() {
 			node, err := scanPostgresNode(rows, nil)
@@ -898,7 +906,9 @@ func (s *PostgresStore) RecallHybrid(ctx context.Context, query string, queryVec
 				}
 			}
 		}
+		rows.Close()
 	}
+	ftsCancel()
 
 	// 3. Reciprocal Rank Fusion
 	const k = 60.0

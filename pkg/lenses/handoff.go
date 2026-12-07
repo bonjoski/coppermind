@@ -40,7 +40,24 @@ const (
 
 	evalTokenVersion = "cmlens1"
 	evalReplayShards = 16
+
+	// MaxAuditRoundNumber bounds monotonic delta round lineage claims fail-closed.
+	MaxAuditRoundNumber = 32
+	// CircuitBreakerRoundThreshold triggers an enforced <circuit_breaker> directive on Round 3+.
+	CircuitBreakerRoundThreshold = 3
+	// PresetGate2 expands to the canonical 4-lens pre-commit Gate 2 batch.
+	PresetGate2 = "gate2"
 )
+
+// ResolveLensPreset expands a strictly allowlisted preset name into a fresh canonical lens slice.
+func ResolveLensPreset(preset string) ([]string, error) {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case PresetGate2:
+		return []string{"drift-auditor", "red-team", "security-architect", "systems-architect"}, nil
+	default:
+		return nil, fmt.Errorf("%w: unknown preset %q (supported: %q)", ErrInvalidBatchArgs, strings.TrimSpace(preset), PresetGate2)
+	}
+}
 
 var (
 	// ErrEvalTokenInvalid indicates a malformed, untrusted, or signature-mismatched eval_token.
@@ -80,6 +97,7 @@ type EvalTokenClaims struct {
 	TruncatedCount int       `json:"trunc_cnt,omitempty"`
 	AuditedFiles   []string  `json:"files,omitempty"`
 	VerifyFixIDs   []string  `json:"vfix_ids,omitempty"`
+	RoundNumber    int       `json:"rnd,omitempty"`
 	IssuedAt       time.Time `json:"iat"`
 	ExpiresAt      time.Time `json:"exp"`
 }
@@ -88,24 +106,29 @@ type EvalTokenClaims struct {
 // by the user's already-authenticated IDE model (Claude, Cursor, Gemini, Codex).
 // eval_token and metadata are ordered first so host tool output truncation never obscures them.
 type PreparedLensBundle struct {
-	EvalToken      string    `json:"eval_token,omitempty"`
-	Skipped        bool      `json:"skipped"`
-	SkipReason     string    `json:"skip_reason,omitempty"`
-	LensName       string    `json:"lens"`
-	Lenses         []string  `json:"lenses,omitempty"`
-	InputKind      string    `json:"input_kind,omitempty"`
-	DeltaMode      bool      `json:"delta_mode,omitempty"`
-	DeltaFiles     []string  `json:"delta_files,omitempty"`
-	DiffSHA256     string    `json:"diff_sha256,omitempty"`
-	DiffBytes      int       `json:"diff_bytes,omitempty"`
-	ChangedFiles   []string  `json:"changed_files,omitempty"`
-	TruncatedFiles []string  `json:"truncated_files,omitempty"`
-	Warnings       []string  `json:"warnings,omitempty"`
-	ExpiresAt      time.Time `json:"expires_at,omitempty"`
-	SubmitTool     string    `json:"submit_tool,omitempty"`
-	OutputSchema   string    `json:"output_schema,omitempty"`
-	SystemPrompt   string    `json:"system_prompt,omitempty"`
-	UserPrompt     string    `json:"user_prompt,omitempty"`
+	EvalToken               string    `json:"eval_token,omitempty"`
+	Skipped                 bool      `json:"skipped"`
+	SkipReason              string    `json:"skip_reason,omitempty"`
+	LensName                string    `json:"lens"`
+	Lenses                  []string  `json:"lenses,omitempty"`
+	InputKind               string    `json:"input_kind,omitempty"`
+	RoundNumber             int       `json:"round_number,omitempty"`
+	CircuitBreakerTriggered bool      `json:"circuit_breaker_triggered,omitempty"`
+	RiskProfile             string    `json:"risk_profile,omitempty"`
+	RecommendedModel        string    `json:"recommended_model,omitempty"`
+	RiskReasons             []string  `json:"risk_reasons,omitempty"`
+	DeltaMode               bool      `json:"delta_mode,omitempty"`
+	DeltaFiles              []string  `json:"delta_files,omitempty"`
+	DiffSHA256              string    `json:"diff_sha256,omitempty"`
+	DiffBytes               int       `json:"diff_bytes,omitempty"`
+	ChangedFiles            []string  `json:"changed_files,omitempty"`
+	TruncatedFiles          []string  `json:"truncated_files,omitempty"`
+	Warnings                []string  `json:"warnings,omitempty"`
+	ExpiresAt               time.Time `json:"expires_at,omitempty"`
+	SubmitTool              string    `json:"submit_tool,omitempty"`
+	OutputSchema            string    `json:"output_schema,omitempty"`
+	SystemPrompt            string    `json:"system_prompt,omitempty"`
+	UserPrompt              string    `json:"user_prompt,omitempty"`
 }
 
 // HostEvalSubmissionResult summarizes deterministic PoC-gate & quarantine outcomes.
@@ -214,6 +237,14 @@ func (e *DefaultHostEvaluator) SetTTL(d time.Duration) {
 	}
 }
 
+// SetDefaultProject sets the default project vault name used when callers omit project.
+// Preserves exact trimmed case to match case-sensitive vault directory names across OSes.
+func (e *DefaultHostEvaluator) SetDefaultProject(projectName string) {
+	if trimmed := strings.TrimSpace(projectName); trimmed != "" {
+		e.project = trimmed
+	}
+}
+
 // SetNowFunc overrides the clock source (primarily for deterministic expiry testing).
 func (e *DefaultHostEvaluator) SetNowFunc(fn func() time.Time) {
 	if fn != nil {
@@ -298,12 +329,19 @@ func (e *DefaultHostEvaluator) PrepareWithOptions(ctx context.Context, mgr *brai
 		}
 	}
 
-	// 4. Build strict OWASP LLM01 XML-fenced prompts (including optional <verify_fixes>).
+	// 4. Build strict OWASP LLM01 XML-fenced prompts (including optional <verify_fixes> and Round 3+ <circuit_breaker>).
 	var verifyFixes []VerifyFixItem
+	roundNum := 1
 	if delta != nil {
 		verifyFixes = delta.VerifyFixes
+		if delta.RoundNumber != 0 {
+			if delta.RoundNumber < 1 || delta.RoundNumber > MaxAuditRoundNumber {
+				return nil, ErrEvalTokenInvalid
+			}
+			roundNum = delta.RoundNumber
+		}
 	}
-	sysPrompt, userPrompt := BuildEvaluationPromptWithOptions(lens, sanitizedCandidate, contextMemories, siblings, verifyFixes)
+	sysPrompt, userPrompt := BuildEvaluationPromptWithRound(lens, sanitizedCandidate, contextMemories, siblings, verifyFixes, roundNum)
 
 	// 5. Compute SHA-256 digest of candidate content and mint signed eval_token.
 	digest := sha256.Sum256([]byte(sanitizedCandidate.Content))
@@ -354,6 +392,7 @@ func (e *DefaultHostEvaluator) PrepareWithOptions(ctx context.Context, mgr *brai
 		TruncatedCount: len(truncatedFiles),
 		AuditedFiles:   auditedFiles,
 		VerifyFixIDs:   verifyFixIDs,
+		RoundNumber:    roundNum,
 		IssuedAt:       now,
 		ExpiresAt:      expiresAt,
 	}
@@ -375,27 +414,57 @@ func (e *DefaultHostEvaluator) PrepareWithOptions(ctx context.Context, mgr *brai
 	if inputKind == "inline_prose" {
 		warnings = append(warnings, "inline_prose_not_real_diff: pass repo_path and diff_mode='working' to bind audit to the actual git diff")
 	}
+	if inputKind == "git_diff" && diffMode == "working" {
+		warnings = append(warnings, "prefer_batched_lenses: pass preset='gate2' or lenses=[...] to avoid 4x sequential round trips")
+	}
 	if len(truncatedFiles) > 0 {
 		warnings = append(warnings, fmt.Sprintf("diff_truncated: %d additional changed file(s) omitted for budget; inspect truncated_files on disk", len(truncatedFiles)))
 	}
+	circuitBreakerTriggered := roundNum >= CircuitBreakerRoundThreshold
+	if circuitBreakerTriggered {
+		warnings = append(warnings, "circuit_breaker_round_3: halt automated point-patching and escalate a 2-option architectural decision to the user")
+	}
+
+	var riskProfile, recModel string
+	var riskReasons []string
+	if inputKind == "git_diff" {
+		riskFiles := changedFiles
+		if delta != nil && len(delta.FullChangedFiles) > 0 {
+			riskFiles = delta.FullChangedFiles
+		}
+		risk := ClassifyDiffRisk(riskFiles, sanitizedCandidate.Content, len(truncatedFiles), e.config)
+		if hasHighVerifyFixes(verifyFixes) && risk.Profile != RiskProfileAdversarial {
+			risk.Profile = RiskProfileAdversarial
+			risk.RecommendedModel = RecommendedModelInherit
+			risk.Reasons = append(risk.Reasons, "verifying_prior_high_findings")
+		}
+		riskProfile = risk.Profile
+		recModel = risk.RecommendedModel
+		riskReasons = risk.Reasons
+	}
 
 	return &PreparedLensBundle{
-		EvalToken:      token,
-		Skipped:        false,
-		LensName:       normLensName,
-		InputKind:      inputKind,
-		DeltaMode:      deltaMode,
-		DeltaFiles:     deltaFiles,
-		DiffSHA256:     targetSHA,
-		DiffBytes:      len(sanitizedCandidate.Content),
-		ChangedFiles:   changedFiles,
-		TruncatedFiles: truncatedFiles,
-		Warnings:       warnings,
-		ExpiresAt:      expiresAt,
-		SubmitTool:     HostEvalSubmitTool,
-		OutputSchema:   HostFindingsOutputSchema,
-		SystemPrompt:   sysPrompt,
-		UserPrompt:     userPrompt,
+		EvalToken:               token,
+		Skipped:                 false,
+		LensName:                normLensName,
+		InputKind:               inputKind,
+		RoundNumber:             roundNum,
+		CircuitBreakerTriggered: circuitBreakerTriggered,
+		RiskProfile:             riskProfile,
+		RecommendedModel:        recModel,
+		RiskReasons:             riskReasons,
+		DeltaMode:               deltaMode,
+		DeltaFiles:              deltaFiles,
+		DiffSHA256:              targetSHA,
+		DiffBytes:               len(sanitizedCandidate.Content),
+		ChangedFiles:            changedFiles,
+		TruncatedFiles:          truncatedFiles,
+		Warnings:                warnings,
+		ExpiresAt:               expiresAt,
+		SubmitTool:              HostEvalSubmitTool,
+		OutputSchema:            HostFindingsOutputSchema,
+		SystemPrompt:            sysPrompt,
+		UserPrompt:              userPrompt,
 	}, nil
 }
 
@@ -626,6 +695,9 @@ func (e *DefaultHostEvaluator) verifySignatureAndDecode(evalToken string) (*Eval
 	}
 
 	if claims.TokenID == "" || claims.TargetSHA256 == "" || claims.ExpiresAt.IsZero() {
+		return nil, ErrEvalTokenInvalid
+	}
+	if claims.RoundNumber < 0 || claims.RoundNumber > MaxAuditRoundNumber {
 		return nil, ErrEvalTokenInvalid
 	}
 	hasSingle := claims.LensName != ""

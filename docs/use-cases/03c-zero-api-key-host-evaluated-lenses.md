@@ -83,13 +83,13 @@ Each prompt accepts optional arguments (`target_id`, `file_path`, `content`, `pr
 
 > **Best Practice (Avoid Self-Grading Bias):** For non-trivial code, workflow, or policy changes, delegate `coppermind_lens_prepare` → `coppermind_lens_submit` to a **fresh read-only subagent** that did *not* author the code. Always pass `repo_path` + `diff_mode: "working"` so Coppermind binds `eval_token` to the actual `git diff` (up to `24,000` prioritized chars, auto-skipping lockfiles) instead of a prose summary.
 
-#### Step 1: Prepare a Batched Multi-Lens Real-Diff Bundle (1 Call for All 4 Lenses)
-Your auditor agent calls `coppermind_lens_prepare` with `lenses` (`2..6` lenses in one call, replacing 4 separate prepares):
+#### Step 1: Prepare a Batched Multi-Lens Real-Diff Bundle (1 Call via `preset: "gate2"`)
+Your auditor agent calls `coppermind_lens_prepare` with `preset: "gate2"` (or explicit `lenses: [...]` for `2..6` lenses in one call, replacing 4 separate prepares):
 ```json
 {
   "name": "coppermind_lens_prepare",
   "arguments": {
-    "lenses": ["security-architect", "systems-architect", "drift-auditor", "red-team"],
+    "preset": "gate2",
     "repo_path": "/path/to/repo",
     "diff_mode": "working",
     "scope": "myorg/myrepo",
@@ -98,6 +98,7 @@ Your auditor agent calls `coppermind_lens_prepare` with `lenses` (`2..6` lenses 
 }
 ```
 * Coppermind reads the real working-tree diff once via hardened `git` (`core.fsmonitor=false`, `core.hooksPath=/dev/null`, `diff.external=`, and `GIT_CONFIG_COUNT/KEY/VALUE` filter neutralization), auto-skips lockfiles/generated artifacts, prioritizes high-risk source hunks within `24,000` chars, and records any omitted files in `truncated_files`.
+* **Advisory Risk-Tiered Routing (`risk_profile` / `recommended_model`):** Coppermind deterministically classifies the diff fail-closed into `express` (`direct`, docs/tests/`<=40` LoC with zero sinks), `standard` (`flash`, feature/CLI code with zero security boundaries), or `adversarial` (`inherit`, security-boundary files, sink matches, or truncated diffs). Calling single-lens `lens:` on a working diff emits a non-fatal `prefer_batched_lenses` nudge.
 * For single-lens runs (`"lens": "security-architect"`), if the diff contains no sensitive sinks (and `force` is `false`), Coppermind returns `{"skipped": true, "skip_reason": "prefilter_no_sinks"}`, saving **100% of host LLM tokens**.
 * Otherwise, Coppermind runs code-aware secret redaction (preserving legitimate symbols, enums, and date-prefixed kebab-case filenames while redacting credentials), bridges `<industry_radar_baseline>` from `<org>/radar`, recalls `accepted-rfc`/`architecture`/`knowledge-base`/`learning` invariants via `ModeAncestors`, scopes `<sibling_endpoints>` strictly to the current repo (with `os.OpenRoot` local same-dir fallback), and returns `eval_token` first in a compact bundle.
 * Passing a prose-only `content` summary without `repo_path` emits `input_kind: "inline_prose"` and a warning.
@@ -152,7 +153,8 @@ After fixing Round 1 findings, pass the Round 1 `eval_token` as `since_eval_toke
 }
 ```
 * Coppermind hashes working-tree files safely via `os.OpenRoot` (`Lstat` + Unix `O_NONBLOCK|O_NOFOLLOW` + post-open `f.Stat().Mode().IsRegular()`), sends only files modified/deleted since Round 1 (plus any Round 1 `truncated_files`, failing closed to full diff if `>50%` of files changed or `>512` files), and injects an XML-fenced `<verify_fixes>` block listing Round 1's open working observations (HMAC-bound into `claims.verify_fix_ids`).
-* When the Round 2 submit passes cleanly (zero `high`/`critical`, zero PoC-demoted findings, zero truncated files, `rubber_stamp_risk: false`), Coppermind **automatically resolves** superseded prior-round `pre_commit_working` observations for that exact worktree (`repo_root_sha256`), returning `"resolved_prior_count"` and a ready-to-sign `Coppermind-Lenses:` trailer line.
+* **Enforced Round-3 Circuit Breaker (`round_number` / `circuit_breaker_triggered`):** Each `since_eval_token` hop monotonically increments HMAC-bound `round_number`. On Round `>=3`, Coppermind sets `circuit_breaker_triggered: true`, appends `circuit_breaker_round_3`, and injects `<circuit_breaker round="N">` so agents halt point-patching and escalate a 2-option architectural decision to the reviewer.
+* When the Round 2 submit passes cleanly (zero `high`/`critical`, zero PoC-demoted findings, zero truncated files, `rubber_stamp_risk: false`), Coppermind **automatically resolves** superseded prior-round `pre_commit_working` observations for that exact worktree (`repo_root_sha256`), returning `"resolved_prior_count"` and a ready-to-sign `Coppermind-Lenses:` trailer line. To keep post-commit hook resolution bound to the same vault, install hooks with `coppermind hook install --project <vault>`.
 
 #### Step 4: Manage Observations & Bulk Scope Hygiene
 ```bash

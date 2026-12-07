@@ -43,7 +43,7 @@ func TestMentorLens_ZeroConfigEmbeddedDefaults(t *testing.T) {
 		t.Fatalf("expected brand-new SQLite mentor_cards table to be empty, got %d rows", len(dbCards))
 	}
 
-	// Confirm embedded default catalog loads all 4 packs / 23 curated cards cleanly.
+	// Confirm embedded default catalog loads all 4 packs / 24 curated cards cleanly.
 	embeddedManifests, err := capsule.DefaultMentorManifests()
 	if err != nil {
 		t.Fatalf("DefaultMentorManifests failed: %v", err)
@@ -55,8 +55,8 @@ func TestMentorLens_ZeroConfigEmbeddedDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultMentorCardRecords failed: %v", err)
 	}
-	if len(embeddedRecords) != 23 {
-		t.Fatalf("expected 23 embedded mentor cards, got %d", len(embeddedRecords))
+	if len(embeddedRecords) != 24 {
+		t.Fatalf("expected 24 embedded mentor cards, got %d", len(embeddedRecords))
 	}
 
 	mentorLens := lenses.NewSQLiteMentorLens(store, embedding.NewLocalHashEmbedder(128))

@@ -201,12 +201,19 @@ func (e *DefaultHostEvaluator) PrepareBatchWithOptions(ctx context.Context, mgr 
 		}
 	}
 
-	// 3. Build consolidated OWASP LLM01 XML-fenced batch prompts (including optional <verify_fixes>).
+	// 3. Build consolidated OWASP LLM01 XML-fenced batch prompts (including optional <verify_fixes> and Round 3+ <circuit_breaker>).
 	var verifyFixes []VerifyFixItem
+	roundNum := 1
 	if delta != nil {
 		verifyFixes = delta.VerifyFixes
+		if delta.RoundNumber != 0 {
+			if delta.RoundNumber < 1 || delta.RoundNumber > MaxAuditRoundNumber {
+				return nil, ErrEvalTokenInvalid
+			}
+			roundNum = delta.RoundNumber
+		}
 	}
-	sysPrompt, userPrompt := BuildBatchEvaluationPromptWithOptions(sortedConfigs, sanitizedCandidate, contextMemories, siblings, verifyFixes)
+	sysPrompt, userPrompt := BuildBatchEvaluationPromptWithRound(sortedConfigs, sanitizedCandidate, contextMemories, siblings, verifyFixes, roundNum)
 
 	// 4. Compute SHA-256 digest and mint batch HMAC eval_token (strict XOR: LensName="", Lenses=[...]).
 	digest := sha256.Sum256([]byte(sanitizedCandidate.Content))
@@ -255,6 +262,7 @@ func (e *DefaultHostEvaluator) PrepareBatchWithOptions(ctx context.Context, mgr 
 		TruncatedCount: len(truncatedFiles),
 		AuditedFiles:   auditedFiles,
 		VerifyFixIDs:   verifyFixIDs,
+		RoundNumber:    roundNum,
 		IssuedAt:       now,
 		ExpiresAt:      expiresAt,
 	}
@@ -279,25 +287,52 @@ func (e *DefaultHostEvaluator) PrepareBatchWithOptions(ctx context.Context, mgr 
 	if len(truncatedFiles) > 0 {
 		warnings = append(warnings, fmt.Sprintf("diff_truncated: %d additional changed file(s) omitted for budget; inspect truncated_files on disk", len(truncatedFiles)))
 	}
+	circuitBreakerTriggered := roundNum >= CircuitBreakerRoundThreshold
+	if circuitBreakerTriggered {
+		warnings = append(warnings, "circuit_breaker_round_3: halt automated point-patching and escalate a 2-option architectural decision to the user")
+	}
+
+	var riskProfile, recModel string
+	var riskReasons []string
+	if inputKind == "git_diff" {
+		riskFiles := changedFiles
+		if delta != nil && len(delta.FullChangedFiles) > 0 {
+			riskFiles = delta.FullChangedFiles
+		}
+		risk := ClassifyDiffRisk(riskFiles, sanitizedCandidate.Content, len(truncatedFiles), e.config)
+		if hasHighVerifyFixes(verifyFixes) && risk.Profile != RiskProfileAdversarial {
+			risk.Profile = RiskProfileAdversarial
+			risk.RecommendedModel = RecommendedModelInherit
+			risk.Reasons = append(risk.Reasons, "verifying_prior_high_findings")
+		}
+		riskProfile = risk.Profile
+		recModel = risk.RecommendedModel
+		riskReasons = risk.Reasons
+	}
 
 	return &PreparedLensBundle{
-		EvalToken:      token,
-		Skipped:        false,
-		LensName:       BatchLensLabel(lensNames),
-		Lenses:         lensNames,
-		InputKind:      inputKind,
-		DeltaMode:      deltaMode,
-		DeltaFiles:     deltaFiles,
-		DiffSHA256:     targetSHA,
-		DiffBytes:      len(sanitizedCandidate.Content),
-		ChangedFiles:   changedFiles,
-		TruncatedFiles: truncatedFiles,
-		Warnings:       warnings,
-		ExpiresAt:      expiresAt,
-		SubmitTool:     HostEvalSubmitTool,
-		OutputSchema:   HostBatchFindingsOutputSchema,
-		SystemPrompt:   sysPrompt,
-		UserPrompt:     userPrompt,
+		EvalToken:               token,
+		Skipped:                 false,
+		LensName:                BatchLensLabel(lensNames),
+		Lenses:                  lensNames,
+		InputKind:               inputKind,
+		RoundNumber:             roundNum,
+		CircuitBreakerTriggered: circuitBreakerTriggered,
+		RiskProfile:             riskProfile,
+		RecommendedModel:        recModel,
+		RiskReasons:             riskReasons,
+		DeltaMode:               deltaMode,
+		DeltaFiles:              deltaFiles,
+		DiffSHA256:              targetSHA,
+		DiffBytes:               len(sanitizedCandidate.Content),
+		ChangedFiles:            changedFiles,
+		TruncatedFiles:          truncatedFiles,
+		Warnings:                warnings,
+		ExpiresAt:               expiresAt,
+		SubmitTool:              HostEvalSubmitTool,
+		OutputSchema:            HostBatchFindingsOutputSchema,
+		SystemPrompt:            sysPrompt,
+		UserPrompt:              userPrompt,
 	}, nil
 }
 
@@ -605,8 +640,126 @@ func computeAuditedFiles(changedFiles, truncatedFiles []string) []string {
 	return out
 }
 
+const (
+	// MaxLensRecallQueryChars bounds the extracted query string passed from lens prepare
+	// into hybrid semantic+FTS5 recall, preventing 24 KiB diffs from blowing up BM25 queries.
+	MaxLensRecallQueryChars = 512
+	maxLensRecallScanBytes  = 8192
+)
+
+// extractLensRecallQuery builds a compact, high-signal recall query (<= maxChars) from a
+// candidate artifact by combining changed file names, diff hunk headers, and top unique tokens.
+func extractLensRecallQuery(candidate *brain.MemoryNode, maxChars int) string {
+	if candidate == nil {
+		return ""
+	}
+	if maxChars <= 0 {
+		maxChars = MaxLensRecallQueryChars
+	}
+	var sb strings.Builder
+	seen := make(map[string]bool)
+	appendToken := func(tok string) bool {
+		tok = strings.TrimSpace(tok)
+		if len(tok) < 3 {
+			return true
+		}
+		lower := strings.ToLower(tok)
+		if seen[lower] {
+			return true
+		}
+		need := len(tok)
+		if sb.Len() > 0 {
+			need++
+		}
+		if sb.Len()+need > maxChars {
+			return false
+		}
+		seen[lower] = true
+		if sb.Len() > 0 {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString(tok)
+		return true
+	}
+
+	// 1. Prioritize changed filenames and path segments from candidate metadata.
+	if candidate.Metadata != nil {
+		var paths []string
+		if cfList := extractCandidateFileList(candidate.Metadata, "changed_files_json", "changed_files"); len(cfList) > 0 {
+			paths = append(paths, cfList...)
+		}
+		if fp := strings.TrimSpace(candidate.Metadata["file_path"]); fp != "" {
+			paths = append(paths, fp)
+		}
+		for _, p := range paths {
+			for _, seg := range strings.FieldsFunc(filepath.ToSlash(p), func(r rune) bool {
+				return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+			}) {
+				if !appendToken(seg) {
+					return sb.String()
+				}
+			}
+		}
+	}
+
+	// 2. Scan a bounded prefix of candidate.Content for diff headers and identifier tokens.
+	content := candidate.Content
+	if len(content) > maxLensRecallScanBytes {
+		cut := maxLensRecallScanBytes
+		for cut > 0 && !utf8.RuneStart(content[cut]) {
+			cut--
+		}
+		content = content[:cut]
+	}
+
+	// First pass: diff hunk/file header lines carry high-signal symbol/function context.
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(line, "+++ b/") || strings.HasPrefix(line, "@@ ") ||
+			strings.HasPrefix(line, "+func ") || strings.HasPrefix(line, "+type ") ||
+			strings.HasPrefix(line, "+def ") || strings.HasPrefix(line, "+class ") {
+			for _, tok := range strings.FieldsFunc(line, func(r rune) bool {
+				return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+			}) {
+				if !appendToken(tok) {
+					return sb.String()
+				}
+			}
+		}
+	}
+
+	// Second pass: general unique >=4-char tokens from the bounded prefix.
+	for _, tok := range strings.FieldsFunc(content, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+	}) {
+		if len(tok) < 4 {
+			continue
+		}
+		if !appendToken(tok) {
+			break
+		}
+	}
+
+	if sb.Len() > 0 {
+		return sb.String()
+	}
+	trimmed := strings.TrimSpace(content)
+	if len(trimmed) > maxChars {
+		cut := maxChars
+		for cut > 0 && !utf8.RuneStart(trimmed[cut]) {
+			cut--
+		}
+		trimmed = trimmed[:cut]
+	}
+	return trimmed
+}
+
 func recallContextForCategories(ctx context.Context, mgr *brain.Manager, categories []string, candidate *brain.MemoryNode, maxGeneral int) []*brain.MemoryNode {
 	if mgr == nil || len(categories) == 0 || strings.TrimSpace(candidate.Content) == "" {
+		return nil
+	}
+
+	recallQuery := extractLensRecallQuery(candidate, MaxLensRecallQueryChars)
+	if recallQuery == "" {
 		return nil
 	}
 
@@ -631,7 +784,7 @@ func recallContextForCategories(ctx context.Context, mgr *brain.Manager, categor
 					Scope:       radarScope,
 					ScopeMode:   scope.ModeExact,
 					ActiveScope: radarScope,
-					Query:       candidate.Content,
+					Query:       recallQuery,
 					Limit:       3,
 					MinScore:    0.0,
 					Hybrid:      true,
@@ -648,7 +801,7 @@ func recallContextForCategories(ctx context.Context, mgr *brain.Manager, categor
 					Scope:       candidate.Scope,
 					ScopeMode:   scMode,
 					ActiveScope: candidate.Scope,
-					Query:       candidate.Content,
+					Query:       recallQuery,
 					Limit:       3,
 					MinScore:    0.0,
 					Hybrid:      true,
@@ -666,7 +819,7 @@ func recallContextForCategories(ctx context.Context, mgr *brain.Manager, categor
 				Scope:       candidate.Scope,
 				ScopeMode:   scMode,
 				ActiveScope: candidate.Scope,
-				Query:       candidate.Content,
+				Query:       recallQuery,
 				Limit:       3,
 				MinScore:    0.0,
 				Hybrid:      true,
@@ -678,7 +831,7 @@ func recallContextForCategories(ctx context.Context, mgr *brain.Manager, categor
 					Scope:       candidate.Scope,
 					ScopeMode:   scMode,
 					ActiveScope: candidate.Scope,
-					Query:       candidate.Content,
+					Query:       recallQuery,
 					Limit:       3,
 					MinScore:    0.0,
 					Hybrid:      true,

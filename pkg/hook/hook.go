@@ -1,27 +1,63 @@
 package hook
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+// ErrInvalidProjectName indicates a project vault name rejected fail-closed by hook installation.
+var ErrInvalidProjectName = errors.New("invalid project vault name")
+
+var reSafeHookProject = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// HookInstallOptions configures optional user-local Git hook installation parameters.
+type HookInstallOptions struct {
+	// Project binds the user-local post-commit hook to a specific Coppermind project vault
+	// (e.g. "github"). Validated strictly against ^[a-z0-9][a-z0-9._-]{0,63}$ to prevent
+	// shell injection; never sourced from repo-committed .coppermind.yaml.
+	Project string
+}
+
+// ValidateHookProject validates a user-supplied project vault name fail-closed before
+// embedding it into a user-local .git/hooks/post-commit script.
+func ValidateHookProject(project string) (string, error) {
+	if project == "" {
+		return "", nil
+	}
+	if strings.TrimSpace(project) != project {
+		return "", fmt.Errorf("%w: leading or trailing whitespace rejected", ErrInvalidProjectName)
+	}
+	if !reSafeHookProject.MatchString(project) {
+		return "", fmt.Errorf("%w: must match ^[a-z0-9][a-z0-9._-]{0,63}$", ErrInvalidProjectName)
+	}
+	return project, nil
+}
+
+func renderPostCommitHookPayload(project string) string {
+	projArg := ""
+	if project != "" {
+		projArg = fmt.Sprintf(" --project '%s'", project)
+	}
+	return fmt.Sprintf(`# >>> coppermind episodic capture hook >>>
+if command -v coppermind >/dev/null 2>&1; then
+    REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+    if [ -n "$REPO_ROOT" ]; then
+        coppermind hook ingest-commit --repo "$REPO_ROOT"%s >/dev/null 2>&1 &
+    fi
+fi
+# <<< coppermind episodic capture hook <<<
+`, projArg)
+}
 
 const hookMarkerStart = "# >>> coppermind episodic capture hook >>>"
 const hookMarkerEnd = "# <<< coppermind episodic capture hook <<<"
 
 const mergeHookMarkerStart = "# >>> coppermind episodic diff integrity hook >>>"
 const mergeHookMarkerEnd = "# <<< coppermind episodic diff integrity hook <<<"
-
-const hookPayload = `# >>> coppermind episodic capture hook >>>
-if command -v coppermind >/dev/null 2>&1; then
-    REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
-    if [ -n "$REPO_ROOT" ]; then
-        coppermind hook ingest-commit --repo "$REPO_ROOT" >/dev/null 2>&1 &
-    fi
-fi
-# <<< coppermind episodic capture hook <<<
-`
 
 const mergeHookPayload = `# >>> coppermind episodic diff integrity hook >>>
 if command -v coppermind >/dev/null 2>&1; then
@@ -137,6 +173,17 @@ func removeHookBlock(hookPath, markerStart, markerEnd string) error {
 // InstallGitHook writes or appends the episodic capture (post-commit) and third-party
 // diff integrity verification (post-merge) hooks safely.
 func InstallGitHook(repoRoot string) (string, error) {
+	return InstallGitHookWithOptions(repoRoot, HookInstallOptions{})
+}
+
+// InstallGitHookWithOptions writes or appends the episodic capture (post-commit) and
+// third-party diff integrity (post-merge) hooks with optional validated vault binding.
+func InstallGitHookWithOptions(repoRoot string, opts HookInstallOptions) (string, error) {
+	validProject, err := ValidateHookProject(opts.Project)
+	if err != nil {
+		return "", err
+	}
+
 	hooksDir, err := ResolveHooksDir(repoRoot)
 	if err != nil {
 		return "", err
@@ -147,7 +194,8 @@ func InstallGitHook(repoRoot string) (string, error) {
 	}
 
 	postCommitPath := filepath.Join(hooksDir, "post-commit")
-	if err := upsertHookBlock(postCommitPath, hookMarkerStart, hookMarkerEnd, hookPayload); err != nil {
+	payload := renderPostCommitHookPayload(validProject)
+	if err := upsertHookBlock(postCommitPath, hookMarkerStart, hookMarkerEnd, payload); err != nil {
 		return "", err
 	}
 
