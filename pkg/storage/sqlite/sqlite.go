@@ -1150,29 +1150,35 @@ func (s *SQLiteStore) RecallHybrid(ctx context.Context, query string, queryVecto
 		nodesByID[r.Node.ID] = r.Node
 	}
 
-	// 2. FTS5 BM25 search (explicit bm25() ordering for genuine lexical ranking)
+	// 2. FTS5 BM25 search (explicit bm25() ordering for genuine lexical ranking, bounded by timeout).
+	// Collect IDs and close the FTS5 cursor BEFORE calling getNodeByID so concurrent hybrid recalls
+	// never hold 1 pooled DB connection while waiting on a 2nd connection (avoiding pool deadlock).
 	ftsQuery := sanitizeFTS5Query(query)
 	bm25Ranks := make(map[string]int)
 	if ftsQuery != "" {
+		ftsCtx, ftsCancel := context.WithTimeout(ctx, MaxFTS5QueryTimeout)
 		ftsSQL := "SELECT id FROM memory_fts WHERE memory_fts MATCH ? ORDER BY bm25(memory_fts) LIMIT 60"
-		rows, err := s.db.QueryContext(ctx, ftsSQL, ftsQuery)
+		var bm25IDs []string
+		rows, err := s.db.QueryContext(ftsCtx, ftsSQL, ftsQuery)
 		if err == nil {
-			defer rows.Close()
-			rankIdx := 0
 			for rows.Next() {
 				var id string
 				if err := rows.Scan(&id); err == nil {
-					bm25Ranks[id] = rankIdx
-					rankIdx++
-					if _, exists := nodesByID[id]; !exists {
-						node, err := s.getNodeByID(ctx, id)
-						if err == nil && node != nil {
-							nodesByID[id] = node
-						}
-					}
+					bm25IDs = append(bm25IDs, id)
+				}
+			}
+			rows.Close()
+		}
+		for rankIdx, id := range bm25IDs {
+			bm25Ranks[id] = rankIdx
+			if _, exists := nodesByID[id]; !exists {
+				node, err := s.getNodeByID(ftsCtx, id)
+				if err == nil && node != nil {
+					nodesByID[id] = node
 				}
 			}
 		}
+		ftsCancel()
 	}
 
 	// 3. Normalized Reciprocal Rank Fusion (RRF) blended with cosine similarity
@@ -1676,30 +1682,106 @@ func (s *SQLiteStore) Vacuum(ctx context.Context) error {
 	return err
 }
 
+const (
+	// MaxFTS5InputBytes caps how many UTF-8 bytes of a recall query are scanned for FTS5 tokens.
+	MaxFTS5InputBytes = 4096
+	// MaxFTS5QueryTerms caps unique OR terms emitted into SQLite FTS5 MATCH to prevent
+	// prefix-wildcard CPU storms on large diffs or code blocks.
+	MaxFTS5QueryTerms = 24
+	// MaxFTS5QueryTimeout bounds wall-clock execution of a single FTS5 BM25 query.
+	MaxFTS5QueryTimeout = 5 * time.Second
+)
+
+type ftsTokenCandidate struct {
+	word    string
+	runeLen int
+	order   int
+}
+
 func sanitizeFTS5Query(q string) string {
-	var words []string
+	var letterTokens []ftsTokenCandidate
+	var numericTokens []ftsTokenCandidate
+	seen := make(map[string]bool)
+
 	var cur strings.Builder
-	for _, r := range q {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			cur.WriteRune(r)
+	curHasLetter := false
+	curRunes := 0
+	order := 0
+
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		w := strings.ToLower(cur.String())
+		rLen := curRunes
+		hasLetter := curHasLetter
+		cur.Reset()
+		curHasLetter = false
+		curRunes = 0
+
+		if rLen < 2 || seen[w] {
+			return
+		}
+		seen[w] = true
+		cand := ftsTokenCandidate{word: w, runeLen: rLen, order: order}
+		order++
+		if hasLetter {
+			letterTokens = append(letterTokens, cand)
 		} else {
-			if cur.Len() > 0 {
-				words = append(words, cur.String())
-				cur.Reset()
-			}
+			numericTokens = append(numericTokens, cand)
 		}
 	}
-	if cur.Len() > 0 {
-		words = append(words, cur.String())
-	}
 
-	if len(words) == 0 {
+	scanned := 0
+	for _, r := range q {
+		rLen := len(string(r))
+		if scanned+rLen > MaxFTS5InputBytes {
+			break
+		}
+		scanned += rLen
+		if unicode.IsLetter(r) {
+			cur.WriteRune(r)
+			curHasLetter = true
+			curRunes++
+		} else if unicode.IsDigit(r) {
+			cur.WriteRune(r)
+			curRunes++
+		} else {
+			flush()
+		}
+	}
+	flush()
+
+	candidates := letterTokens
+	if len(candidates) == 0 {
+		candidates = numericTokens
+	}
+	if len(candidates) == 0 {
 		return ""
 	}
 
-	var formatted []string
-	for _, w := range words {
-		formatted = append(formatted, fmt.Sprintf("%q*", w))
+	if len(candidates) > MaxFTS5QueryTerms {
+		// Prioritize longer, higher-signal identifier tokens with deterministic tie-breaking.
+		sort.Slice(candidates, func(i, j int) bool {
+			if candidates[i].runeLen != candidates[j].runeLen {
+				return candidates[i].runeLen > candidates[j].runeLen
+			}
+			return candidates[i].order < candidates[j].order
+		})
+		candidates = candidates[:MaxFTS5QueryTerms]
+		// Restore original query order for predictable query construction.
+		sort.Slice(candidates, func(i, j int) bool {
+			return candidates[i].order < candidates[j].order
+		})
+	}
+
+	formatted := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if c.runeLen >= 3 {
+			formatted = append(formatted, fmt.Sprintf("%q*", c.word))
+		} else {
+			formatted = append(formatted, fmt.Sprintf("%q", c.word))
+		}
 	}
 	return strings.Join(formatted, " OR ")
 }

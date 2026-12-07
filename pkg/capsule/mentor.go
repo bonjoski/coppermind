@@ -1116,12 +1116,12 @@ var (
 )
 
 // DefaultMentorManifests returns the 4 verified built-in v1.0 Security Mentor Capsule manifests
-// (23 curated cards total) embedded in the binary for zero-config out-of-the-box ideation recall.
+// (24 curated cards total) embedded in the binary for zero-config out-of-the-box ideation recall.
 func DefaultMentorManifests() ([]*MentorCapsuleManifest, error) {
 	defaultMentorOnce.Do(func() {
 		payloads := capsules.DefaultMentorCapsulePayloads()
 		manifests := make([]*MentorCapsuleManifest, 0, len(payloads))
-		records := make([]MentorCardRecord, 0, 23)
+		records := make([]MentorCardRecord, 0, 24)
 		embedder := embedding.NewLocalHashEmbedder(128)
 
 		for _, payload := range payloads {
@@ -1177,7 +1177,7 @@ func DefaultMentorManifests() ([]*MentorCapsuleManifest, error) {
 	return out, nil
 }
 
-// DefaultMentorCardRecords returns pre-embedded copies of all 23 built-in curated mentor cards
+// DefaultMentorCardRecords returns pre-embedded copies of all 24 built-in curated mentor cards
 // so SQLiteMentorLens works zero-config on a brand-new workstation without manual import.
 func DefaultMentorCardRecords() ([]MentorCardRecord, error) {
 	if _, err := DefaultMentorManifests(); err != nil {

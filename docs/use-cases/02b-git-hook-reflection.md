@@ -49,9 +49,9 @@ flowchart TD
 ## 5. Step-by-Step Recipe
 
 ### Step 1: Install Post-Commit Hook
-In your project repository:
+In your project repository (optionally binding `--project <vault>` so post-commit ingestion and signed-commit working observation cleanup always target the right isolated vault):
 ```bash
-coppermind hook install
+coppermind hook install --project github
 ```
 Output:
 ```text

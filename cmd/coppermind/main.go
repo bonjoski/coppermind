@@ -460,7 +460,7 @@ func runMCP(args []string) {
 
 	server := mcp.NewServer(mgr, os.Stdout)
 	server.SetWorker(broker, cw)
-	_ = activeProj
+	server.SetDefaultProject(activeProj)
 
 	if err := server.ServeSTDIO(ctx, os.Stdin); err != nil {
 		exitForError(err, "", false)
@@ -1730,6 +1730,8 @@ Actions:
 	action := args[0]
 	fs := newFlagSet("hook " + action)
 	repo := fs.String("repo", ".", "Repository root directory")
+	projectFlag := fs.String("project", "", "Target project vault (e.g. github, personal, work)")
+	dataDir := fs.String("data-dir", "", "Data directory for database files")
 	ref := fs.String("ref", "HEAD", "Git revision or range to inspect (e.g. HEAD or ORIG_HEAD..HEAD)")
 	session := fs.String("session", "default", "Session or repository name for taint tracking")
 	provenanceStr := fs.String("provenance", string(brain.ProvenanceSharedDoc), "Provenance taint tier for diff verification")
@@ -1737,13 +1739,22 @@ Actions:
 	jsonOut := fs.Bool("json", false, "Emit structured JSON verdict")
 	parseFlagsOrExit(fs, args[1:], helpText)
 
+	effectiveProject := strings.TrimSpace(*projectFlag)
+	if effectiveProject == "" {
+		effectiveProject = strings.TrimSpace(os.Getenv("COPPERMIND_PROJECT"))
+	}
+
 	switch action {
 	case "install":
-		hookPath, err := hook.InstallGitHook(*repo)
+		hookPath, err := hook.InstallGitHookWithOptions(*repo, hook.HookInstallOptions{Project: effectiveProject})
 		if err != nil {
 			exitForError(err, "", *jsonOut)
 		}
-		fmt.Printf("✓ Successfully installed automated episodic git capture & diff integrity hooks!\n• Hook Path: %s\n", hookPath)
+		if effectiveProject != "" {
+			fmt.Printf("✓ Successfully installed automated episodic git capture & diff integrity hooks (vault=%s)!\n• Hook Path: %s\n", effectiveProject, hookPath)
+		} else {
+			fmt.Printf("✓ Successfully installed automated episodic git capture & diff integrity hooks!\n• Hook Path: %s\n", hookPath)
+		}
 	case "uninstall", "remove":
 		if err := hook.UninstallGitHook(*repo); err != nil {
 			exitForError(err, "", *jsonOut)
@@ -1764,7 +1775,7 @@ Actions:
 			fmt.Printf("• Coppermind episodic git hook is NOT installed in %s\n", *repo)
 		}
 	case "ingest-commit":
-		runHookIngestCommit(*repo, "", "", *jsonOut)
+		runHookIngestCommit(*repo, *dataDir, effectiveProject, *jsonOut)
 	case "verify-diff":
 		prov, provErr := brain.ParseProvenanceTier(*provenanceStr)
 		if provErr != nil {
@@ -1817,7 +1828,7 @@ Actions:
 		}
 	case "check":
 		repoRoot := *repo
-		mgr, activeProj, err := initManager("", "")
+		mgr, activeProj, err := initManager(*dataDir, effectiveProject)
 		if err != nil {
 			exitForError(err, "", *jsonOut)
 		}

@@ -45,11 +45,28 @@ type VerifyFixItem struct {
 // DeltaContext carries Round 2+ incremental delta state and <verify_fixes> items into prompt/token construction.
 type DeltaContext struct {
 	BaseDiffSHA256   string
+	RoundNumber      int
 	DeltaMode        bool
 	DeltaFiles       []string
 	FullChangedFiles []string
 	VerifyFixes      []VerifyFixItem
 	Warnings         []string
+}
+
+// NextRoundNumber derives the monotonic next audit round number from prior HMAC-verified claims.
+// Legacy tokens with RoundNumber==0 are treated as Round 1; negative or >=MaxAuditRoundNumber fail closed.
+func NextRoundNumber(prior *EvalTokenClaims) (int, error) {
+	if prior == nil {
+		return 1, nil
+	}
+	base := prior.RoundNumber
+	if base == 0 {
+		base = 1
+	}
+	if base < 0 || base >= MaxAuditRoundNumber {
+		return 0, ErrEvalTokenInvalid
+	}
+	return base + 1, nil
 }
 
 // WorkingSnapshotKey uniquely isolates a cached working-tree snapshot by token, worktree, session, and scope.

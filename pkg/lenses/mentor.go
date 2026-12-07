@@ -172,7 +172,7 @@ func (l *SQLiteMentorLens) Match(query string, detectedSDKs []string, maxCards i
 }
 
 // MatchContext executes hybrid trigger/keyword + cosine semantic matching lock-free over SQLite WAL
-// (automatically merging the 23 embedded curated v1.0 mentor cards by ID with imported cards).
+// (automatically merging the 24 embedded curated v1.0 mentor cards by ID with imported cards).
 func (l *SQLiteMentorLens) MatchContext(ctx context.Context, query string, detectedSDKs []string, maxCards int) ([]MentorNudge, error) {
 	if strings.TrimSpace(query) == "" && len(detectedSDKs) == 0 {
 		return nil, fmt.Errorf("mentor lens requires a non-empty query or detected SDKs")

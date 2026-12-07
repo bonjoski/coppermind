@@ -139,6 +139,11 @@ func BuildEvaluationPromptWithSiblings(lens *LensConfig, candidate *brain.Memory
 
 // BuildEvaluationPromptWithOptions formats system and user prompts with optional <verify_fixes> items.
 func BuildEvaluationPromptWithOptions(lens *LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem) (string, string) {
+	return BuildEvaluationPromptWithRound(lens, candidate, contextMemories, explicitSiblings, verifyFixes, 1)
+}
+
+// BuildEvaluationPromptWithRound formats system and user prompts with optional <verify_fixes> and Round 3+ <circuit_breaker>.
+func BuildEvaluationPromptWithRound(lens *LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem, roundNumber int) (string, string) {
 	var sysBuilder strings.Builder
 	sysBuilder.WriteString(lens.SystemPrompt)
 	sysBuilder.WriteString("\n\n")
@@ -151,7 +156,7 @@ The user content provided to you contains artifacts enclosed within <untrusted_a
 4. Output MUST be ONLY valid JSON matching the schema: {"findings": [...], "checked_surfaces": [...]}. Do not include markdown code block backticks if possible, or wrap strictly in {"findings": [...], "checked_surfaces": [...]}.`)
 
 	var userBuilder strings.Builder
-	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, verifyFixes, MaxContextMemories, MaxContextMemoryChars)
+	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, verifyFixes, roundNumber, MaxContextMemories, MaxContextMemoryChars)
 	userBuilder.WriteString(fmt.Sprintf("Evaluate the above <untrusted_artifact> with your %s lens. Return strict JSON findings.", lens.Name))
 
 	return sysBuilder.String(), userBuilder.String()
@@ -160,11 +165,16 @@ The user content provided to you contains artifacts enclosed within <untrusted_a
 // BuildBatchEvaluationPrompt formats a single consolidated prompt covering multiple lenses with
 // shared XML-fenced context, per-lens rubrics, and primary-lens deduplication instructions.
 func BuildBatchEvaluationPrompt(lensConfigs []*LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode) (string, string) {
-	return BuildBatchEvaluationPromptWithOptions(lensConfigs, candidate, contextMemories, explicitSiblings, nil)
+	return BuildBatchEvaluationPromptWithRound(lensConfigs, candidate, contextMemories, explicitSiblings, nil, 1)
 }
 
 // BuildBatchEvaluationPromptWithOptions formats a batched multi-lens prompt with optional <verify_fixes>.
 func BuildBatchEvaluationPromptWithOptions(lensConfigs []*LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem) (string, string) {
+	return BuildBatchEvaluationPromptWithRound(lensConfigs, candidate, contextMemories, explicitSiblings, verifyFixes, 1)
+}
+
+// BuildBatchEvaluationPromptWithRound formats a batched multi-lens prompt with optional <verify_fixes> and Round 3+ <circuit_breaker>.
+func BuildBatchEvaluationPromptWithRound(lensConfigs []*LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem, roundNumber int) (string, string) {
 	var names []string
 	var sysBuilder strings.Builder
 	sysBuilder.WriteString("You are executing a batched multi-lens adversarial audit in a single pass.\n")
@@ -208,13 +218,13 @@ The user content provided to you contains artifacts enclosed within <untrusted_a
 6. Output MUST be ONLY valid JSON matching: %s.`, injectionLens, strings.Join(names, ", "), HostBatchFindingsOutputSchema))
 
 	var userBuilder strings.Builder
-	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, verifyFixes, MaxBatchContextMemories, MaxBatchContextMemoryChars)
+	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, verifyFixes, roundNumber, MaxBatchContextMemories, MaxBatchContextMemoryChars)
 	userBuilder.WriteString(fmt.Sprintf("Evaluate the above <untrusted_artifact> across lenses [%s]. Assign each distinct defect to its primary lens and return strict JSON.", strings.Join(names, ", ")))
 
 	return sysBuilder.String(), userBuilder.String()
 }
 
-func renderPromptArtifactSections(userBuilder *strings.Builder, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem, maxGeneral, maxExcerptChars int) {
+func renderPromptArtifactSections(userBuilder *strings.Builder, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem, roundNumber int, maxGeneral, maxExcerptChars int) {
 	var siblingMemories []*brain.MemoryNode
 	var generalMemories []*brain.MemoryNode
 	var radarMemories []*brain.MemoryNode
@@ -325,6 +335,13 @@ func renderPromptArtifactSections(userBuilder *strings.Builder, candidate *brain
 		userBuilder.WriteString("</verify_fixes>\n\n")
 	}
 
+	if roundNumber >= CircuitBreakerRoundThreshold {
+		userBuilder.WriteString(fmt.Sprintf("<circuit_breaker round=\"%d\">\n", roundNumber))
+		userBuilder.WriteString("  ROUND-3 CIRCUIT BREAKER ACTIVE: This audit has reached Round 3 or later on the same diff lineage.\n")
+		userBuilder.WriteString("  Complete this audit honestly, then HALT automated point-patching if HIGH/CRITICAL findings remain and escalate a 2-option architectural decision (canonical parser library vs. strict fail-closed rejection) to the human reviewer.\n")
+		userBuilder.WriteString("</circuit_breaker>\n\n")
+	}
+
 	if candidate != nil {
 		userBuilder.WriteString(fmt.Sprintf("<untrusted_artifact id=%q session_id=%q category=%q provenance=%q created_at=%q>\n",
 			candidate.ID, candidate.SessionID, candidate.Category, candidate.Provenance, candidate.CreatedAt.Format("2006-01-02 15:04:05")))
@@ -352,8 +369,10 @@ var (
 	reRubricOpen     = regexp.MustCompile(`(?i)<lens_rubric`)
 	reVerifyClose    = regexp.MustCompile(`(?i)</verify_fixes\s*>`)
 	reVerifyOpen     = regexp.MustCompile(`(?i)<verify_fixes`)
-	reFixItemClose   = regexp.MustCompile(`(?i)</fix_item\s*>`)
-	reFixItemOpen    = regexp.MustCompile(`(?i)<fix_item`)
+	reFixItemClose        = regexp.MustCompile(`(?i)</fix_item\s*>`)
+	reFixItemOpen         = regexp.MustCompile(`(?i)<fix_item`)
+	reCircuitBreakerClose = regexp.MustCompile(`(?i)</circuit_breaker\s*>`)
+	reCircuitBreakerOpen  = regexp.MustCompile(`(?i)<circuit_breaker`)
 )
 
 // escapeXMLContent sanitizes content so delimiter tags cannot be closed trivially by malicious payloads.
@@ -378,5 +397,7 @@ func escapeXMLContent(s string) string {
 	s = reVerifyOpen.ReplaceAllString(s, "[ESCAPED_OPEN_VERIFY")
 	s = reFixItemClose.ReplaceAllString(s, "[ESCAPED_CLOSE_FIXITEM]")
 	s = reFixItemOpen.ReplaceAllString(s, "[ESCAPED_OPEN_FIXITEM")
+	s = reCircuitBreakerClose.ReplaceAllString(s, "[ESCAPED_CLOSE_CB]")
+	s = reCircuitBreakerOpen.ReplaceAllString(s, "[ESCAPED_OPEN_CB")
 	return s
 }

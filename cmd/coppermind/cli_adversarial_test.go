@@ -572,7 +572,7 @@ func TestADV_P1Contracts_JSON_Stdin_Completions_DestructiveGuards(t *testing.T) 
 	if err := json.Unmarshal([]byte(verRes.stdout), &verObj); err != nil {
 		t.Fatalf("version --json invalid JSON: %v", err)
 	}
-	if verObj["version"] != "0.12.0" || verObj["go_version"] == "" {
+	if verObj["version"] != "0.12.1" || verObj["go_version"] == "" {
 		t.Errorf("unexpected version --json payload: %+v", verObj)
 	}
 

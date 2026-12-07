@@ -34,6 +34,7 @@ import (
 // Server implements a native Model Context Protocol (MCP) server over STDIO or arbitrary streams.
 type Server struct {
 	manager          *brain.Manager
+	defaultProject   string
 	projectMgr       *project.Manager
 	mentorLens       *lenses.SQLiteMentorLens
 	requirementsLens *lenses.SQLiteRequirementsLens
@@ -81,6 +82,28 @@ func NewServer(manager *brain.Manager, out io.Writer) *Server {
 func (s *Server) SetWorker(broker queue.Broker, w *worker.CognitiveWorker) {
 	s.broker = broker
 	s.worker = w
+}
+
+// SetDefaultProject records the active vault name bound to s.manager so repeated
+// MCP tool calls targeting the exact same project reuse the warm lock-free vector slab
+// instead of reopening SQLiteStore on every call. Preserves exact trimmed case to avoid
+// aliasing distinct vault directories on case-sensitive Linux filesystems.
+func (s *Server) SetDefaultProject(projectName string) {
+	trimmed := strings.TrimSpace(projectName)
+	s.defaultProject = trimmed
+	if s.hostEval != nil && trimmed != "" {
+		s.hostEval.SetDefaultProject(trimmed)
+	}
+}
+
+func (s *Server) effectiveProjectName(raw string) string {
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		return trimmed
+	}
+	if s.defaultProject != "" {
+		return s.defaultProject
+	}
+	return "default"
 }
 
 // ServeSTDIO starts reading JSON-RPC 2.0 messages from in and writing responses to the configured output.
@@ -317,8 +340,9 @@ func registeredToolDefs() []ToolDef {
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
-					"lens": { "type": "string", "enum": ["security-architect", "systems-architect", "drift-auditor", "synthesizer", "red-team", "devils-advocate"], "description": "Single memory lens persona to prepare (mutually exclusive with lenses)." },
-					"lenses": { "type": "array", "items": { "type": "string", "enum": ["security-architect", "systems-architect", "drift-auditor", "synthesizer", "red-team", "devils-advocate"] }, "minItems": 2, "maxItems": 6, "description": "Batched multi-lens personas (2..6) evaluated in a single diff/recall/token pass (mutually exclusive with lens and from_inbox)." },
+					"lens": { "type": "string", "enum": ["security-architect", "systems-architect", "drift-auditor", "synthesizer", "red-team", "devils-advocate"], "description": "Single memory lens persona to prepare (mutually exclusive with lenses and preset)." },
+					"lenses": { "type": "array", "items": { "type": "string", "enum": ["security-architect", "systems-architect", "drift-auditor", "synthesizer", "red-team", "devils-advocate"] }, "minItems": 2, "maxItems": 6, "description": "Batched multi-lens personas (2..6) evaluated in a single diff/recall/token pass (mutually exclusive with lens, preset, and from_inbox)." },
+					"preset": { "type": "string", "enum": ["gate2"], "description": "Preferred shorthand preset ('gate2' expands to the canonical 4-lens pre-commit batch; mutually exclusive with lens, lenses, and from_inbox)." },
 					"repo_path": { "type": "string", "description": "Preferred: path to local git repository to read real git diff directly off disk (bound into eval_token SHA-256)." },
 					"diff_mode": { "type": "string", "enum": ["working", "staged", "head"], "description": "Git diff scope when repo_path is provided (default: working = staged+unstaged+untracked)." },
 					"file_paths": { "type": "array", "items": { "type": "string" }, "description": "Optional relative file paths within repo_path to narrow the git diff." },
@@ -554,7 +578,11 @@ func isValidationPolicyError(msg string) bool {
 }
 
 func (s *Server) getManagerForProject(projectName string) (*brain.Manager, func(), error) {
-	if projectName == "" || s.projectMgr == nil {
+	trimmed := strings.TrimSpace(projectName)
+	if trimmed == "" || s.projectMgr == nil {
+		return s.manager, func() {}, nil
+	}
+	if s.defaultProject != "" && trimmed == s.defaultProject {
 		return s.manager, func() {}, nil
 	}
 
@@ -1343,6 +1371,7 @@ func (s *Server) handlePromptsGet(ctx context.Context, msg *JSONRPCMessage) *JSO
 type lensPrepareInput struct {
 	Lens           string   `json:"lens"`
 	Lenses         []string `json:"lenses"`
+	Preset         string   `json:"preset"`
 	RepoPath       string   `json:"repo_path"`
 	DiffMode       string   `json:"diff_mode"`
 	FilePaths      []string `json:"file_paths"`
@@ -1363,13 +1392,29 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 	}
 
 	lensName := strings.ToLower(strings.TrimSpace(input.Lens))
+	presetName := strings.ToLower(strings.TrimSpace(input.Preset))
 	hasBatch := len(input.Lenses) > 0
 	sinceToken := strings.TrimSpace(input.SinceEvalToken)
+	if presetName != "" && (lensName != "" || hasBatch) {
+		return nil, fmt.Errorf("%w: preset is mutually exclusive with lens and lenses", lenses.ErrInvalidBatchArgs)
+	}
 	if lensName != "" && hasBatch {
 		return nil, fmt.Errorf("%w: lens and lenses are mutually exclusive", lenses.ErrInvalidBatchArgs)
 	}
+	if input.FromInbox && presetName != "" {
+		return nil, fmt.Errorf("%w: from_inbox cannot be combined with preset", lenses.ErrInvalidBatchArgs)
+	}
+	effectiveLenses := input.Lenses
+	if presetName != "" {
+		resolvedPreset, pErr := lenses.ResolveLensPreset(presetName)
+		if pErr != nil {
+			return nil, pErr
+		}
+		effectiveLenses = resolvedPreset
+		hasBatch = true
+	}
 	if lensName == "" && !hasBatch {
-		return nil, fmt.Errorf("%w: either lens or lenses is required", lenses.ErrUnknownLens)
+		return nil, fmt.Errorf("%w: either preset, lenses, or lens is required", lenses.ErrUnknownLens)
 	}
 	if input.FromInbox && hasBatch {
 		return nil, fmt.Errorf("%w: from_inbox cannot be combined with batched lenses", lenses.ErrInvalidBatchArgs)
@@ -1391,11 +1436,11 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 	var batchConfigs []*lenses.LensConfig
 	var batchNames []string
 	if hasBatch {
-		if len(input.Lenses) < 2 || len(input.Lenses) > lenses.MaxBatchLenses {
-			return nil, fmt.Errorf("%w: lenses array requires between 2 and %d lenses, got %d (use lens for single-lens audits)", lenses.ErrInvalidBatchArgs, lenses.MaxBatchLenses, len(input.Lenses))
+		if len(effectiveLenses) < 2 || len(effectiveLenses) > lenses.MaxBatchLenses {
+			return nil, fmt.Errorf("%w: lenses array requires between 2 and %d lenses, got %d (use lens for single-lens audits)", lenses.ErrInvalidBatchArgs, lenses.MaxBatchLenses, len(effectiveLenses))
 		}
-		seen := make(map[string]bool, len(input.Lenses))
-		for _, rawLens := range input.Lenses {
+		seen := make(map[string]bool, len(effectiveLenses))
+		for _, rawLens := range effectiveLenses {
 			norm := strings.ToLower(strings.TrimSpace(rawLens))
 			if norm == "" {
 				return nil, fmt.Errorf("%w: empty lens entry in lenses array", lenses.ErrUnknownLens)
@@ -1460,10 +1505,7 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 	var candidate *brain.MemoryNode
 	var autoScopeRepoRoot string
 	var deltaCtx *lenses.DeltaContext
-	projName := strings.TrimSpace(input.Project)
-	if projName == "" {
-		projName = "default"
-	}
+	projName := s.effectiveProjectName(input.Project)
 
 	if targetID != "" {
 		if mgr == nil || mgr.Store() == nil {
@@ -1539,9 +1581,14 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 			if priorClaims.DiffMode != diffRes.DiffMode {
 				return nil, fmt.Errorf("%w: since_eval_token diff_mode %q does not match %q", lenses.ErrInvalidBatchArgs, priorClaims.DiffMode, diffRes.DiffMode)
 			}
+			nextRound, rErr := lenses.NextRoundNumber(priorClaims)
+			if rErr != nil {
+				return nil, rErr
+			}
 			verifyFixes := lenses.CollectVerifyFixes(ctx, mgr, priorClaims, effectiveSessionID)
 			deltaCtx = &lenses.DeltaContext{
 				BaseDiffSHA256:   priorClaims.TargetSHA256,
+				RoundNumber:      nextRound,
 				FullChangedFiles: fullChangedFiles,
 				VerifyFixes:      verifyFixes,
 			}
@@ -1737,8 +1784,10 @@ func (s *Server) callLensSubmit(ctx context.Context, args json.RawMessage, meta 
 		return nil, fmt.Errorf("%w: project mismatch", lenses.ErrEvalTokenInvalid)
 	}
 	projectForMgr := targetProject
-	if projectForMgr == "" && claims.Project != "" && claims.Project != "default" {
-		projectForMgr = claims.Project
+	if projectForMgr == "" && claims.Project != "" {
+		if s.defaultProject != "" || claims.Project != "default" {
+			projectForMgr = claims.Project
+		}
 	}
 
 	mgr, cleanup, err := s.getManagerForProject(projectForMgr)
@@ -1842,10 +1891,7 @@ func (s *Server) callConsolidatePrepare(ctx context.Context, args json.RawMessag
 	if sessionID == "" && meta != nil && meta.SessionID != "" {
 		sessionID = strings.TrimSpace(meta.SessionID)
 	}
-	proj := strings.TrimSpace(input.Project)
-	if proj == "" {
-		proj = "default"
-	}
+	proj := s.effectiveProjectName(input.Project)
 
 	bundle, err := s.hostEval.PrepareConsolidationWithScope(ctx, mgr, proj, input.Scope, sessionID, input.MaxNodes)
 	if err != nil {
@@ -1885,10 +1931,7 @@ func (s *Server) callConsolidateSubmit(ctx context.Context, args json.RawMessage
 	if sessionID == "" && meta != nil && meta.SessionID != "" {
 		sessionID = strings.TrimSpace(meta.SessionID)
 	}
-	proj := strings.TrimSpace(input.Project)
-	if proj == "" {
-		proj = "default"
-	}
+	proj := s.effectiveProjectName(input.Project)
 
 	res, err := s.hostEval.SubmitConsolidation(ctx, mgr, proj, input.EvalToken, rawJSON, sessionID)
 	if err != nil {
