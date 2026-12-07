@@ -3,7 +3,7 @@ module github.com/bonjoski/coppermind
 go 1.27.4
 
 require (
-	github.com/bonjoski/tinmind v0.1.0
+	github.com/bonjoski/tinmind v0.1.1
 	github.com/klauspost/compress v1.20.5
 	github.com/lib/pq v1.12.3
 	github.com/mattn/go-isatty v0.0.24
