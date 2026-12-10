@@ -208,7 +208,11 @@ func runHardenedGit(ctx context.Context, dir string, args ...string) (string, bo
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=" + os.DevNull,
 		"-c", "core.quotepath=false",
+		"-c", "core.sshCommand=false",
+		"-c", "core.askPass=false",
+		"-c", "credential.helper=",
 		"-c", "diff.external=",
+		"-c", "diff.submodule=short",
 		"-c", "filter.lfs.clean=",
 		"-c", "filter.lfs.smudge=",
 		"-c", "filter.lfs.process=",
@@ -230,11 +234,18 @@ func runHardenedGit(ctx context.Context, dir string, args ...string) (string, bo
 		}
 		hardenedEnv = env
 	}
+	if len(hardenedEnv) == 0 {
+		hardenedEnv = os.Environ()
+	}
+	hardenedEnv = append(append([]string(nil), hardenedEnv...),
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_ALLOW_PROTOCOL=none",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=false",
+	)
 	fullArgs := append(baseArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	if len(hardenedEnv) > 0 {
-		cmd.Env = hardenedEnv
-	}
+	cmd.Env = hardenedEnv
 	var stdout, stderr bytes.Buffer
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -1785,23 +1784,21 @@ Actions:
 		var diffText string
 		signed := prov == brain.ProvenanceLocalWorkspace
 		if *fromStdin {
-			data, err := io.ReadAll(io.LimitReader(os.Stdin, 2*1024*1024))
+			limit := maxVerifyDiffBytes
+			data, err := io.ReadAll(io.LimitReader(os.Stdin, limit+1))
 			if err != nil {
 				exitForError(err, "", *jsonOut)
 			}
+			if int64(len(data)) > limit {
+				exitError(ExitPolicyBlocked, "DIFF_TOO_LARGE", fmt.Sprintf("stdin diff exceeded %d byte safety ceiling (fail-closed)", limit), "Inspect a smaller commit range or split the diff.", *jsonOut)
+			}
 			diffText = string(data)
 		} else {
-			var gitArgs []string
-			if strings.Contains(*ref, "..") {
-				gitArgs = []string{"-C", *repo, "diff", "--no-color", *ref}
-			} else {
-				gitArgs = []string{"-C", *repo, "show", "--no-color", "--format=", *ref}
-			}
-			out, err := exec.Command("git", gitArgs...).Output()
+			out, err := readVerifyDiffFromGit(context.Background(), *repo, *ref)
 			if err != nil {
 				exitForError(fmt.Errorf("failed to read git diff for %q in %s: %w", *ref, *repo, err), "", *jsonOut)
 			}
-			diffText = string(out)
+			diffText = out
 		}
 
 		repoName := filepath.Base(*repo)

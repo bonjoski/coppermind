@@ -3,6 +3,7 @@ package brain
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -84,12 +85,33 @@ func ResolveTemporalBound(raw, repoDir string, now time.Time) (time.Time, error)
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 
-	var args []string
+	args := []string{
+		"--no-pager",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=" + os.DevNull,
+		"-c", "core.sshCommand=false",
+		"-c", "core.askPass=false",
+		"-c", "credential.helper=",
+		"-c", "log.showSignature=false",
+		"-c", "gpg.program=",
+		"-c", "gpg.openpgp.program=",
+		"-c", "gpg.ssh.program=",
+		"-c", "gpg.x509.program=",
+		"-c", "protocol.ext.allow=never",
+	}
 	if strings.TrimSpace(repoDir) != "" {
 		args = append(args, "-C", repoDir)
 	}
 	args = append(args, "log", "-1", "--format=%cI", ref, "--")
-	out, err := exec.CommandContext(ctx, "git", args...).Output()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = append(os.Environ(),
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_ALLOW_PROTOCOL=none",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=false",
+	)
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.Output()
 	if err != nil {
 		return time.Time{}, fmt.Errorf("failed resolving temporal bound or git tag %q (expected duration, YYYY-MM-DD, RFC3339, or valid local git ref)", raw)
 	}
