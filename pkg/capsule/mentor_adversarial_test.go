@@ -5,8 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,16 +22,18 @@ import (
 	"github.com/bonjoski/coppermind/pkg/capsule"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/lenses"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
 )
 
-func makeValidSignedManifest(t *testing.T, name string, cards []capsule.MentorCard) (*capsule.MentorCapsuleManifest, ed25519.PublicKey, ed25519.PrivateKey) {
+func makeValidSignedManifest(t *testing.T, name string, cards []capsule.MentorCard) (*capsule.MentorCapsuleManifest, pqc.VerifyingKey, *mldsa.PrivateKey) {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := pqc.GenerateMLDSA87()
 	if err != nil {
-		t.Fatalf("failed generating ed25519 key: %v", err)
+		t.Fatalf("failed generating ML-DSA-87 key: %v", err)
 	}
+	pub := pqc.VerifyingKey{MLDSA87: priv.PublicKey()}
 	m := &capsule.MentorCapsuleManifest{
 		SchemaVersion: capsule.MentorSchemaVersion,
 		Name:          name,
@@ -334,7 +335,7 @@ func TestMentorImport_ZipBombAndLengthCaps(t *testing.T) {
 // containing leaked API keys, private keys, or credentials aborts fail-closed.
 func TestMentorExport_RedactsOrRejectsLeakedSecrets(t *testing.T) {
 	tmpDir := t.TempDir()
-	_, privKey, err := ed25519.GenerateKey(rand.Reader)
+	privKey, err := pqc.GenerateMLDSA87()
 	if err != nil {
 		t.Fatalf("key gen failed: %v", err)
 	}
@@ -539,10 +540,11 @@ func TestCuratedMentorCapsules_V1CatalogIntegrityAndNudges(t *testing.T) {
 	}
 	defer store.Close()
 
-	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	privKey, err := pqc.GenerateMLDSA87()
 	if err != nil {
 		t.Fatalf("key gen failed: %v", err)
 	}
+	pubKey := pqc.VerifyingKey{MLDSA87: privKey.PublicKey()}
 
 	files := []string{
 		filepath.Join("..", "..", "capsules", "deterministic-web-basics.mentor.json"),

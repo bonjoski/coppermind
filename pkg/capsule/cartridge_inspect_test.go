@@ -2,8 +2,6 @@ package capsule
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +10,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/authz"
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/embedding"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
 )
@@ -38,11 +37,16 @@ func TestInspectCartridge_SignedUnsignedAndAdversarialSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := pqc.GenerateMLDSA87()
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	pub := pqc.VerifyingKey{MLDSA87: priv.PublicKey()}
+	otherPriv, err := pqc.GenerateMLDSA87()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPub := pqc.VerifyingKey{MLDSA87: otherPriv.PublicKey()}
 
 	capPath := filepath.Join(dir, "fabrial.capsule")
 	if _, err := ExportCartridge(ctx, store, capPath, CartridgeExportOptions{

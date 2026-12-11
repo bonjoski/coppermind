@@ -14,6 +14,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/gitscope"
 	"github.com/bonjoski/coppermind/pkg/hook"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/project"
 	"github.com/bonjoski/coppermind/pkg/security"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
@@ -470,10 +471,18 @@ func RunDiagnosticsWithOptions(ctx context.Context, opts DoctorOptions) *DoctorR
 		))
 	}
 
-	// Pillar 12: Merkle Chain Quick-Check
+	// Pillar 12: Merkle Chain & CNSA 2.0 Cryptographic Readiness Check
 	start = time.Now()
-	if store, sErr := sqlite.NewSQLiteStore(dbPath); sErr == nil {
+	if fipsErr := pqc.CheckFIPS140Compat(); fipsErr != nil {
+		report.Pillars = append(report.Pillars, makePillar(
+			"12. Merkle Chain Integrity",
+			StatusFail,
+			fmt.Sprintf("FIPS 140-3 module incompatibility: %v", fipsErr),
+			time.Since(start),
+		))
+	} else if store, sErr := sqlite.NewSQLiteStore(dbPath); sErr == nil {
 		intact, count, badID, vErr := store.VerifySessionChain(ctx, "default")
+		anchor, _ := store.GetMerkleEpoch(ctx, "default")
 		_ = store.Close()
 		if vErr != nil || !intact {
 			report.Pillars = append(report.Pillars, makePillar(
@@ -483,10 +492,16 @@ func RunDiagnosticsWithOptions(ctx context.Context, opts DoctorOptions) *DoctorR
 				time.Since(start),
 			))
 		} else {
+			epochLabel := "Merkle v3 (SHA-512 / ML-DSA-87 anchored)"
+			if anchor == nil && count > 0 {
+				epochLabel = "Merkle v2 legacy (SHA-256; non-destructive v3 anchor pending first write or verify --migrate-v3)"
+			} else if anchor == nil {
+				epochLabel = "Merkle v3 ready (SHA-512 / ML-DSA-87 anchored)"
+			}
 			report.Pillars = append(report.Pillars, makePillar(
 				"12. Merkle Chain Integrity",
 				StatusPass,
-				fmt.Sprintf("Merkle v2 hash chain verified intact (%d records in default session)", count),
+				fmt.Sprintf("%s verified intact (%d records in default session)", epochLabel, count),
 				time.Since(start),
 			))
 		}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/embedding"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
 )
@@ -43,10 +44,11 @@ func TestAdversarial_CartridgeV2SignedMergeDedupeAndAttacks(t *testing.T) {
 		Metadata:   map[string]string{"git_repo": "aegisbox"},
 	})
 
-	kp, err := GenerateEd25519Keypair(filepath.Join(tmp, "keys"), false)
+	kp, err := GenerateMLDSA87Keypair(filepath.Join(tmp, "keys"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	pubVK := pqc.VerifyingKey{MLDSA87: kp.PublicKey}
 
 	signedPath := filepath.Join(tmp, "fabrial-arch.capsule")
 	manifest, err := ExportCartridge(ctx, srcStore, signedPath, CartridgeExportOptions{
@@ -78,7 +80,7 @@ func TestAdversarial_CartridgeV2SignedMergeDedupeAndAttacks(t *testing.T) {
 	})
 
 	// 3. Merge signed cartridge with verified public key
-	res1, err := MergeCartridge(ctx, dstMgr, signedPath, CartridgeMergeOptions{RequiredPubKey: kp.PublicKey})
+	res1, err := MergeCartridge(ctx, dstMgr, signedPath, CartridgeMergeOptions{RequiredPubKey: pubVK})
 	if err != nil {
 		t.Fatalf("MergeCartridge failed: %v", err)
 	}
@@ -87,7 +89,7 @@ func TestAdversarial_CartridgeV2SignedMergeDedupeAndAttacks(t *testing.T) {
 	}
 
 	// Re-merging identical cartridge MUST deduplicate to 0 new imports
-	res2, err := MergeCartridge(ctx, dstMgr, signedPath, CartridgeMergeOptions{RequiredPubKey: kp.PublicKey})
+	res2, err := MergeCartridge(ctx, dstMgr, signedPath, CartridgeMergeOptions{RequiredPubKey: pubVK})
 	if err != nil || res2.ImportedCount != 0 || res2.DeduplicatedSkip != 1 {
 		t.Fatalf("expected deduplicated re-merge, got %+v err=%v", res2, err)
 	}

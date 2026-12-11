@@ -1,20 +1,22 @@
-# Recipe: Exporting Signed Knowledge Capsules
+# Recipe: Exporting & Verifying Post-Quantum Signed Knowledge Capsules (CNSA 2.0)
 
 > **Use Case ID:** `COP-UC-04`  
-> **Target Audience:** Release Managers, Open Source Contributors, Compliance Officers  
-> **Platform Engine:** Immutable Knowledge Capsule Export Engine  
+> **Target Audience:** Release Managers, Open Source Contributors, Security Engineers  
+> **Platform Engine:** Immutable Knowledge Capsule & Mergeable Cartridge Engine (`ML-DSA-87` + `SHA-512`)
 
 ---
 
 ## 1. Problem Statement
 
-When releasing open-source software or handing off code to external teams, the repository's historical context, ADR decisions, and security audit records are trapped inside local databases. Packaging this institutional memory with the release tag ensures future contributors understand why the software was designed that way.
+When releasing software or sharing architectural invariants across workstations, historical context, ADR decisions, and security mentor cards need cryptographic integrity and long-term post-quantum signature resistance without breaking verification of pre-migration archives.
 
 ---
 
 ## 2. When to Use This
 
-Use **`coppermind export-capsule`** during release packaging. Coppermind compiles all project memories, architecture invariants, and observation logs into a compressed, cryptographically signed `.capsule` archive.
+- Use **`coppermind export`** / **`coppermind import`** for full-vault SQLite snapshots signed with FIPS 204 **`ML-DSA-87`** and verified with **`SHA-512`**.
+- Use **`coppermind capsule pack-memories`** / **`coppermind capsule merge`** for selective, mergeable `.capsule v2` cartridges.
+- Use **`coppermind verify --migrate-v3`** to non-destructively anchor historical Merkle v1/v2 (`SHA-256`) vaults into **`MERKLE_EPOCH_V3`** (`SHA-512` + `ML-DSA-87` anchor).
 
 ---
 
@@ -22,62 +24,62 @@ Use **`coppermind export-capsule`** during release packaging. Coppermind compile
 
 ```mermaid
 flowchart LR
-    Vault["Coppermind Project Vault (SQLite WAL)"] --> Export["coppermind export-capsule --sign"]
-    
-    Export --> Package["1. Tarball Knowledge Graph<br/>2. Compute Merkle Root<br/>3. Sign with GPG / Ed25519 Key"]
-    
-    Package --> Capsule["📦 release-v1.0.capsule (Signed Release Asset)"]
+    Vault["Coppermind Vault (SQLite WAL)<br/>Merkle v2 → MERKLE_EPOCH_V3 (SHA-512)"] --> Export["coppermind export --key mldsa87.key<br/>or capsule pack-memories"]
+
+    Export --> Package["1. Sanitize & Compute SHA-512 Checksum / Merkle Root<br/>2. Sign with Go 1.27 crypto/mldsa (ML-DSA-87)"]
+
+    Package --> Capsule["release.capsule (Signed Archive)"]
+    Capsule --> Verify["coppermind import / capsule verify<br/>--pubkey mldsa87.pub --cnsa2-strict"]
 ```
 
 ---
 
 ## 4. Prerequisites
 
-1. **Coppermind:** Version 1.0+ on `$PATH`.
-2. **GPG Key:** User signing key (e.g. `7BB5B44244E586B0`).
+1. **Coppermind:** Version `v0.13.0+` on `$PATH` (built with Go 1.27+ native `crypto/mldsa`, zero CGo, zero third-party PQC deps).
+2. **Local ML-DSA-87 Keypair:** Generated with `coppermind capsule keygen --out ./keys` (`mldsa87.key` mode `0600`, `mldsa87.pub` mode `0644`).
 
 ---
 
 ## 5. Step-by-Step Recipe
 
-### Step 1: Export a Signed Capsule
+### Step 1: Generate an ML-DSA-87 Keypair
 ```bash
-coppermind export-capsule --out ./release.capsule --sign
+coppermind capsule keygen --out ./keys
 ```
-Expected output:
-```text
-📦 Compiling Coppermind Knowledge Capsule...
-   • Memories Ingested:   142
-   • Invariants Bound:    18
-   • Merkle Root:         9b8a2c1f...
-   • Signed with GPG Key: 7BB5B44244E586B0
-✅ Capsule exported successfully: ./release.capsule (42 KB)
+Creates `./keys/mldsa87.key` (`0600`, 32-byte FIPS 204 seed) and `./keys/mldsa87.pub` (`0644`, 2,592-byte public key).
+
+### Step 2: Export a Signed Full-Vault Snapshot or Selective Cartridge
+```bash
+# Full-vault snapshot (ML-DSA-87 + SHA-512)
+coppermind export --key ./keys/mldsa87.key --out ./release.capsule
+
+# Or selective mergeable cartridge (non-destructive import on target)
+coppermind capsule pack-memories --tier TIER_1_ARCHITECTURE --key ./keys/mldsa87.key --out ./arch-pack.capsule
 ```
 
-### Step 2: Import a Capsule on Another Machine
+### Step 3: Verify & Restore with `--cnsa2-strict`
 ```bash
-coppermind import-capsule --file ./release.capsule --verify
+# Dry-run verify a snapshot rejecting legacy Ed25519/SHA-256 fail-closed
+coppermind import --pubkey ./keys/mldsa87.pub --cnsa2-strict --dry-run ./release.capsule
+
+# Inspect and merge a selective cartridge
+coppermind capsule inspect --pubkey ./keys/mldsa87.pub --cnsa2-strict ./arch-pack.capsule
+coppermind capsule merge --pubkey ./keys/mldsa87.pub --cnsa2-strict --yes ./arch-pack.capsule
+```
+
+### Step 4: Non-Destructive Merkle v2 → v3 Vault Epoch Sealing
+```bash
+# Seal an existing v1/v2 session without rewriting historical records
+coppermind verify --session default --migrate-v3
+coppermind doctor --strict
 ```
 
 ---
 
-## 6. Verification & Expected Output
+## 6. Security Invariants & Dual-Verify Transition
 
-Verify capsule integrity:
-```bash
-coppermind verify ./release.capsule
-```
-Confirms signature validity, Merkle root match, and uncorrupted archive contents.
-
----
-
-## 7. Security Invariants & Blast Radius
-
-- **Sanitization Invariant:** Private workspace notes, secrets, and unvetted drafts are excluded from public capsule exports.
-
----
-
-## 8. Troubleshooting & Common Pitfalls
-
-- **Issue:** GPG signing fails in headless terminal.  
-  **Remediation:** Configure `GPG_TTY=$(tty)` in your shell profile.
+- **Algorithm Pinning:** When `--pubkey` is provided, the verifier binds the signature algorithm strictly to the pinned key type (`ML-DSA-87` vs legacy `Ed25519`) and never downgrades an `ML-DSA-87` key to a classical signature.
+- **Dual-Verify Transition Window:** Without `--cnsa2-strict` (and with `COPPERMIND_CNSA2_STRICT` unset), pre-`v0.13.0` `Ed25519` / `SHA-256` capsules remain readable so existing workflows migrate smoothly. Enabling `--cnsa2-strict` or `COPPERMIND_CNSA2_STRICT=1` enforces exclusive CNSA 2.0 verification fail-closed.
+- **Anti-Rollback Merkle Anchoring:** Once a session enters `MERKLE_EPOCH_V3`, any deletion of `merkle_epochs`, truncation of the anchored v2 head, or replay of legacy v2 rows after the anchor fails `coppermind verify` and `coppermind doctor` closed.
+- **Fail-Closed Key Hygiene:** Private key loading enforces `O_NOFOLLOW` symlink rejection, `0600` permission verification, and explicit `clear(seed)` zeroization after instantiation.

@@ -97,6 +97,7 @@ func (e *LocalHashEmbedder) Embed(_ context.Context, text string) ([]float32, er
 }
 
 func (e *LocalHashEmbedder) projectFeature(feature string, weight float32, vec []float32) {
+	// cbom:ignore-non-crypto reason="non-cryptographic deterministic feature-hash vector projection preserving persisted local-hash-128 coordinates"
 	h := sha256.Sum256([]byte(feature))
 	idx1 := int(binary.BigEndian.Uint32(h[0:4])) % e.dimension
 	idx2 := int(binary.BigEndian.Uint32(h[4:8])) % e.dimension

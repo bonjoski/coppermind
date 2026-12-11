@@ -2,11 +2,15 @@ package postgres
 
 import (
 	"context"
+	"crypto/mldsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +20,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/authz"
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/graph"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/storage"
 	"github.com/lib/pq"
@@ -29,6 +34,8 @@ type PostgresStore struct {
 	dimension    int
 	hookMu       sync.RWMutex
 	preWriteHook func(ctx context.Context, node *brain.MemoryNode) error
+	epochKeyMu   sync.Mutex
+	epochPriv    *mldsa.PrivateKey
 }
 
 // SetPreWriteHook registers a mandatory pre-write integrity validator (e.g. embedded memguard)
@@ -103,15 +110,15 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 		metadata_json JSONB,
 		created_at BIGINT NOT NULL,
 		updated_at BIGINT NOT NULL,
-		prev_hash VARCHAR(64) NOT NULL,
-		hash VARCHAR(64) NOT NULL,
+		prev_hash VARCHAR(128) NOT NULL,
+		hash VARCHAR(128) NOT NULL,
 		expires_at BIGINT,
 		derived BOOLEAN NOT NULL DEFAULT FALSE,
 		source_lens VARCHAR(64) DEFAULT '',
 		parent_ids_json JSONB DEFAULT '[]'::jsonb,
 		severity VARCHAR(32) DEFAULT '',
 		status VARCHAR(32) DEFAULT '',
-		dedup_hash VARCHAR(64) DEFAULT '',
+		dedup_hash VARCHAR(128) DEFAULT '',
 		authority_tier VARCHAR(32) DEFAULT 'TIER_3_EPISODIC',
 		lifecycle_status VARCHAR(32) DEFAULT 'ACTIVE',
 		author_identity VARCHAR(256) DEFAULT '',
@@ -124,7 +131,7 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 		embedding_dim INTEGER DEFAULT 0,
 		access_count INTEGER DEFAULT 0,
 		last_accessed_at BIGINT DEFAULT 0,
-		content_sha256 VARCHAR(64) DEFAULT '',
+		content_sha256 VARCHAR(128) DEFAULT '',
 		scope TEXT COLLATE "C" NOT NULL DEFAULT ''
 	);
 
@@ -147,8 +154,12 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 	ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS embedding_dim INTEGER DEFAULT 0;
 	ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS access_count INTEGER DEFAULT 0;
 	ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS last_accessed_at BIGINT DEFAULT 0;
-	ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS content_sha256 VARCHAR(64) DEFAULT '';
+	ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS content_sha256 VARCHAR(128) DEFAULT '';
 	ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS scope TEXT COLLATE "C" NOT NULL DEFAULT '';
+	ALTER TABLE memory_nodes ALTER COLUMN prev_hash TYPE VARCHAR(128);
+	ALTER TABLE memory_nodes ALTER COLUMN hash TYPE VARCHAR(128);
+	ALTER TABLE memory_nodes ALTER COLUMN dedup_hash TYPE VARCHAR(128);
+	ALTER TABLE memory_nodes ALTER COLUMN content_sha256 TYPE VARCHAR(128);
 
 	CREATE INDEX IF NOT EXISTS idx_pg_session_id ON memory_nodes(session_id);
 	CREATE INDEX IF NOT EXISTS idx_pg_scope ON memory_nodes(scope);
@@ -197,11 +208,31 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 	CREATE TABLE IF NOT EXISTS indexed_files (
 		repo_root TEXT NOT NULL,
 		rel_path TEXT NOT NULL,
-		content_sha256 VARCHAR(64) NOT NULL,
+		content_sha256 VARCHAR(128) NOT NULL,
 		chunk_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
 		indexed_at BIGINT NOT NULL,
 		PRIMARY KEY (repo_root, rel_path)
 	);
+	ALTER TABLE indexed_files ALTER COLUMN content_sha256 TYPE VARCHAR(128);
+
+	CREATE TABLE IF NOT EXISTS vault_metadata (
+		key VARCHAR(256) PRIMARY KEY,
+		value TEXT NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS merkle_epochs (
+		session_id VARCHAR(128) PRIMARY KEY,
+		epoch INTEGER NOT NULL,
+		prev_v2_head_hash VARCHAR(128) NOT NULL DEFAULT '',
+		prev_v2_head_node_id VARCHAR(64) NOT NULL DEFAULT '',
+		prev_v2_head_created_at BIGINT NOT NULL DEFAULT 0,
+		anchor_hash VARCHAR(128) NOT NULL,
+		signature TEXT NOT NULL DEFAULT '',
+		public_key TEXT NOT NULL DEFAULT '',
+		created_at BIGINT NOT NULL
+	);
+	ALTER TABLE merkle_epochs ADD COLUMN IF NOT EXISTS signature TEXT NOT NULL DEFAULT '';
+	ALTER TABLE merkle_epochs ADD COLUMN IF NOT EXISTS public_key TEXT NOT NULL DEFAULT '';
 
 	CREATE TABLE IF NOT EXISTS pending_lens_tickets (
 		id VARCHAR(64) PRIMARY KEY,
@@ -277,8 +308,9 @@ func ParseVector(str string) ([]float32, error) {
 	return vec, nil
 }
 
-// ComputeNodeHash computes the SHA-256 Merkle chain hash (v1 legacy/global).
+// ComputeNodeHash computes the legacy SHA-256 Merkle chain hash (v1 legacy/global verification).
 func ComputeNodeHash(prevHash, id, sessionID, category, content string, createdAtNano int64) string {
+	// cbom:ignore-non-crypto reason="read-only legacy Merkle v1 SHA-256 verification before MERKLE_EPOCH_V3"
 	h := sha256.New()
 	h.Write([]byte(prevHash))
 	h.Write([]byte(id))
@@ -290,12 +322,13 @@ func ComputeNodeHash(prevHash, id, sessionID, category, content string, createdA
 }
 
 // ComputeNodeHashScoped preserves v1 hashes for unscoped/global nodes (scope == "")
-// and binds canonical scope into domain-separated v2 hashes so direct SQL scope tampering
-// is caught by VerifySessionChain.
+// and binds canonical scope into domain-separated v2 hashes for read-only verification of
+// pre-MERKLE_EPOCH_V3 historical records.
 func ComputeNodeHashScoped(prevHash, id, sessionID, nodeScope, category, content string, createdAtNano int64) string {
 	if nodeScope == "" {
 		return ComputeNodeHash(prevHash, id, sessionID, category, content, createdAtNano)
 	}
+	// cbom:ignore-non-crypto reason="read-only legacy Merkle v2 SHA-256 verification before MERKLE_EPOCH_V3"
 	h := sha256.New()
 	h.Write([]byte("cm-v2|"))
 	h.Write([]byte(prevHash))
@@ -312,6 +345,132 @@ func ComputeNodeHashScoped(prevHash, id, sessionID, nodeScope, category, content
 	h.Write([]byte("|"))
 	h.Write([]byte(strconv.FormatInt(createdAtNano, 10)))
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ComputeNodeHashV3 computes the CNSA 2.0 SHA-512 domain-separated Merkle v3 chain hash.
+func ComputeNodeHashV3(prevHash, id, sessionID, nodeScope, category, content string, createdAtNano int64) string {
+	h := sha512.New()
+	writeLP := func(s string) {
+		_, _ = h.Write([]byte(strconv.Itoa(len(s))))
+		_, _ = h.Write([]byte(":"))
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte("|"))
+	}
+	_, _ = h.Write([]byte("cm-v3|"))
+	writeLP(prevHash)
+	writeLP(id)
+	writeLP(sessionID)
+	writeLP(nodeScope)
+	writeLP(category)
+	writeLP(content)
+	_, _ = h.Write([]byte(strconv.FormatInt(createdAtNano, 10)))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func computePgEpochV3AnchorHash(sessionID, prevV2NodeID, prevV2Hash string, prevV2Created int64) string {
+	h := sha512.New()
+	writeLP := func(s string) {
+		_, _ = h.Write([]byte(strconv.Itoa(len(s))))
+		_, _ = h.Write([]byte(":"))
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte("|"))
+	}
+	_, _ = h.Write([]byte("MERKLE_EPOCH_V3|"))
+	writeLP(sessionID)
+	writeLP(prevV2NodeID)
+	writeLP(prevV2Hash)
+	_, _ = h.Write([]byte(strconv.FormatInt(prevV2Created, 10)))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func pgEpochV3SigningPayload(epoch int, sessionID, prevV2NodeID, prevV2Hash string, prevV2Created int64, anchorHash string) []byte {
+	var sb strings.Builder
+	writeLP := func(s string) {
+		sb.WriteString(strconv.Itoa(len(s)))
+		sb.WriteByte(':')
+		sb.WriteString(s)
+		sb.WriteByte('|')
+	}
+	sb.WriteString("coppermind:merkle-epoch-v3:")
+	sb.WriteString(strconv.Itoa(epoch))
+	sb.WriteByte('|')
+	writeLP(sessionID)
+	writeLP(prevV2NodeID)
+	writeLP(prevV2Hash)
+	sb.WriteString(strconv.FormatInt(prevV2Created, 10))
+	sb.WriteByte('|')
+	writeLP(anchorHash)
+	return []byte(sb.String())
+}
+
+func (s *PostgresStore) getOrCreateEpochKey() (*mldsa.PrivateKey, error) {
+	s.epochKeyMu.Lock()
+	defer s.epochKeyMu.Unlock()
+	if s.epochPriv != nil {
+		return s.epochPriv, nil
+	}
+	keyDir := strings.TrimSpace(os.Getenv("COPPERMIND_EPOCH_KEY_DIR"))
+	if keyDir == "" {
+		if dataDir := strings.TrimSpace(os.Getenv("COPPERMIND_DATA_DIR")); dataDir != "" {
+			keyDir = dataDir
+		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+			keyDir = filepath.Join(home, ".coppermind")
+		}
+	}
+	var (
+		priv *mldsa.PrivateKey
+		err  error
+	)
+	if keyDir != "" {
+		priv, err = pqc.LoadOrCreateMLDSA87SeedKey(keyDir, ".merkle_epoch_mldsa87.key")
+	} else {
+		priv, err = pqc.GenerateMLDSA87()
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.epochPriv = priv
+	return priv, nil
+}
+
+func (s *PostgresStore) insertPgEpochV3AnchorTx(ctx context.Context, tx *sql.Tx, sessionID, prevID, prevHash string, lastCreatedNano int64) (string, error) {
+	priv, err := s.getOrCreateEpochKey()
+	if err != nil {
+		return "", fmt.Errorf("load postgres merkle epoch ML-DSA-87 key: %w", err)
+	}
+	pubHex := hex.EncodeToString(priv.PublicKey().Bytes())
+	var existingMetaPub string
+	if mErr := tx.QueryRowContext(ctx, "SELECT value FROM vault_metadata WHERE key = 'merkle_epoch_pubkey'").Scan(&existingMetaPub); mErr == nil && existingMetaPub != "" {
+		if !strings.EqualFold(existingMetaPub, pubHex) {
+			return "", fmt.Errorf("merkle epoch key mismatch: vault_metadata pins a different ML-DSA-87 key")
+		}
+	}
+	anchorHash := computePgEpochV3AnchorHash(sessionID, prevID, prevHash, lastCreatedNano)
+	sig, err := pqc.SignMLDSA87(priv, pgEpochV3SigningPayload(3, sessionID, prevID, prevHash, lastCreatedNano, anchorHash))
+	if err != nil {
+		return "", fmt.Errorf("sign postgres MERKLE_EPOCH_V3 anchor: %w", err)
+	}
+	sigHex := hex.EncodeToString(sig)
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO merkle_epochs (session_id, epoch, prev_v2_head_hash, prev_v2_head_node_id, prev_v2_head_created_at, anchor_hash, signature, public_key, created_at)
+		VALUES ($1, 3, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (session_id) DO UPDATE SET
+			epoch = EXCLUDED.epoch,
+			prev_v2_head_hash = EXCLUDED.prev_v2_head_hash,
+			prev_v2_head_node_id = EXCLUDED.prev_v2_head_node_id,
+			prev_v2_head_created_at = EXCLUDED.prev_v2_head_created_at,
+			anchor_hash = EXCLUDED.anchor_hash,
+			signature = EXCLUDED.signature,
+			public_key = EXCLUDED.public_key,
+			created_at = EXCLUDED.created_at
+	`, sessionID, prevHash, prevID, lastCreatedNano, anchorHash, sigHex, pubHex, time.Now().UTC().UnixNano())
+	if err != nil {
+		return "", fmt.Errorf("failed to insert MERKLE_EPOCH_V3 anchor: %w", err)
+	}
+	_, _ = tx.ExecContext(ctx, `INSERT INTO vault_metadata (key, value) VALUES ('merkle_epoch_version', '3') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
+	_, _ = tx.ExecContext(ctx, `INSERT INTO vault_metadata (key, value) VALUES ('merkle_epoch_pubkey', $1) ON CONFLICT (key) DO NOTHING`, pubHex)
+	_, _ = tx.ExecContext(ctx, `INSERT INTO vault_metadata (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, "merkle_epoch_session:"+sessionID, anchorHash)
+	return anchorHash, nil
 }
 
 func appendPostgresScopePredicate(query string, args []any, idx int, targetScope string, mode scope.Mode) (string, []any, int) {
@@ -390,19 +549,53 @@ func (s *PostgresStore) storeNodeTx(ctx context.Context, tx *sql.Tx, node *brain
 		return fmt.Errorf("failed acquiring session advisory lock: %w", err)
 	}
 
-	// Compute Merkle prev_hash if not populated
+	// Compute Merkle v3 (SHA-512) prev_hash if not populated, creating a MERKLE_EPOCH_V3 anchor
+	// non-destructively when transitioning from historical v1/v2 chains.
 	if node.Hash == "" {
-		var prevHash string
+		var prevID, prevHash string
 		var lastCreatedNano int64
-		err := tx.QueryRowContext(ctx, "SELECT hash, created_at FROM memory_nodes WHERE session_id = $1 ORDER BY created_at DESC LIMIT 1", node.SessionID).Scan(&prevHash, &lastCreatedNano)
+		err := tx.QueryRowContext(ctx, "SELECT id, hash, created_at FROM memory_nodes WHERE session_id = $1 AND hash != '' ORDER BY created_at DESC LIMIT 1", node.SessionID).Scan(&prevID, &prevHash, &lastCreatedNano)
 		if err != nil && err != sql.ErrNoRows {
 			return fmt.Errorf("failed to fetch prev_hash: %w", err)
 		}
 		if err == nil && node.CreatedAt.UnixNano() <= lastCreatedNano {
 			node.CreatedAt = time.Unix(0, lastCreatedNano+1)
 		}
+		var anchorHash, anchorPrevID, anchorPrevHash string
+		aErr := tx.QueryRowContext(ctx, "SELECT anchor_hash, prev_v2_head_node_id, prev_v2_head_hash FROM merkle_epochs WHERE session_id = $1", node.SessionID).Scan(&anchorHash, &anchorPrevID, &anchorPrevHash)
+		if aErr == sql.ErrNoRows {
+			if len(prevHash) == 128 {
+				return fmt.Errorf("merkle epoch anomaly: session %q has v3 records without MERKLE_EPOCH_V3 anchor", node.SessionID)
+			}
+			var insErr error
+			anchorHash, insErr = s.insertPgEpochV3AnchorTx(ctx, tx, node.SessionID, prevID, prevHash, lastCreatedNano)
+			if insErr != nil {
+				return insErr
+			}
+			prevHash = anchorHash
+		} else if aErr != nil {
+			return fmt.Errorf("failed to query merkle_epochs: %w", aErr)
+		} else {
+			switch {
+			case prevHash == "" && anchorPrevID == "":
+				prevHash = anchorHash
+			case anchorPrevID != "" && prevID == anchorPrevID && prevHash == anchorPrevHash:
+				prevHash = anchorHash
+			case len(prevHash) == 128:
+				// Normal continuation in epoch v3
+			case strings.HasPrefix(node.SessionID, "index:") || strings.HasPrefix(node.SessionID, "vault:"):
+				var insErr error
+				anchorHash, insErr = s.insertPgEpochV3AnchorTx(ctx, tx, node.SessionID, prevID, prevHash, lastCreatedNano)
+				if insErr != nil {
+					return insErr
+				}
+				prevHash = anchorHash
+			default:
+				return fmt.Errorf("merkle epoch integrity failure: unexpected prev_hash state for session %q", node.SessionID)
+			}
+		}
 		node.PrevHash = prevHash
-		node.Hash = ComputeNodeHashScoped(prevHash, node.ID, node.SessionID, node.Scope, node.Category, node.Content, node.CreatedAt.UnixNano())
+		node.Hash = ComputeNodeHashV3(prevHash, node.ID, node.SessionID, node.Scope, node.Category, node.Content, node.CreatedAt.UnixNano())
 	}
 
 	var metaJSON []byte
@@ -449,7 +642,7 @@ func (s *PostgresStore) storeNodeTx(ctx context.Context, tx *sql.Tx, node *brain
 	node.EmbeddingModel = embModel
 
 	if node.ContentSHA256 == "" {
-		sum := sha256.Sum256([]byte(node.Content))
+		sum := sha512.Sum512([]byte(node.Content))
 		node.ContentSHA256 = hex.EncodeToString(sum[:])
 	}
 	var lastAccessedNano int64
@@ -1427,11 +1620,37 @@ func severityGTE(a, b string) bool {
 	return ra >= rb
 }
 
-// Delete removes a node and its incident graph edges by ID.
+func (s *PostgresStore) reconcilePgAnchorAfterDeleteTx(ctx context.Context, tx *sql.Tx, sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	var existing string
+	if err := tx.QueryRowContext(ctx, "SELECT anchor_hash FROM merkle_epochs WHERE session_id = $1", sessionID).Scan(&existing); err != nil {
+		return
+	}
+	var remaining int
+	_ = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM memory_nodes WHERE session_id = $1", sessionID).Scan(&remaining)
+	if remaining == 0 {
+		_, _ = s.insertPgEpochV3AnchorTx(ctx, tx, sessionID, "", "", 0)
+	}
+}
+
+// Delete removes a node and its incident graph edges by ID, reconciling empty-session MERKLE_EPOCH_V3 anchors.
 func (s *PostgresStore) Delete(ctx context.Context, id string) error {
-	_, _ = s.db.ExecContext(ctx, "DELETE FROM memory_edges WHERE source_id = $1 OR target_id = $1", id)
-	_, err := s.db.ExecContext(ctx, "DELETE FROM memory_nodes WHERE id = $1", id)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var sessionID string
+	_ = tx.QueryRowContext(ctx, "SELECT session_id FROM memory_nodes WHERE id = $1", id).Scan(&sessionID)
+	_, _ = tx.ExecContext(ctx, "DELETE FROM memory_edges WHERE source_id = $1 OR target_id = $1", id)
+	if _, err := tx.ExecContext(ctx, "DELETE FROM memory_nodes WHERE id = $1", id); err != nil {
+		return err
+	}
+	s.reconcilePgAnchorAfterDeleteTx(ctx, tx, sessionID)
+	return tx.Commit()
 }
 
 // Count returns the count of memory nodes.
@@ -1446,11 +1665,36 @@ func (s *PostgresStore) Count(ctx context.Context, sessionPrefix string) (int, e
 	return count, err
 }
 
-// PurgeExpired removes memories that have exceeded their designated TTL.
+// PurgeExpired removes memories that have exceeded their designated TTL and reconciles any emptied MERKLE_EPOCH_V3 sessions.
 func (s *PostgresStore) PurgeExpired(ctx context.Context) (int, error) {
-	nowNano := time.Now().UnixNano()
-	res, err := s.db.ExecContext(ctx, "DELETE FROM memory_nodes WHERE expires_at IS NOT NULL AND expires_at < $1", nowNano)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	nowNano := time.Now().UnixNano()
+	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT session_id FROM memory_nodes WHERE expires_at IS NOT NULL AND expires_at < $1", nowNano)
+	if err != nil {
+		return 0, err
+	}
+	var sessions []string
+	for rows.Next() {
+		var sid string
+		if rows.Scan(&sid) == nil && sid != "" {
+			sessions = append(sessions, sid)
+		}
+	}
+	_ = rows.Close()
+
+	res, err := tx.ExecContext(ctx, "DELETE FROM memory_nodes WHERE expires_at IS NOT NULL AND expires_at < $1", nowNano)
+	if err != nil {
+		return 0, err
+	}
+	for _, sid := range sessions {
+		s.reconcilePgAnchorAfterDeleteTx(ctx, tx, sid)
+	}
+	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	affected, _ := res.RowsAffected()
@@ -1463,26 +1707,196 @@ func (s *PostgresStore) Vacuum(ctx context.Context) error {
 	return err
 }
 
-// VerifySessionChain audits the cryptographic Merkle chain.
+// MigrateSessionToEpochV3 non-destructively seals a legacy PostgreSQL v1/v2 session into MERKLE_EPOCH_V3
+// after verifying its historical chain intact.
+func (s *PostgresStore) MigrateSessionToEpochV3(ctx context.Context, sessionID string) error {
+	if intact, _, badID, err := s.VerifySessionChain(ctx, sessionID); err != nil || !intact {
+		return fmt.Errorf("cannot migrate tampered session %q to epoch v3 (node=%s): %v", sessionID, badID, err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", sessionID); err != nil {
+		return err
+	}
+	var existing string
+	if err := tx.QueryRowContext(ctx, "SELECT anchor_hash FROM merkle_epochs WHERE session_id = $1", sessionID).Scan(&existing); err == nil {
+		return nil // Already migrated
+	} else if err != sql.ErrNoRows {
+		return err
+	}
+	var prevID, prevHash string
+	var lastCreated int64
+	if err := tx.QueryRowContext(ctx, "SELECT id, hash, created_at FROM memory_nodes WHERE session_id = $1 AND hash != '' ORDER BY created_at DESC LIMIT 1", sessionID).Scan(&prevID, &prevHash, &lastCreated); err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if len(prevHash) == 128 {
+		return fmt.Errorf("merkle epoch anomaly: session %q contains v3 hashes without an epoch anchor", sessionID)
+	}
+	if _, err := s.insertPgEpochV3AnchorTx(ctx, tx, sessionID, prevID, prevHash, lastCreated); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// VerifySessionChain audits the full cryptographic Merkle chain directly from memory_nodes
+// (without TTL filtering or 10k row caps), enforcing ML-DSA-87 signed MERKLE_EPOCH_V3 anchors
+// and COPPERMIND_CNSA2_STRICT parity with SQLiteStore.
 func (s *PostgresStore) VerifySessionChain(ctx context.Context, sessionID string) (bool, int, string, error) {
-	nodes, err := s.RecallEpisodic(ctx, sessionID, 10000)
+	var (
+		hasAnchor    bool
+		anchorEpoch  int
+		anchorHash   string
+		anchorPrevID string
+		anchorPrevH  string
+		anchorPrevAt int64
+		anchorSig    string
+		anchorPub    string
+	)
+	aErr := s.db.QueryRowContext(ctx, `
+		SELECT epoch, anchor_hash, prev_v2_head_node_id, prev_v2_head_hash, prev_v2_head_created_at, signature, public_key
+		FROM merkle_epochs
+		WHERE session_id = $1
+	`, sessionID).Scan(&anchorEpoch, &anchorHash, &anchorPrevID, &anchorPrevH, &anchorPrevAt, &anchorSig, &anchorPub)
+
+	var metaAnchor, metaPub string
+	_ = s.db.QueryRowContext(ctx, `SELECT value FROM vault_metadata WHERE key = $1`, "merkle_epoch_session:"+sessionID).Scan(&metaAnchor)
+	_ = s.db.QueryRowContext(ctx, `SELECT value FROM vault_metadata WHERE key = 'merkle_epoch_pubkey'`).Scan(&metaPub)
+
+	if aErr == nil {
+		hasAnchor = true
+		if anchorEpoch < 3 {
+			return false, 0, "", fmt.Errorf("unsupported merkle epoch %d for session %q", anchorEpoch, sessionID)
+		}
+		expectedAnchor := computePgEpochV3AnchorHash(sessionID, anchorPrevID, anchorPrevH, anchorPrevAt)
+		if anchorHash != expectedAnchor {
+			return false, 0, "", fmt.Errorf("MERKLE_EPOCH_V3 anchor hash mismatch for session %q", sessionID)
+		}
+		if metaAnchor != "" && metaAnchor != anchorHash {
+			return false, 0, "", fmt.Errorf("merkle epoch rollback detected: anchor mismatch against vault_metadata for session %q", sessionID)
+		}
+		if metaPub != "" && !strings.EqualFold(metaPub, anchorPub) {
+			return false, 0, "", fmt.Errorf("MERKLE_EPOCH_V3 public key mismatch against vault_metadata pin")
+		}
+		pubBytes, pErr := hex.DecodeString(strings.TrimSpace(anchorPub))
+		sigBytes, sErr := hex.DecodeString(strings.TrimSpace(anchorSig))
+		if pErr != nil || sErr != nil || !pqc.VerifyMLDSA87(pubBytes, pgEpochV3SigningPayload(anchorEpoch, sessionID, anchorPrevID, anchorPrevH, anchorPrevAt, anchorHash), sigBytes) {
+			return false, 0, "", fmt.Errorf("MERKLE_EPOCH_V3 ML-DSA-87 signature verification failed for session %q", sessionID)
+		}
+	} else if aErr == sql.ErrNoRows {
+		if metaAnchor != "" {
+			return false, 0, "", fmt.Errorf("merkle epoch rollback detected: MERKLE_EPOCH_V3 anchor missing for session %q", sessionID)
+		}
+	} else {
+		return false, 0, "", fmt.Errorf("failed to query merkle_epochs: %w", aErr)
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, session_id, category, content, created_at, prev_hash, hash, scope
+		FROM memory_nodes
+		WHERE session_id = $1
+		ORDER BY created_at ASC
+	`, sessionID)
 	if err != nil {
 		return false, 0, "", err
 	}
+	defer rows.Close()
 
 	var prevHash string
-	for i, n := range nodes {
-		if n.PrevHash != prevHash {
-			return false, i, n.ID, fmt.Errorf("tamper detected at node %s: expected prev_hash %s, got %s", n.ID, prevHash, n.PrevHash)
-		}
-		expectedHash := ComputeNodeHashScoped(n.PrevHash, n.ID, n.SessionID, n.Scope, n.Category, n.Content, n.CreatedAt.UnixNano())
-		if n.Hash != expectedHash {
-			return false, i, n.ID, fmt.Errorf("tamper detected at node %s: expected hash %s, stored hash %s", n.ID, expectedHash, n.Hash)
-		}
-		prevHash = n.Hash
+	inV3 := false
+	sawAnchorHead := !hasAnchor
+	if hasAnchor && anchorPrevID == "" {
+		inV3 = true
+		sawAnchorHead = true
+		prevHash = anchorHash
 	}
 
-	return true, len(nodes), "", nil
+	verifiedCount := 0
+	for rows.Next() {
+		var (
+			id, sid, category, content, nPrevHash, nHash string
+			createdAtNano                                int64
+			nodeScope                                    sql.NullString
+		)
+		if err := rows.Scan(&id, &sid, &category, &content, &createdAtNano, &nPrevHash, &nHash, &nodeScope); err != nil {
+			return false, verifiedCount, "", err
+		}
+
+		if nPrevHash == "" && nHash == "" {
+			if hasAnchor || verifiedCount > 0 || pqc.IsCNSA2Strict() {
+				return false, verifiedCount, id, fmt.Errorf("merkle integrity violation at node %s: unhashed row rejected in anchored/strict chain", id)
+			}
+			continue
+		}
+
+		if !hasAnchor {
+			if len(nHash) == 128 {
+				return false, verifiedCount, id, fmt.Errorf("merkle epoch rollback at node %s: v3 record without MERKLE_EPOCH_V3 anchor", id)
+			}
+			if nPrevHash != prevHash {
+				return false, verifiedCount, id, fmt.Errorf("tamper detected at node %s: expected prev_hash %s, got %s", id, prevHash, nPrevHash)
+			}
+			expectedHash := ComputeNodeHashScoped(nPrevHash, id, sid, nodeScope.String, category, content, createdAtNano)
+			if nHash != expectedHash {
+				return false, verifiedCount, id, fmt.Errorf("tamper detected at node %s: expected hash %s, stored hash %s", id, expectedHash, nHash)
+			}
+			prevHash = nHash
+			verifiedCount++
+			continue
+		}
+
+		if !inV3 {
+			if len(nHash) != 64 {
+				return false, verifiedCount, id, fmt.Errorf("merkle epoch violation at node %s: expected legacy v1/v2 hash prior to anchor", id)
+			}
+			if nPrevHash != prevHash {
+				return false, verifiedCount, id, fmt.Errorf("tamper detected at node %s: expected prev_hash %s, got %s", id, prevHash, nPrevHash)
+			}
+			expectedHash := ComputeNodeHashScoped(nPrevHash, id, sid, nodeScope.String, category, content, createdAtNano)
+			if nHash != expectedHash {
+				return false, verifiedCount, id, fmt.Errorf("tamper detected at node %s: expected hash %s, stored hash %s", id, expectedHash, nHash)
+			}
+			verifiedCount++
+			if id == anchorPrevID {
+				if nHash != anchorPrevH || createdAtNano != anchorPrevAt {
+					return false, verifiedCount, id, fmt.Errorf("merkle epoch tamper at v2 head node %s", id)
+				}
+				sawAnchorHead = true
+				inV3 = true
+				prevHash = anchorHash
+			} else {
+				prevHash = nHash
+			}
+			continue
+		}
+
+		if len(nHash) != 128 {
+			return false, verifiedCount, id, fmt.Errorf("merkle epoch rollback at node %s: non-v3 record after MERKLE_EPOCH_V3 anchor", id)
+		}
+		if nPrevHash != prevHash {
+			return false, verifiedCount, id, fmt.Errorf("tamper detected at node %s: expected prev_hash %s, got %s", id, prevHash, nPrevHash)
+		}
+		expectedHash := ComputeNodeHashV3(nPrevHash, id, sid, nodeScope.String, category, content, createdAtNano)
+		if nHash != expectedHash {
+			return false, verifiedCount, id, fmt.Errorf("tamper detected at node %s: expected hash %s, stored hash %s", id, expectedHash, nHash)
+		}
+		prevHash = nHash
+		verifiedCount++
+	}
+	if err := rows.Err(); err != nil {
+		return false, verifiedCount, "", err
+	}
+	if hasAnchor && !sawAnchorHead {
+		return false, verifiedCount, anchorPrevID, fmt.Errorf("merkle epoch truncation: missing v2 head node %s", anchorPrevID)
+	}
+	if !hasAnchor && verifiedCount > 0 && pqc.IsCNSA2Strict() {
+		return false, verifiedCount, "", fmt.Errorf("legacy v2 SHA-256 chain (%d records) requires MERKLE_EPOCH_V3 migration under %s=1", verifiedCount, pqc.CNSA2StrictEnv)
+	}
+
+	return true, verifiedCount, "", nil
 }
 
 // Close releases the database connection pool.

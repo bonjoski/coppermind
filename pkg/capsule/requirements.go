@@ -6,8 +6,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/bonjoski/coppermind/capsules"
 	"github.com/bonjoski/coppermind/pkg/embedding"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -89,7 +91,7 @@ var (
 	ErrRequirementsHTMLRejected      = errors.New("requirements capsule rejected unsafe HTML/XSS markup")
 	ErrRequirementsVerifyCmdRejected = errors.New("requirements capsule rejected unauthorized or unsafe verify_cmd")
 	ErrRequirementsMerkleMismatch    = errors.New("requirements capsule merkle root mismatch")
-	ErrRequirementsSignatureFailed   = errors.New("requirements capsule Ed25519 signature verification failed")
+	ErrRequirementsSignatureFailed   = errors.New("requirements capsule cryptographic signature verification failed")
 	ErrRequirementsUnsigned          = errors.New("requirements capsule is unsigned")
 	ErrRequirementsFirewallBlocked   = errors.New("requirements capsule blocked by cognitive firewall")
 	ErrRequirementsSecretDetected    = errors.New("requirements capsule blocked by secret quarantine")
@@ -120,6 +122,7 @@ type RequirementsCapsuleManifest struct {
 	CreatedAt     time.Time            `json:"created_at"`
 	AuthorityTier string               `json:"authority_tier,omitempty"`
 	MerkleRoot    string               `json:"merkle_root"`
+	SignatureAlg  string               `json:"signature_alg,omitempty"`
 	Signature     string               `json:"signature,omitempty"`
 	PublicKey     string               `json:"public_key,omitempty"`
 	Criteria      []AbuseCaseCriterion `json:"criteria"`
@@ -270,10 +273,10 @@ func ValidateVerifyCmd(cmd string) error {
 	return nil
 }
 
-// ComputeRequirementsMerkleRoot computes a deterministic SHA-256 binary Merkle root over criteria sorted by ID.
+// ComputeRequirementsMerkleRoot computes a deterministic SHA-512 binary Merkle root over criteria sorted by ID.
 func ComputeRequirementsMerkleRoot(criteria []AbuseCaseCriterion) string {
 	if len(criteria) == 0 {
-		sum := sha256.Sum256(nil)
+		sum := sha512.Sum512(nil)
 		return hex.EncodeToString(sum[:])
 	}
 
@@ -283,6 +286,59 @@ func ComputeRequirementsMerkleRoot(criteria []AbuseCaseCriterion) string {
 		return sorted[i].ID < sorted[j].ID
 	})
 
+	level := make([][64]byte, len(sorted))
+	for i, c := range sorted {
+		trigs := make([]TriggerFlag, len(c.Triggers))
+		copy(trigs, c.Triggers)
+		kws := make([]string, len(c.Keywords))
+		copy(kws, c.Keywords)
+		canon := AbuseCaseCriterion{
+			ID:          c.ID,
+			Triggers:    trigs,
+			Keywords:    kws,
+			PlainTitle:  c.PlainTitle,
+			Given:       c.Given,
+			When:        c.When,
+			Then:        c.Then,
+			WhyOneLiner: c.WhyOneLiner,
+			VerifyCmd:   c.VerifyCmd,
+			KataRef:     c.KataRef,
+		}
+		raw, _ := json.Marshal(canon)
+		level[i] = sha512.Sum512(raw)
+	}
+
+	for len(level) > 1 {
+		nextLen := (len(level) + 1) / 2
+		next := make([][64]byte, nextLen)
+		for i := 0; i < len(level); i += 2 {
+			left := level[i]
+			right := left
+			if i+1 < len(level) {
+				right = level[i+1]
+			}
+			var combined [128]byte
+			copy(combined[:64], left[:])
+			copy(combined[64:], right[:])
+			next[i/2] = sha512.Sum512(combined[:])
+		}
+		level = next
+	}
+
+	return hex.EncodeToString(level[0][:])
+}
+
+func computeLegacySHA256RequirementsMerkleRoot(criteria []AbuseCaseCriterion) string {
+	if len(criteria) == 0 {
+		// cbom:ignore-non-crypto reason="read-only legacy SHA-256 requirements capsule verification during CNSA 2.0 transition"
+		sum := sha256.Sum256(nil)
+		return hex.EncodeToString(sum[:])
+	}
+	sorted := make([]AbuseCaseCriterion, len(criteria))
+	copy(sorted, criteria)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ID < sorted[j].ID
+	})
 	level := make([][32]byte, len(sorted))
 	for i, c := range sorted {
 		trigs := make([]TriggerFlag, len(c.Triggers))
@@ -302,9 +358,9 @@ func ComputeRequirementsMerkleRoot(criteria []AbuseCaseCriterion) string {
 			KataRef:     c.KataRef,
 		}
 		raw, _ := json.Marshal(canon)
+		// cbom:ignore-non-crypto reason="read-only legacy SHA-256 requirements capsule verification during CNSA 2.0 transition"
 		level[i] = sha256.Sum256(raw)
 	}
-
 	for len(level) > 1 {
 		nextLen := (len(level) + 1) / 2
 		next := make([][32]byte, nextLen)
@@ -317,11 +373,11 @@ func ComputeRequirementsMerkleRoot(criteria []AbuseCaseCriterion) string {
 			var combined [64]byte
 			copy(combined[:32], left[:])
 			copy(combined[32:], right[:])
+			// cbom:ignore-non-crypto reason="read-only legacy SHA-256 requirements capsule verification during CNSA 2.0 transition"
 			next[i/2] = sha256.Sum256(combined[:])
 		}
 		level = next
 	}
-
 	return hex.EncodeToString(level[0][:])
 }
 
@@ -470,52 +526,67 @@ func VerifyRequirementsManifest(m *RequirementsCapsuleManifest, opts MentorImpor
 		return "", err
 	}
 
-	expectedRoot := ComputeRequirementsMerkleRoot(m.Criteria)
-	if strings.TrimSpace(m.MerkleRoot) == "" || !strings.EqualFold(strings.TrimSpace(m.MerkleRoot), expectedRoot) {
+	strict := opts.CNSA2Strict || pqc.IsCNSA2Strict()
+	gotRoot := strings.TrimSpace(m.MerkleRoot)
+	var expectedRoot string
+	switch len(gotRoot) {
+	case sha512.Size * 2:
+		expectedRoot = ComputeRequirementsMerkleRoot(m.Criteria)
+	case sha256.Size * 2:
+		if strict {
+			return "", fmt.Errorf("%w: legacy SHA-256 merkle_root rejected in CNSA 2.0 strict mode", ErrRequirementsMerkleMismatch)
+		}
+		expectedRoot = computeLegacySHA256RequirementsMerkleRoot(m.Criteria)
+	default:
+		expectedRoot = ComputeRequirementsMerkleRoot(m.Criteria)
+	}
+	if gotRoot == "" || !strings.EqualFold(gotRoot, expectedRoot) {
 		return "", fmt.Errorf("%w: expected merkle_root %s, got %q", ErrRequirementsMerkleMismatch, expectedRoot, m.MerkleRoot)
 	}
 
 	hasSig := strings.TrimSpace(m.Signature) != ""
 	if !hasSig {
-		if len(opts.RequiredPubKey) == ed25519.PublicKeySize {
-			return "", fmt.Errorf("%w: capsule %q is unsigned, but a verified Ed25519 public key is required", ErrRequirementsUnsigned, m.Name)
+		if !opts.RequiredPubKey.IsZero() {
+			return "", fmt.Errorf("%w: capsule %q is unsigned, but a verified public key is required", ErrRequirementsUnsigned, m.Name)
 		}
 		if !opts.AllowUnsigned {
-			return "", fmt.Errorf("%w: capsule %q has no Ed25519 signature (pass --allow-unsigned for local drafts)", ErrRequirementsUnsigned, m.Name)
+			return "", fmt.Errorf("%w: capsule %q has no cryptographic signature (pass --allow-unsigned for local drafts)", ErrRequirementsUnsigned, m.Name)
 		}
 		m.AuthorityTier = TierMentorCapsule
 		return ProvenanceUnverifiedDraft, nil
 	}
 
 	sigBytes, err := hex.DecodeString(strings.TrimSpace(m.Signature))
-	if err != nil || len(sigBytes) != ed25519.SignatureSize {
-		return "", fmt.Errorf("%w: malformed hex Ed25519 signature", ErrRequirementsSignatureFailed)
+	if err != nil {
+		return "", fmt.Errorf("%w: malformed hex signature", ErrRequirementsSignatureFailed)
 	}
 
-	var pubKey ed25519.PublicKey
-	if len(opts.RequiredPubKey) == ed25519.PublicKeySize {
-		pubKey = opts.RequiredPubKey
+	if !opts.RequiredPubKey.IsZero() {
+		if !opts.RequiredPubKey.Verify([]byte(expectedRoot), sigBytes, strict) {
+			return "", fmt.Errorf("%w: signature does not match merkle_root %s", ErrRequirementsSignatureFailed, expectedRoot)
+		}
+		m.SignatureAlg = opts.RequiredPubKey.Algorithm()
 	} else if strings.TrimSpace(m.PublicKey) != "" {
 		decodedPub, decErr := hex.DecodeString(strings.TrimSpace(m.PublicKey))
-		if decErr != nil || len(decodedPub) != ed25519.PublicKeySize {
+		if decErr != nil {
 			return "", fmt.Errorf("%w: malformed embedded public_key", ErrRequirementsSignatureFailed)
 		}
-		pubKey = ed25519.PublicKey(decodedPub)
+		alg, ok := pqc.VerifySignatureDual(decodedPub, []byte(expectedRoot), sigBytes, strict)
+		if !ok {
+			return "", fmt.Errorf("%w: cryptographic signature does not match merkle_root %s (or rejected by CNSA 2.0 strict mode)", ErrRequirementsSignatureFailed, expectedRoot)
+		}
+		m.SignatureAlg = alg
 	} else {
 		return "", fmt.Errorf("%w: signature present without required or embedded public key", ErrRequirementsSignatureFailed)
-	}
-
-	if !ed25519.Verify(pubKey, []byte(expectedRoot), sigBytes) {
-		return "", fmt.Errorf("%w: Ed25519 signature does not match merkle_root %s", ErrRequirementsSignatureFailed, expectedRoot)
 	}
 
 	m.AuthorityTier = TierMentorCapsule
 	return ProvenanceVerifiedSigned, nil
 }
 
-// SignRequirementsManifest validates, hard-locks TIER_2_MENTOR_CAPSULE, computes MerkleRoot,
-// and optionally attaches an Ed25519 signature.
-func SignRequirementsManifest(m *RequirementsCapsuleManifest, privKey ed25519.PrivateKey) error {
+// SignRequirementsManifest validates, hard-locks TIER_2_MENTOR_CAPSULE, computes SHA-512 MerkleRoot,
+// and optionally attaches an ML-DSA-87 signature.
+func SignRequirementsManifest(m *RequirementsCapsuleManifest, privKey *mldsa.PrivateKey) error {
 	if m == nil {
 		return fmt.Errorf("%w: manifest is nil", ErrRequirementsValidation)
 	}
@@ -529,12 +600,17 @@ func SignRequirementsManifest(m *RequirementsCapsuleManifest, privKey ed25519.Pr
 		return err
 	}
 	m.AuthorityTier = TierMentorCapsule
-	m.MerkleRoot = ComputeRequirementsMerkleRoot(m.Criteria)
-	if len(privKey) == ed25519.PrivateKeySize {
-		sig := ed25519.Sign(privKey, []byte(m.MerkleRoot))
+	if privKey != nil {
+		m.MerkleRoot = ComputeRequirementsMerkleRoot(m.Criteria)
+		sig, err := pqc.SignMLDSA87(privKey, []byte(m.MerkleRoot))
+		if err != nil {
+			return fmt.Errorf("%w: failed ML-DSA-87 signing: %v", ErrRequirementsSignatureFailed, err)
+		}
+		m.SignatureAlg = pqc.AlgMLDSA87
 		m.Signature = hex.EncodeToString(sig)
-		pub := privKey.Public().(ed25519.PublicKey)
-		m.PublicKey = hex.EncodeToString(pub)
+		m.PublicKey = hex.EncodeToString(privKey.PublicKey().Bytes())
+	} else if strings.TrimSpace(m.MerkleRoot) == "" {
+		m.MerkleRoot = ComputeRequirementsMerkleRoot(m.Criteria)
 	}
 	return nil
 }
@@ -639,7 +715,7 @@ func ReadRequirementsCapsule(r io.Reader) (*RequirementsCapsuleManifest, error) 
 
 // ExportRequirementsCapsule validates, scans for secrets/XSS/injections (fail-closed), optionally signs,
 // and atomically writes a tar.gz `.capsule` archive containing `requirements_manifest.json`.
-func ExportRequirementsCapsule(m *RequirementsCapsuleManifest, outputPath string, privKey ed25519.PrivateKey) error {
+func ExportRequirementsCapsule(m *RequirementsCapsuleManifest, outputPath string, privKey *mldsa.PrivateKey) error {
 	if err := SignRequirementsManifest(m, privKey); err != nil {
 		return err
 	}
@@ -689,7 +765,7 @@ func ExportRequirementsCapsule(m *RequirementsCapsuleManifest, outputPath string
 
 // ExportRequirementsCapsuleJSON validates, scans (fail-closed), optionally signs,
 // and writes a canonical requirements JSON manifest file.
-func ExportRequirementsCapsuleJSON(m *RequirementsCapsuleManifest, outputPath string, privKey ed25519.PrivateKey) error {
+func ExportRequirementsCapsuleJSON(m *RequirementsCapsuleManifest, outputPath string, privKey *mldsa.PrivateKey) error {
 	if err := SignRequirementsManifest(m, privKey); err != nil {
 		return err
 	}

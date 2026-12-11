@@ -2,7 +2,7 @@ package keystore
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -126,7 +126,7 @@ func (k *LocksmithKeystore) GetSecret(ctx context.Context, key string) (string, 
 }
 
 func (k *LocksmithKeystore) getLeasePath(key string) string {
-	h := sha256.Sum256([]byte(key))
+	h := sha512.Sum512([]byte(key))
 	filename := fmt.Sprintf("lease_%s.json", hex.EncodeToString(h[:8]))
 	return filepath.Join(k.leaseDir, filename)
 }

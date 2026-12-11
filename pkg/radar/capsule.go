@@ -4,9 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +15,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/authz"
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/capsule"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 )
 
 // FindCapsules discovers radar capsules across configured and default search directories.
@@ -134,10 +133,11 @@ func IngestCapsule(ctx context.Context, capsulePath string, mgr *brain.Manager) 
 		return 0, fmt.Errorf("empty coppermind.db in capsule %s", capsulePath)
 	}
 
-	// Verify database checksum integrity
-	cksum := sha256.Sum256(dbBytes)
-	if manifest.DBChecksum != "" && hex.EncodeToString(cksum[:]) != manifest.DBChecksum {
-		return 0, fmt.Errorf("integrity violation: checksum mismatch for capsule %s", capsulePath)
+	// Verify database checksum integrity (SHA-512 default; legacy SHA-256 non-strict transition)
+	if manifest.DBChecksum != "" {
+		if _, ok := pqc.VerifyDigestHex(dbBytes, manifest.DBChecksum, !pqc.IsCNSA2Strict()); !ok {
+			return 0, fmt.Errorf("integrity violation: checksum mismatch for capsule %s", capsulePath)
+		}
 	}
 
 	// Write payload to temporary sqlite database

@@ -2,7 +2,7 @@ package lenses
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -234,7 +234,7 @@ func hashSingleRootFile(root *os.Root, rel string) (string, bool) {
 		return sentinelUnsafeOrOversized, true
 	}
 
-	h := sha256.New()
+	h := sha512.New()
 	_, _ = fmt.Fprintf(h, "mode:%04o\x00", fInfo.Mode().Perm())
 	n, err := io.Copy(h, io.LimitReader(f, MaxRawGitDiffBytes+1))
 	if err != nil || n > MaxRawGitDiffBytes {

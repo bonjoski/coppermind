@@ -2,7 +2,7 @@ package memguard
 
 import (
 	"crypto/hmac"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -75,9 +75,9 @@ func (r *MemoryRecord) Validate() error {
 	return nil
 }
 
-// ComputeSignature computes a length-prefixed HMAC-SHA256 over the provenance-critical fields.
+// ComputeSignature computes a length-prefixed HMAC-SHA512 over the provenance-critical fields.
 func (r *MemoryRecord) ComputeSignature(secret []byte) string {
-	mac := hmac.New(sha256.New, secret)
+	mac := hmac.New(sha512.New, secret)
 	writeLP := func(s string) {
 		fmt.Fprintf(mac, "%d:%s|", len(s), s)
 	}

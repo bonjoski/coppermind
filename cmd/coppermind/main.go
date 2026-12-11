@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -28,6 +28,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/keystore"
 	"github.com/bonjoski/coppermind/pkg/lenses"
 	"github.com/bonjoski/coppermind/pkg/mcp"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/project"
 	"github.com/bonjoski/coppermind/pkg/queue"
 	"github.com/bonjoski/coppermind/pkg/radar"
@@ -1214,15 +1215,15 @@ func runExport(args []string) {
 	dataDir := fs.String("data-dir", "", "Data directory")
 	projectFlag := fs.String("project", "", "Target project vault")
 	outPath := fs.String("out", "coppermind.capsule", "Output full-vault snapshot archive path")
-	keySpec := fs.String("key", "", "Optional Ed25519 private key file or hex to sign the snapshot archive")
+	keySpec := fs.String("key", "", "Optional ML-DSA-87 private key file (mldsa87.key) or 32-byte hex seed to sign the snapshot archive")
 	asJSON := fs.Bool("json", false, "Emit manifest as JSON")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
 	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind export [--out coppermind.capsule] [--key <ed25519.key>] [--json] [-q]\n\nExport a full SQLite vault snapshot archive (for selective mergeable .capsule v2 cartridges, use 'coppermind capsule pack-memories').")
+	parseFlagsOrExit(fs, args, "Usage: coppermind export [--out coppermind.capsule] [--key <mldsa87.key>] [--json] [-q]\n\nExport a full SQLite vault snapshot archive (for selective mergeable .capsule v2 cartridges, use 'coppermind capsule pack-memories').")
 
-	var privKey ed25519.PrivateKey
+	var privKey *mldsa.PrivateKey
 	if strings.TrimSpace(*keySpec) != "" {
-		k, err := capsule.LoadEd25519PrivateKey(*keySpec)
+		k, err := capsule.LoadMLDSA87PrivateKey(*keySpec)
 		if err != nil {
 			exitForError(err, "", *asJSON)
 		}
@@ -1251,22 +1252,23 @@ func runExport(args []string) {
 	fmt.Printf("✓ Successfully exported SQLite vault snapshot to %s\n", *outPath)
 	fmt.Printf("• Total Records: %d\n", manifest.TotalRecords)
 	fmt.Printf("• Signed: %t\n", manifest.Signature != "")
-	fmt.Printf("• SHA-256 Checksum: %s\n", manifest.DBChecksum)
+	fmt.Printf("• SHA-512 Checksum: %s\n", manifest.DBChecksum)
 }
 
 func runImport(args []string) {
 	fs := newFlagSet("import")
 	dataDir := fs.String("data-dir", "", "Data directory")
 	projectFlag := fs.String("project", "", "Target project vault")
-	pubKeySpec := fs.String("pubkey", "", "Ed25519 public key file (ed25519.pub) or hex string to pin signature verification")
+	pubKeySpec := fs.String("pubkey", "", "ML-DSA-87 (mldsa87.pub) or legacy Ed25519 public key file or hex string to pin signature verification")
 	allowUnsigned := fs.Bool("allow-unsigned", false, "Explicitly bypass fail-closed signature check for local unsigned snapshot archives")
+	cnsa2Strict := fs.Bool("cnsa2-strict", false, "Reject legacy classical Ed25519 signatures and SHA-256 checksums fail-closed")
 	dryRun := fs.Bool("dry-run", false, "Verify integrity & signature without replacing the target vault database")
 	yes := fs.Bool("yes", false, "Confirm destructive full-vault replacement in non-interactive mode")
 	fs.BoolVar(yes, "y", false, "Confirm destructive full-vault replacement (alias)")
 	asJSON := fs.Bool("json", false, "Emit import result as JSON")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
 	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind import [--pubkey <ed25519.pub>] [--allow-unsigned] [--dry-run] [--yes] [--json] <snapshot.capsule>\n\n[destructive] Restore a full SQLite vault snapshot archive (fails closed with exit 10 if unsigned/tampered; for non-destructive selective .capsule v2 cartridges, use 'coppermind capsule merge').")
+	parseFlagsOrExit(fs, args, "Usage: coppermind import [--pubkey <mldsa87.pub>] [--cnsa2-strict] [--allow-unsigned] [--dry-run] [--yes] [--json] <snapshot.capsule>\n\n[destructive] Restore a full SQLite vault snapshot archive (fails closed with exit 10 if unsigned/tampered; for non-destructive selective .capsule v2 cartridges, use 'coppermind capsule merge').")
 
 	rest := fs.Args()
 	if len(rest) == 0 {
@@ -1275,23 +1277,24 @@ func runImport(args []string) {
 	capsulePath := rest[0]
 	targetDB := getDBPath(*dataDir, *projectFlag)
 
-	var reqPub ed25519.PublicKey
+	var reqPub pqc.VerifyingKey
 	if strings.TrimSpace(*pubKeySpec) != "" {
-		loadedPub, err := capsule.LoadEd25519PublicKey(*pubKeySpec)
+		loadedPub, err := capsule.LoadVerifyingPublicKey(*pubKeySpec)
 		if err != nil {
 			exitError(ExitUsage, "INVALID_PUBKEY", err.Error(), "", *asJSON)
 		}
 		reqPub = loadedPub
 	}
 
-	// Step 1: Always verify path traversal, SHA-256 checksum, and Ed25519 signature BEFORE confirmation or DB writes.
+	// Step 1: Always verify path traversal, SHA-512 checksum, and ML-DSA-87/dual signature BEFORE confirmation or DB writes.
 	verifiedManifest, err := capsule.ImportCapsuleWithOptions(context.Background(), capsulePath, targetDB, capsule.ImportOptions{
 		RequiredPubKey: reqPub,
 		AllowUnsigned:  *allowUnsigned,
+		CNSA2Strict:    *cnsa2Strict,
 		DryRun:         true,
 	})
 	if err != nil {
-		exitForError(err, "Sign snapshot with 'coppermind export --key <ed25519.key>' or pass --allow-unsigned for local drafts.", *asJSON)
+		exitForError(err, "Sign snapshot with 'coppermind export --key <mldsa87.key>' or pass --allow-unsigned for local drafts.", *asJSON)
 	}
 
 	if *dryRun {
@@ -1301,13 +1304,14 @@ func runImport(args []string) {
 				"dry_run":       true,
 				"target_db":     targetDB,
 				"signed":        verifiedManifest.Signature != "",
+				"signature_alg": verifiedManifest.SignatureAlg,
 				"total_records": verifiedManifest.TotalRecords,
 				"db_checksum":   verifiedManifest.DBChecksum,
 			})
 			return
 		}
 		if !*quiet {
-			fmt.Printf("✓ [dry-run] Verified vault snapshot %s (%d records, signed=%t, sha256=%s); target %s unchanged.\n",
+			fmt.Printf("✓ [dry-run] Verified vault snapshot %s (%d records, signed=%t, checksum=%s); target %s unchanged.\n",
 				capsulePath, verifiedManifest.TotalRecords, verifiedManifest.Signature != "", verifiedManifest.DBChecksum, targetDB)
 		}
 		return
@@ -1319,6 +1323,7 @@ func runImport(args []string) {
 	manifest, err := capsule.ImportCapsuleWithOptions(context.Background(), capsulePath, targetDB, capsule.ImportOptions{
 		RequiredPubKey: reqPub,
 		AllowUnsigned:  *allowUnsigned,
+		CNSA2Strict:    *cnsa2Strict,
 		DryRun:         false,
 	})
 	if err != nil {
@@ -1350,10 +1355,11 @@ func runVerify(args []string) {
 	dataDir := fs.String("data-dir", "", "Data directory")
 	projectFlag := fs.String("project", "", "Target project vault")
 	session := fs.String("session", "", "Session ID to verify (empty for default)")
+	migrateV3 := fs.Bool("migrate-v3", false, "Non-destructively seal a legacy v1/v2 session into MERKLE_EPOCH_V3 (SHA-512 / ML-DSA-87 anchored)")
 	asJSON := fs.Bool("json", false, "Emit verification result as JSON")
 	quiet := fs.Bool("quiet", false, "Suppress output on success (exit code only)")
 	fs.BoolVar(quiet, "q", false, "Suppress output on success (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind verify [--session default] [--project <vault>] [--json] [-q]\n\nAudit cryptographic Merkle v2 chain integrity for a session.")
+	parseFlagsOrExit(fs, args, "Usage: coppermind verify [--session default] [--migrate-v3] [--project <vault>] [--json] [-q]\n\nAudit cryptographic Merkle v2/v3 chain integrity for a session.")
 
 	mgr, activeProj, err := initManager(*dataDir, *projectFlag)
 	if err != nil {
@@ -1364,6 +1370,21 @@ func runVerify(args []string) {
 	targetSession := *session
 	if targetSession == "" {
 		targetSession = "default"
+	}
+
+	if *migrateV3 {
+		switch st := mgr.Store().(type) {
+		case *sqlite.SQLiteStore:
+			if _, mErr := st.MigrateSessionToEpochV3(context.Background(), targetSession); mErr != nil {
+				exitError(ExitPolicyBlocked, "MERKLE_MIGRATION_FAILED", mErr.Error(), "Ensure historical Merkle v2 chain is intact before sealing MERKLE_EPOCH_V3.", *asJSON)
+			}
+		case *postgres.PostgresStore:
+			if mErr := st.MigrateSessionToEpochV3(context.Background(), targetSession); mErr != nil {
+				exitError(ExitPolicyBlocked, "MERKLE_MIGRATION_FAILED", mErr.Error(), "Ensure historical Merkle v2 chain is intact before sealing MERKLE_EPOCH_V3.", *asJSON)
+			}
+		default:
+			exitError(ExitRuntime, "UNSUPPORTED_BACKEND", "active storage backend does not support MERKLE_EPOCH_V3 migration", "", *asJSON)
+		}
 	}
 
 	intact, count, badID, err := mgr.VerifySessionChain(context.Background(), targetSession)
@@ -2666,7 +2687,7 @@ Actions:
 
 		fmt.Printf("✓ Successfully exported radar capsule to %s\n", *outPath)
 		fmt.Printf("  • Total Records: %d\n", manifest.TotalRecords)
-		fmt.Printf("  • SHA-256 Checksum: %s\n", manifest.DBChecksum)
+		fmt.Printf("  • SHA-512 Checksum: %s\n", manifest.DBChecksum)
 
 	default:
 		exitError(ExitUsage, "UNKNOWN_ACTION", fmt.Sprintf("Unknown radar action %q (expected sync, detect, list, export-capsule)", action), "Run 'coppermind radar --help' for usage.", hasJSONFlag(args))
@@ -2679,7 +2700,7 @@ func runCapsule(args []string) {
 Manage signed Security Mentor / PO Requirements capsules and portable .capsule v2 memory cartridges.
 
 Actions:
-  keygen         Generate an Ed25519 capsule signing keypair
+  keygen         Generate an ML-DSA-87 (CNSA 2.0) capsule signing keypair
   sign           Sign a Mentor or Requirements manifest JSON into .capsule or .json
   pack           Pack a Mentor or Requirements manifest into a .capsule archive
   pack-memories  Export selective memories into a portable mergeable .capsule v2 cartridge
@@ -2709,18 +2730,19 @@ Actions:
 		runCapsuleCartridgeInspect(cmdArgs)
 	case "keygen":
 		fs := newFlagSet("capsule keygen")
-		outDir := fs.String("out", "", "Output directory for ed25519.key (0600) and ed25519.pub")
+		outDir := fs.String("out", "", "Output directory for mldsa87.key (0600) and mldsa87.pub")
 		force := fs.Bool("force", false, "Overwrite existing regular key files (symlinks are always refused)")
 		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind capsule keygen --out <dir> [--force]")
 
 		if strings.TrimSpace(*outDir) == "" {
 			exitError(ExitUsage, "MISSING_FLAGS", "--out <dir> is required", "Usage: coppermind capsule keygen --out <dir> [--force]", false)
 		}
-		kp, err := capsule.GenerateEd25519Keypair(*outDir, *force)
+		kp, err := capsule.GenerateMLDSA87Keypair(*outDir, *force)
 		if err != nil {
 			exitForError(err, "", false)
 		}
-		fmt.Printf("✓ Generated local Ed25519 capsule signing keypair\n")
+		fmt.Printf("✓ Generated local ML-DSA-87 (FIPS 204 / CNSA 2.0) capsule signing keypair\n")
+		fmt.Printf("  • Algorithm         : %s\n", kp.Algorithm)
 		fmt.Printf("  • Private Key (0600): %s\n", kp.PrivateKeyPath)
 		fmt.Printf("  • Public Key  (0644): %s\n", kp.PublicKeyPath)
 		fmt.Printf("  • Public Key Hex    : %s\n", kp.PublicKeyHex)
@@ -2728,18 +2750,19 @@ Actions:
 	case "sign":
 		fs := newFlagSet("capsule sign")
 		inPath := fs.String("in", "", "Input Mentor (bonjoski-mentor-v1) or Requirements (bonjoski-requirements-v1) manifest JSON")
-		keyPath := fs.String("key", "", "Path to Ed25519 private key file (ed25519.key) or 64-byte hex key")
+		keyPath := fs.String("key", "", "Path to ML-DSA-87 private key file (mldsa87.key) or 32-byte hex seed")
 		outPath := fs.String("out", "", "Output path (.capsule tar.gz archive or signed .json manifest)")
-		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind capsule sign --in <manifest.json> --key <ed25519.key> [--out <signed.capsule>]")
+		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind capsule sign --in <manifest.json> --key <mldsa87.key> [--out <signed.capsule>]")
 
 		if strings.TrimSpace(*inPath) == "" || strings.TrimSpace(*keyPath) == "" {
-			exitError(ExitUsage, "MISSING_FLAGS", "--in and --key are required", "Usage: coppermind capsule sign --in <manifest.json> --key <ed25519.key>", false)
+			exitError(ExitUsage, "MISSING_FLAGS", "--in and --key are required", "Usage: coppermind capsule sign --in <manifest.json> --key <mldsa87.key>", false)
 		}
 		res, err := capsule.SignCapsuleFile(*inPath, *keyPath, *outPath)
 		if err != nil {
 			exitForError(err, "", false)
 		}
 		fmt.Printf("✓ Signed %s capsule %s@%s (%d items) -> %s\n", res.SchemaVersion, res.Name, res.Version, res.ItemCount, res.OutputPath)
+		fmt.Printf("  • Algorithm: %s\n", res.SignatureAlg)
 		fmt.Printf("  • Format: %s\n", res.Format)
 		fmt.Printf("  • Provenance: %s\n", res.Provenance)
 		fmt.Printf("  • Authority Tier: %s\n", res.AuthorityTier)
@@ -2748,13 +2771,13 @@ Actions:
 	case "pack":
 		fs := newFlagSet("capsule pack")
 		inPath := fs.String("in", "", "Input Mentor or Requirements manifest JSON")
-		keyPath := fs.String("key", "", "Optional Ed25519 private key file (ed25519.key) or hex to sign while packing")
+		keyPath := fs.String("key", "", "Optional ML-DSA-87 private key file (mldsa87.key) or 32-byte hex seed to sign while packing")
 		outPath := fs.String("out", "", "Output .capsule tar.gz archive path")
 		allowUnsigned := fs.Bool("allow-unsigned", false, "Allow packing an unsigned local draft capsule (tagged TAINT_UNVERIFIED_DRAFT)")
-		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind capsule pack --in <manifest.json> [--key <ed25519.key>] [--allow-unsigned] [--out <out.capsule>]")
+		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind capsule pack --in <manifest.json> [--key <mldsa87.key>] [--allow-unsigned] [--out <out.capsule>]")
 
 		if strings.TrimSpace(*inPath) == "" {
-			exitError(ExitUsage, "MISSING_FLAGS", "--in is required", "Usage: coppermind capsule pack --in <manifest.json> [--key <ed25519.key>]", false)
+			exitError(ExitUsage, "MISSING_FLAGS", "--in is required", "Usage: coppermind capsule pack --in <manifest.json> [--key <mldsa87.key>]", false)
 		}
 		res, err := capsule.PackCapsuleFile(*inPath, *keyPath, *outPath, *allowUnsigned)
 		if err != nil {
@@ -2770,8 +2793,9 @@ Actions:
 		dataDir := fs.String("data-dir", "", "Data directory")
 		projectName := fs.String("project", "", "Target project vault")
 		allowUnsigned := fs.Bool("allow-unsigned", false, "Allow importing an unsigned local draft capsule (tagged TAINT_UNVERIFIED_DRAFT)")
-		pubKeySpec := fs.String("pubkey", "", "Optional Ed25519 public key file (ed25519.pub) or hex string to require for signature verification")
-		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind capsule import [--allow-unsigned] [--pubkey <ed25519.pub|hex>] <capsule.mentor.json|.capsule>")
+		cnsa2Strict := fs.Bool("cnsa2-strict", false, "Reject legacy Ed25519 signatures and SHA-256 Merkle roots fail-closed")
+		pubKeySpec := fs.String("pubkey", "", "Optional ML-DSA-87 (mldsa87.pub) or legacy Ed25519 public key file or hex string to require for signature verification")
+		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind capsule import [--allow-unsigned] [--cnsa2-strict] [--pubkey <mldsa87.pub|hex>] <capsule.mentor.json|.capsule>")
 
 		rest := fs.Args()
 		if len(rest) == 0 {
@@ -2779,9 +2803,9 @@ Actions:
 		}
 		capsulePath := rest[0]
 
-		var reqPub ed25519.PublicKey
+		var reqPub pqc.VerifyingKey
 		if strings.TrimSpace(*pubKeySpec) != "" {
-			loadedPub, err := capsule.LoadEd25519PublicKey(*pubKeySpec)
+			loadedPub, err := capsule.LoadVerifyingPublicKey(*pubKeySpec)
 			if err != nil {
 				exitError(ExitUsage, "INVALID_PUBKEY", err.Error(), "", false)
 			}
@@ -2804,11 +2828,13 @@ Actions:
 			imported, err = capsule.ImportRequirementsCapsuleFileToStore(context.Background(), accessor, capsulePath, capsule.MentorImportOptions{
 				RequiredPubKey: reqPub,
 				AllowUnsigned:  *allowUnsigned,
+				CNSA2Strict:    *cnsa2Strict,
 			})
 		} else {
 			imported, err = capsule.ImportMentorCapsuleFileToStore(context.Background(), accessor, capsulePath, capsule.MentorImportOptions{
 				RequiredPubKey: reqPub,
 				AllowUnsigned:  *allowUnsigned,
+				CNSA2Strict:    *cnsa2Strict,
 			})
 		}
 		if err != nil {
@@ -2868,17 +2894,18 @@ Actions:
 	case "verify":
 		fs := newFlagSet("capsule verify")
 		allowUnsigned := fs.Bool("allow-unsigned", false, "Allow verifying an unsigned local draft capsule")
-		pubKeySpec := fs.String("pubkey", "", "Optional Ed25519 public key file (ed25519.pub) or hex string to require for verification")
-		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind capsule verify [--allow-unsigned] [--pubkey <ed25519.pub|hex>] <file>")
+		cnsa2Strict := fs.Bool("cnsa2-strict", false, "Reject legacy Ed25519 signatures and SHA-256 Merkle roots fail-closed")
+		pubKeySpec := fs.String("pubkey", "", "Optional ML-DSA-87 (mldsa87.pub) or legacy Ed25519 public key file or hex string to require for verification")
+		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind capsule verify [--allow-unsigned] [--cnsa2-strict] [--pubkey <mldsa87.pub|hex>] <file>")
 
 		rest := fs.Args()
 		if len(rest) == 0 {
 			exitError(ExitUsage, "MISSING_ARGUMENT", "capsule file path is required", "Usage: coppermind capsule verify <file>", false)
 		}
 
-		var reqPub ed25519.PublicKey
+		var reqPub pqc.VerifyingKey
 		if strings.TrimSpace(*pubKeySpec) != "" {
-			loadedPub, err := capsule.LoadEd25519PublicKey(*pubKeySpec)
+			loadedPub, err := capsule.LoadVerifyingPublicKey(*pubKeySpec)
 			if err != nil {
 				exitError(ExitUsage, "INVALID_PUBKEY", err.Error(), "", false)
 			}
@@ -2888,6 +2915,7 @@ Actions:
 		ver, err := capsule.VerifyCapsuleFile(rest[0], capsule.MentorImportOptions{
 			RequiredPubKey: reqPub,
 			AllowUnsigned:  *allowUnsigned,
+			CNSA2Strict:    *cnsa2Strict,
 		})
 		if err != nil {
 			exitForError(err, "", false)
@@ -2927,16 +2955,16 @@ Actions:
 		name := fs.String("name", "", "Imported mentor capsule name to export from SQLite")
 		fromPath := fs.String("from", "", "Optional source .mentor.json path to package/sign into .capsule")
 		outPath := fs.String("out", "", "Output path (.capsule or .mentor.json)")
-		signKeySpec := fs.String("sign-key", "", "Optional Ed25519 private key file path or 64-byte hex")
+		signKeySpec := fs.String("sign-key", "", "Optional ML-DSA-87 private key file path or 32-byte hex seed")
 		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind capsule export (--name <capsule> | --from <file>) --out <out.capsule>")
 
 		if *outPath == "" {
 			exitError(ExitUsage, "MISSING_FLAGS", "--out is required", "Usage: coppermind capsule export (--name <capsule> | --from <file>) --out <out.capsule>", false)
 		}
 
-		var privKey ed25519.PrivateKey
+		var privKey *mldsa.PrivateKey
 		if strings.TrimSpace(*signKeySpec) != "" {
-			loadedPriv, err := capsule.LoadEd25519PrivateKey(*signKeySpec)
+			loadedPriv, err := capsule.LoadMLDSA87PrivateKey(*signKeySpec)
 			if err != nil {
 				exitError(ExitUsage, "INVALID_KEY", err.Error(), "", false)
 			}

@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -22,6 +24,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/authz"
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/graph"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/security"
 	"github.com/bonjoski/coppermind/pkg/storage"
@@ -37,21 +40,22 @@ const (
 
 var (
 	ErrCartridgeUnsigned        = errors.New("cartridge security violation: unsigned cartridge rejected fail-closed (pass --allow-unsigned for local migration)")
-	ErrCartridgeSignatureFailed = errors.New("cartridge security violation: Ed25519 signature verification failed")
+	ErrCartridgeSignatureFailed = errors.New("cartridge security violation: cryptographic signature verification failed")
 	ErrCartridgeMerkleMismatch  = errors.New("cartridge integrity failure: Merkle root mismatch")
 	ErrCartridgeUnsafeArchive   = errors.New("cartridge security violation: illegal tar entry or path traversal")
 )
 
 // CartridgeManifest describes a selective, mergeable knowledge cartridge (.capsule v2).
 type CartridgeManifest struct {
-	SchemaVersion string    `json:"schema_version"`
-	Name          string    `json:"name"`
-	ExportedAt    time.Time `json:"exported_at"`
-	RecordCount   int       `json:"record_count"`
-	EdgeCount     int       `json:"edge_count"`
-	MerkleRoot    string    `json:"merkle_root"`
-	Signature     string    `json:"signature,omitempty"`
-	PublicKey     string    `json:"public_key,omitempty"`
+	SchemaVersion   string    `json:"schema_version"`
+	Name            string    `json:"name"`
+	ExportedAt      time.Time `json:"exported_at"`
+	RecordCount     int       `json:"record_count"`
+	EdgeCount       int       `json:"edge_count"`
+	MerkleRoot      string    `json:"merkle_root"`
+	SignatureAlg    string    `json:"signature_alg,omitempty"`
+	Signature       string    `json:"signature,omitempty"`
+	PublicKey       string    `json:"public_key,omitempty"`
 	FilterRepo      string    `json:"filter_repo,omitempty"`
 	FilterCat       string    `json:"filter_category,omitempty"`
 	FilterTier      string    `json:"filter_tier,omitempty"`
@@ -81,13 +85,14 @@ type CartridgeExportOptions struct {
 	Scope      string
 	ScopeMode  scope.Mode
 	Since      *time.Time
-	PrivateKey ed25519.PrivateKey
+	PrivateKey *mldsa.PrivateKey
 }
 
 // CartridgeMergeOptions governs fail-closed signature/sanitization verification during merge.
 type CartridgeMergeOptions struct {
-	RequiredPubKey ed25519.PublicKey
+	RequiredPubKey pqc.VerifyingKey
 	AllowUnsigned  bool
+	CNSA2Strict    bool
 	SessionID      string
 	ScopePrefix    string
 }
@@ -148,7 +153,7 @@ func ExportCartridge(ctx context.Context, store storage.CartridgeStore, outPath 
 			continue
 		}
 		clean := secRes.SanitizedText
-		sum := sha256.Sum256([]byte(clean))
+		sum := sha512.Sum512([]byte(clean))
 		records = append(records, CartridgeRecord{
 			OriginalID:    n.ID,
 			Category:      n.Category,
@@ -168,7 +173,7 @@ func ExportCartridge(ctx context.Context, store storage.CartridgeStore, outPath 
 	})
 
 	var recBuf bytes.Buffer
-	merkleHasher := sha256.New()
+	merkleHasher := sha512.New()
 	for _, r := range records {
 		line, err := json.Marshal(r)
 		if err != nil {
@@ -222,12 +227,15 @@ func ExportCartridge(ctx context.Context, store storage.CartridgeStore, outPath 
 		FilterScopeMode: string(scopeMode),
 	}
 
-	if len(opts.PrivateKey) == ed25519.PrivateKeySize {
+	if opts.PrivateKey != nil {
 		sigPayload := cartridgeSigPayload(manifest)
-		sig := ed25519.Sign(opts.PrivateKey, sigPayload)
+		sig, sErr := pqc.SignMLDSA87(opts.PrivateKey, sigPayload)
+		if sErr != nil {
+			return nil, fmt.Errorf("failed signing cartridge manifest: %w", sErr)
+		}
+		manifest.SignatureAlg = pqc.AlgMLDSA87
 		manifest.Signature = hex.EncodeToString(sig)
-		pub := opts.PrivateKey.Public().(ed25519.PublicKey)
-		manifest.PublicKey = hex.EncodeToString(pub)
+		manifest.PublicKey = hex.EncodeToString(opts.PrivateKey.PublicKey().Bytes())
 	}
 
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
@@ -364,65 +372,46 @@ func MergeCartridge(ctx context.Context, mgr *brain.Manager, capsulePath string,
 		return nil, fmt.Errorf("invalid cartridge: missing or unsupported schema_version")
 	}
 
-	// 1. Parse records & verify deterministic Merkle root
-	var records []CartridgeRecord
-	merkleHasher := sha256.New()
-	scanner := bufio.NewScanner(bytes.NewReader(recordsRaw))
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var rec CartridgeRecord
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			return nil, fmt.Errorf("corrupted cartridge record: %w", err)
-		}
-		sum := sha256.Sum256([]byte(rec.Content))
-		actualSHA := hex.EncodeToString(sum[:])
-		if rec.ContentSHA256 != "" && rec.ContentSHA256 != actualSHA {
-			return nil, fmt.Errorf("%w: record content hash mismatch", ErrCartridgeMerkleMismatch)
-		}
-		rec.ContentSHA256 = actualSHA
-		merkleHasher.Write([]byte(actualSHA))
-		records = append(records, rec)
-	}
-	if err := scanner.Err(); err != nil {
+	strict := opts.CNSA2Strict || pqc.IsCNSA2Strict()
+
+	// 1. Parse records & verify deterministic Merkle root (SHA-512 default; legacy SHA-256 non-strict transition)
+	records, merkleOK, err := verifyCartridgeRecordsAndRoot(recordsRaw, manifest, strict)
+	if err != nil {
 		return nil, err
 	}
-	actualRoot := hex.EncodeToString(merkleHasher.Sum(nil))
-	if actualRoot != manifest.MerkleRoot || len(records) != manifest.RecordCount {
-		return nil, fmt.Errorf("%w: expected %s (%d records), got %s (%d records)",
-			ErrCartridgeMerkleMismatch, manifest.MerkleRoot, manifest.RecordCount, actualRoot, len(records))
+	if !merkleOK {
+		return nil, fmt.Errorf("%w: expected %s (%d records), got %d records",
+			ErrCartridgeMerkleMismatch, manifest.MerkleRoot, manifest.RecordCount, len(records))
 	}
 
-	// 2. Verify Ed25519 signature fail-closed
+	// 2. Verify cryptographic signature fail-closed (ML-DSA-87 default; legacy Ed25519 non-strict transition)
 	signedVerified := false
 	if manifest.Signature == "" {
-		if !opts.AllowUnsigned || len(opts.RequiredPubKey) == ed25519.PublicKeySize {
+		if !opts.AllowUnsigned || !opts.RequiredPubKey.IsZero() {
 			return nil, ErrCartridgeUnsigned
 		}
 	} else {
-		pub := opts.RequiredPubKey
-		if len(pub) != ed25519.PublicKeySize {
-			decodedPub, err := hex.DecodeString(manifest.PublicKey)
-			if err != nil || len(decodedPub) != ed25519.PublicKeySize {
-				return nil, ErrCartridgeSignatureFailed
-			}
-			pub = ed25519.PublicKey(decodedPub)
-		}
-		sigBytes, err := hex.DecodeString(manifest.Signature)
-		if err != nil || !ed25519.Verify(pub, cartridgeSigPayload(manifest), sigBytes) {
+		ok, alg := verifyCartridgeSignature(manifest, opts.RequiredPubKey, strict)
+		if !ok {
 			return nil, ErrCartridgeSignatureFailed
 		}
+		manifest.SignatureAlg = alg
 		signedVerified = true
 	}
 
-	// 3. Load existing content_sha256 set for fast deduplication (works on SQLite & Postgres)
+	// 3. Load existing content hashes for fast deduplication (works on SQLite & Postgres,
+	// handling both legacy 64-hex SHA-256 rows and v0.13.0 128-hex SHA-512 rows across upgrades).
 	existingHashes := make(map[string]bool)
+	hasLegacyExisting := false
 	if capStore, ok := mgr.Store().(storage.CartridgeStore); ok {
 		if loaded, err := capStore.ListExistingContentHashes(ctx); err == nil {
 			existingHashes = loaded
+			for h := range loaded {
+				if len(h) == sha256.Size*2 {
+					hasLegacyExisting = true
+					break
+				}
+			}
 		}
 	}
 	graphStore, hasGraph := mgr.Store().(storage.GraphStore)
@@ -439,7 +428,14 @@ func MergeCartridge(ctx context.Context, mgr *brain.Manager, capsulePath string,
 
 	idRemap := make(map[string]string, len(records))
 	for _, rec := range records {
-		if existingHashes[rec.ContentSHA256] {
+		sha512Hex := pqc.SHA512Hex([]byte(rec.Content))
+		var sha256Hex string
+		if hasLegacyExisting || len(rec.ContentSHA256) == sha256.Size*2 {
+			// cbom:ignore-non-crypto reason="read-only legacy SHA-256 deduplication across v0.12.2->v0.13.0 vault and cartridge upgrades"
+			s256 := sha256.Sum256([]byte(rec.Content))
+			sha256Hex = hex.EncodeToString(s256[:])
+		}
+		if existingHashes[sha512Hex] || (sha256Hex != "" && existingHashes[sha256Hex]) {
 			res.DeduplicatedSkip++
 			continue
 		}
@@ -495,7 +491,10 @@ func MergeCartridge(ctx context.Context, mgr *brain.Manager, capsulePath string,
 			res.QuarantinedSkip++
 			continue
 		}
-		existingHashes[rec.ContentSHA256] = true
+		existingHashes[sha512Hex] = true
+		if sha256Hex != "" {
+			existingHashes[sha256Hex] = true
+		}
 		idRemap[rec.OriginalID] = stored.ID
 		res.ImportedCount++
 	}
@@ -525,7 +524,7 @@ func MergeCartridge(ctx context.Context, mgr *brain.Manager, capsulePath string,
 					continue
 				}
 			}
-			sum := sha256.Sum256([]byte(newSrc + ":" + string(e.Relation) + ":" + newTgt + ":" + e.TargetEntity))
+			sum := sha512.Sum512([]byte(newSrc + ":" + string(e.Relation) + ":" + newTgt + ":" + e.TargetEntity))
 			restored = append(restored, graph.Edge{
 				ID:           "edge_" + hex.EncodeToString(sum[:8]),
 				SourceID:     newSrc,
@@ -549,19 +548,101 @@ func cartridgeSigPayload(m *CartridgeManifest) []byte {
 	return []byte(fmt.Sprintf("%s:%s:%s:%d:%d", m.SchemaVersion, m.Name, m.MerkleRoot, m.RecordCount, m.EdgeCount))
 }
 
+func verifyCartridgeRecordsAndRoot(recordsRaw []byte, manifest *CartridgeManifest, strict bool) ([]CartridgeRecord, bool, error) {
+	useLegacySHA256 := false
+	var merkleHasher hash.Hash
+	switch len(strings.TrimSpace(manifest.MerkleRoot)) {
+	case sha512.Size * 2:
+		merkleHasher = sha512.New()
+	case sha256.Size * 2:
+		if strict {
+			return nil, false, fmt.Errorf("%w: legacy SHA-256 cartridge rejected in CNSA 2.0 strict mode", ErrCartridgeMerkleMismatch)
+		}
+		useLegacySHA256 = true
+		// cbom:ignore-non-crypto reason="read-only legacy SHA-256 cartridge verification during CNSA 2.0 transition"
+		merkleHasher = sha256.New()
+	default:
+		return nil, false, fmt.Errorf("%w: invalid Merkle root length (%d)", ErrCartridgeMerkleMismatch, len(manifest.MerkleRoot))
+	}
+
+	var records []CartridgeRecord
+	scanner := bufio.NewScanner(bytes.NewReader(recordsRaw))
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var rec CartridgeRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			return nil, false, fmt.Errorf("corrupted cartridge record: %w", err)
+		}
+		var actualDigest string
+		if useLegacySHA256 {
+			// cbom:ignore-non-crypto reason="read-only legacy SHA-256 cartridge record digest verification during CNSA 2.0 transition"
+			sum := sha256.Sum256([]byte(rec.Content))
+			actualDigest = hex.EncodeToString(sum[:])
+		} else {
+			sum := sha512.Sum512([]byte(rec.Content))
+			actualDigest = hex.EncodeToString(sum[:])
+		}
+		if rec.ContentSHA256 != "" && rec.ContentSHA256 != actualDigest {
+			return nil, false, fmt.Errorf("%w: record content hash mismatch", ErrCartridgeMerkleMismatch)
+		}
+		rec.ContentSHA256 = actualDigest
+		merkleHasher.Write([]byte(actualDigest))
+		records = append(records, rec)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, false, err
+	}
+	actualRoot := hex.EncodeToString(merkleHasher.Sum(nil))
+	merkleOK := actualRoot == manifest.MerkleRoot && len(records) == manifest.RecordCount
+	return records, merkleOK, nil
+}
+
+func verifyCartridgeSignature(manifest *CartridgeManifest, requiredPub pqc.VerifyingKey, strict bool) (bool, string) {
+	if manifest == nil || manifest.Signature == "" {
+		return false, ""
+	}
+	sigBytes, err := hex.DecodeString(manifest.Signature)
+	if err != nil {
+		return false, ""
+	}
+	payload := cartridgeSigPayload(manifest)
+	if !requiredPub.IsZero() {
+		if requiredPub.Verify(payload, sigBytes, strict) {
+			return true, requiredPub.Algorithm()
+		}
+		return false, ""
+	}
+	pubBytes, err := hex.DecodeString(manifest.PublicKey)
+	if err != nil {
+		return false, ""
+	}
+	alg, ok := pqc.VerifySignatureDual(pubBytes, payload, sigBytes, strict)
+	return ok, alg
+}
+
 // CartridgeInspectResult summarizes an offline, read-only audit of a .capsule v2 cartridge.
 type CartridgeInspectResult struct {
 	Manifest       *CartridgeManifest `json:"manifest"`
 	MerkleValid    bool               `json:"merkle_valid"`
 	Signed         bool               `json:"signed"`
 	SignatureValid bool               `json:"signature_valid"`
+	SignatureAlg   string             `json:"signature_alg,omitempty"`
 	SampleRecords  []CartridgeRecord  `json:"sample_records,omitempty"`
 	EdgeCount      int                `json:"edge_count"`
 }
 
 // InspectCartridge performs an offline, read-only integrity & provenance inspection of a
 // mergeable .capsule v2 cartridge without touching any SQLite database.
-func InspectCartridge(capsulePath string, requiredPubKey ed25519.PublicKey) (*CartridgeInspectResult, error) {
+func InspectCartridge(capsulePath string, requiredPubKey pqc.VerifyingKey) (*CartridgeInspectResult, error) {
+	return InspectCartridgeWithStrict(capsulePath, requiredPubKey, false)
+}
+
+// InspectCartridgeWithStrict performs an offline, read-only inspection with optional CNSA 2.0 strict enforcement.
+func InspectCartridgeWithStrict(capsulePath string, requiredPubKey pqc.VerifyingKey, strict bool) (*CartridgeInspectResult, error) {
 	if err := checkNoSymlinkPath(capsulePath); err != nil {
 		return nil, err
 	}
@@ -624,38 +705,15 @@ func InspectCartridge(capsulePath string, requiredPubKey ed25519.PublicKey) (*Ca
 		return nil, fmt.Errorf("invalid cartridge: missing or unsupported schema_version")
 	}
 
-	var samples []CartridgeRecord
-	merkleHasher := sha256.New()
-	recCount := 0
-	scanner := bufio.NewScanner(bytes.NewReader(recordsRaw))
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var rec CartridgeRecord
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			return nil, fmt.Errorf("corrupted cartridge record: %w", err)
-		}
-		sum := sha256.Sum256([]byte(rec.Content))
-		actualSHA := hex.EncodeToString(sum[:])
-		if rec.ContentSHA256 != "" && rec.ContentSHA256 != actualSHA {
-			return nil, fmt.Errorf("%w: record content hash mismatch", ErrCartridgeMerkleMismatch)
-		}
-		rec.ContentSHA256 = actualSHA
-		merkleHasher.Write([]byte(actualSHA))
-		recCount++
-		if len(samples) < 5 {
-			samples = append(samples, rec)
-		}
-	}
-	if err := scanner.Err(); err != nil {
+	strictMode := strict || pqc.IsCNSA2Strict()
+	records, merkleOK, err := verifyCartridgeRecordsAndRoot(recordsRaw, manifest, strictMode)
+	if err != nil {
 		return nil, err
 	}
-
-	actualRoot := hex.EncodeToString(merkleHasher.Sum(nil))
-	merkleOK := actualRoot == manifest.MerkleRoot && recCount == manifest.RecordCount
+	var samples []CartridgeRecord
+	for i := 0; i < len(records) && i < 5; i++ {
+		samples = append(samples, records[i])
+	}
 
 	edgeCount := 0
 	if len(edgesRaw) > 0 {
@@ -676,25 +734,16 @@ func InspectCartridge(capsulePath string, requiredPubKey ed25519.PublicKey) (*Ca
 	}
 
 	if manifest.Signature != "" {
-		pub := requiredPubKey
-		if len(pub) != ed25519.PublicKeySize {
-			decoded, err := hex.DecodeString(manifest.PublicKey)
-			if err == nil && len(decoded) == ed25519.PublicKeySize {
-				pub = ed25519.PublicKey(decoded)
-			}
-		}
-		if len(pub) == ed25519.PublicKeySize {
-			if sigBytes, err := hex.DecodeString(manifest.Signature); err == nil {
-				res.SignatureValid = ed25519.Verify(pub, cartridgeSigPayload(manifest), sigBytes)
-			}
-		}
+		ok, alg := verifyCartridgeSignature(manifest, requiredPubKey, strictMode)
+		res.SignatureValid = ok
+		res.SignatureAlg = alg
 	}
 
 	if !res.MerkleValid {
-		return res, fmt.Errorf("%w: expected %s (%d records), got %s (%d records)",
-			ErrCartridgeMerkleMismatch, manifest.MerkleRoot, manifest.RecordCount, actualRoot, recCount)
+		return res, fmt.Errorf("%w: expected %s (%d records), got %d records",
+			ErrCartridgeMerkleMismatch, manifest.MerkleRoot, manifest.RecordCount, len(records))
 	}
-	if len(requiredPubKey) == ed25519.PublicKeySize && !res.SignatureValid {
+	if !requiredPubKey.IsZero() && !res.SignatureValid {
 		return res, ErrCartridgeSignatureFailed
 	}
 	return res, nil

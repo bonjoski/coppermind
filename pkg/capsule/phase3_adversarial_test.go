@@ -17,6 +17,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/lenses"
 	"github.com/bonjoski/coppermind/pkg/mcp"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
 )
@@ -251,9 +252,9 @@ func TestCapsuleSignAndVerify_RoundTripAndTamperRejection(t *testing.T) {
 
 	// 1. Keygen: assert 0600 private key permissions, overwrite refusal, and symlink refusal.
 	keyDir := filepath.Join(tmpDir, "keys")
-	kp, err := capsule.GenerateEd25519Keypair(keyDir, false)
+	kp, err := capsule.GenerateMLDSA87Keypair(keyDir, false)
 	if err != nil {
-		t.Fatalf("GenerateEd25519Keypair failed: %v", err)
+		t.Fatalf("GenerateMLDSA87Keypair failed: %v", err)
 	}
 
 	fi, err := os.Stat(kp.PrivateKeyPath)
@@ -265,7 +266,7 @@ func TestCapsuleSignAndVerify_RoundTripAndTamperRejection(t *testing.T) {
 	}
 
 	// Overwriting without force must fail closed.
-	if _, err := capsule.GenerateEd25519Keypair(keyDir, false); !errors.Is(err, capsule.ErrKeyFileExists) {
+	if _, err := capsule.GenerateMLDSA87Keypair(keyDir, false); !errors.Is(err, capsule.ErrKeyFileExists) {
 		t.Fatalf("expected ErrKeyFileExists when overwriting without --force, got: %v", err)
 	}
 
@@ -278,7 +279,7 @@ func TestCapsuleSignAndVerify_RoundTripAndTamperRejection(t *testing.T) {
 	if err := os.Symlink(realDir, symlinkDir); err != nil {
 		t.Fatalf("symlink creation failed: %v", err)
 	}
-	if _, err := capsule.GenerateEd25519Keypair(symlinkDir, true); !errors.Is(err, capsule.ErrKeySymlinkRejected) {
+	if _, err := capsule.GenerateMLDSA87Keypair(symlinkDir, true); !errors.Is(err, capsule.ErrKeySymlinkRejected) {
 		t.Fatalf("ADV FAIL: symlink key output dir must be rejected with ErrKeySymlinkRejected, got: %v", err)
 	}
 
@@ -294,13 +295,13 @@ func TestCapsuleSignAndVerify_RoundTripAndTamperRejection(t *testing.T) {
 	if err := os.Symlink(decoyFile, filepath.Join(symFileDir, capsule.DefaultPrivateKeyFilename)); err != nil {
 		t.Fatalf("symlink file failed: %v", err)
 	}
-	if _, err := capsule.GenerateEd25519Keypair(symFileDir, true); !errors.Is(err, capsule.ErrKeySymlinkRejected) {
+	if _, err := capsule.GenerateMLDSA87Keypair(symFileDir, true); !errors.Is(err, capsule.ErrKeySymlinkRejected) {
 		t.Fatalf("ADV FAIL: symlink private key target must be rejected with ErrKeySymlinkRejected, got: %v", err)
 	}
 
-	pubKey, err := capsule.LoadEd25519PublicKey(kp.PublicKeyPath)
+	pubKey, err := capsule.LoadVerifyingPublicKey(kp.PublicKeyPath)
 	if err != nil {
-		t.Fatalf("LoadEd25519PublicKey failed: %v", err)
+		t.Fatalf("LoadVerifyingPublicKey failed: %v", err)
 	}
 
 	store, err := sqlite.NewSQLiteStore(filepath.Join(tmpDir, "signed_import.db"))
@@ -387,12 +388,12 @@ func TestCapsuleSignAndVerify_RoundTripAndTamperRejection(t *testing.T) {
 	}
 
 	// Wrong public key must also fail closed!
-	otherKP, err := capsule.GenerateEd25519Keypair(filepath.Join(tmpDir, "other-keys"), false)
+	otherKP, err := capsule.GenerateMLDSA87Keypair(filepath.Join(tmpDir, "other-keys"), false)
 	if err != nil {
 		t.Fatalf("generate other keypair failed: %v", err)
 	}
 	if _, err := capsule.VerifyCapsuleFile(packedMentorCapsule, capsule.MentorImportOptions{
-		RequiredPubKey: otherKP.PublicKey,
+		RequiredPubKey: pqc.VerifyingKey{MLDSA87: otherKP.PublicKey},
 		AllowUnsigned:  false,
 	}); !errors.Is(err, capsule.ErrMentorSignatureFailed) {
 		t.Fatalf("ADV FAIL: mismatched pubkey must fail with ErrMentorSignatureFailed, got: %v", err)

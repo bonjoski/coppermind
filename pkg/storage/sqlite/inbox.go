@@ -2,7 +2,7 @@ package sqlite
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -22,7 +22,7 @@ func (s *SQLiteStore) EnqueuePendingTicket(ctx context.Context, ticket PendingLe
 		return fmt.Errorf("lens_name and memory_id are required")
 	}
 	if ticket.ID == "" {
-		sum := sha256.Sum256([]byte(ticket.LensName + ":" + ticket.MemoryID))
+		sum := sha512.Sum512([]byte(ticket.LensName + ":" + ticket.MemoryID))
 		ticket.ID = "tkt_" + hex.EncodeToString(sum[:8])
 	}
 	if ticket.Status == "" {

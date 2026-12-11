@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
@@ -22,6 +20,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/flightdeck"
 	"github.com/bonjoski/coppermind/pkg/mcp"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
 	"github.com/klauspost/compress/zstd"
@@ -273,18 +272,20 @@ func TestADV_ImportUnsignedAndTamperedFailClosed(t *testing.T) {
 		t.Fatalf("export unsigned failed: exit=%d stderr=%q", expRes.exitCode, expRes.stderr)
 	}
 
-	// Export a SIGNED snapshot
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	// Export a SIGNED snapshot (ML-DSA-87)
+	priv, err := pqc.GenerateMLDSA87()
 	if err != nil {
 		t.Fatal(err)
 	}
 	keyDir := t.TempDir()
-	keyPath := filepath.Join(keyDir, "ed25519.key")
-	pubPath := filepath.Join(keyDir, "ed25519.pub")
-	if err := os.WriteFile(keyPath, []byte(fmtHex(priv)), 0600); err != nil {
+	keyPath := filepath.Join(keyDir, "mldsa87.key")
+	pubPath := filepath.Join(keyDir, "mldsa87.pub")
+	seed := priv.Bytes()
+	defer clear(seed)
+	if err := os.WriteFile(keyPath, []byte(fmtHex(seed)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(pubPath, []byte(fmtHex(pub)), 0644); err != nil {
+	if err := os.WriteFile(pubPath, []byte(fmtHex(priv.PublicKey().Bytes())), 0644); err != nil {
 		t.Fatal(err)
 	}
 	signedPath := filepath.Join(t.TempDir(), "signed.capsule")
@@ -315,9 +316,12 @@ func TestADV_ImportUnsignedAndTamperedFailClosed(t *testing.T) {
 	}
 	// Create a valid gzip archive with mismatched checksum via capsule package helper
 	// Flip a byte inside a wrong-pubkey verification test AND checksum mismatch test
-	wrongPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	wrongPriv, err := pqc.GenerateMLDSA87()
+	if err != nil {
+		t.Fatal(err)
+	}
 	wrongPubPath := filepath.Join(keyDir, "wrong.pub")
-	_ = os.WriteFile(wrongPubPath, []byte(fmtHex(wrongPub)), 0644)
+	_ = os.WriteFile(wrongPubPath, []byte(fmtHex(wrongPriv.PublicKey().Bytes())), 0644)
 
 	impWrongKey := runCLI(t, bin, cwd, targetEnv, "", "import", "--pubkey", wrongPubPath, "--yes", signedPath)
 	if impWrongKey.exitCode != ExitPolicyBlocked {
@@ -572,7 +576,7 @@ func TestADV_P1Contracts_JSON_Stdin_Completions_DestructiveGuards(t *testing.T) 
 	if err := json.Unmarshal([]byte(verRes.stdout), &verObj); err != nil {
 		t.Fatalf("version --json invalid JSON: %v", err)
 	}
-	if verObj["version"] != "0.12.2" || verObj["go_version"] == "" {
+	if verObj["version"] != "0.13.0" || verObj["go_version"] == "" {
 		t.Errorf("unexpected version --json payload: %+v", verObj)
 	}
 

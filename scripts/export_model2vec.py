@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """
-Offline Model2Vec / Potion -> Coppermind CMVEC1 Exporter (Build-Time Only)
+Offline Model2Vec / Potion -> Coppermind CMVEC2 Exporter (Build-Time Only)
 
 Runtime Coppermind is 100% pure Go with zero Python or CGO dependencies.
 Use this offline helper to export an open-weights Model2Vec static model
-(e.g. minishlab/potion-base-8M) to a verified, int8-quantized CMVEC1 pack:
+(e.g. minishlab/potion-base-8M) to a verified, int8-quantized CMVEC2 pack:
 
     pip install model2vec
     python3 scripts/export_model2vec.py \
         --model minishlab/potion-base-8M \
         --out potion-base-8m.cmvec
 
-Install the resulting pack into Coppermind with mandatory SHA-256 verification:
+Install the resulting pack into Coppermind with mandatory SHA-512 verification:
 
     coppermind models pull potion-base-8m \
         --from-file potion-base-8m.cmvec \
-        --sha256 <printed-sha256>
+        --sha512 <printed-sha512>
     coppermind reindex-vectors
 """
 
@@ -26,9 +26,9 @@ import struct
 import sys
 
 MAGIC = b"CMVEC1\x00\x00"
-VERSION = 1
+VERSION = 2
 QUANT_INT8_SCALE = 1
-HEADER_SIZE = 64
+HEADER_SIZE = 96
 MAX_DIM = 1024
 MAX_VOCAB = 250000
 MAX_TOKEN_BYTES = 256
@@ -81,17 +81,17 @@ def export_model2vec(model_id: str, out_path: str, max_vocab: int) -> str:
         seen.add(norm_tok)
         count += 1
 
-    payload_digest = hashlib.sha256(payload).digest()
+    payload_digest = hashlib.sha512(payload).digest()
     header = bytearray(HEADER_SIZE)
     header[0:8] = MAGIC
     struct.pack_into("<I", header, 8, VERSION)
     struct.pack_into("<I", header, 12, dim)
     struct.pack_into("<I", header, 16, count)
     header[20] = QUANT_INT8_SCALE
-    header[24:56] = payload_digest
+    header[24:88] = payload_digest
 
     full_bytes = bytes(header) + bytes(payload)
-    file_sha256 = hashlib.sha256(full_bytes).hexdigest()
+    file_sha512 = hashlib.sha512(full_bytes).hexdigest()
 
     with open(out_path, "wb") as f:
         f.write(full_bytes)
@@ -100,12 +100,12 @@ def export_model2vec(model_id: str, out_path: str, max_vocab: int) -> str:
     print(f"  • Vocab:  {count} tokens")
     print(f"  • Dim:    {dim}")
     print(f"  • Size:   {len(full_bytes) / (1024 * 1024):.2f} MiB")
-    print(f"  • SHA256: {file_sha256}")
-    return file_sha256
+    print(f"  • SHA512: {file_sha512}")
+    return file_sha512
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Export Model2Vec/Potion model to Coppermind CMVEC1 format.")
+    parser = argparse.ArgumentParser(description="Export Model2Vec/Potion model to Coppermind CMVEC2 (SHA-512) format.")
     parser.add_argument("--model", default="minishlab/potion-base-8M", help="HuggingFace Model2Vec model ID or local path")
     parser.add_argument("--out", default="potion-base-8m.cmvec", help="Output .cmvec file path")
     parser.add_argument("--max-vocab", type=int, default=MAX_VOCAB, help="Maximum vocab size to export")

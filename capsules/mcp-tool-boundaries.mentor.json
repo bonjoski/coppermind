@@ -5,7 +5,7 @@
   "author": "bonjoski",
   "created_at": "2026-11-22T00:00:00Z",
   "authority_tier": "TIER_2_MENTOR_CAPSULE",
-  "merkle_root": "6388ce787490333c73a71c37405ff99d317032e63c70720d6d3ea017bfd65314",
+  "merkle_root": "c105753615cdf8e0da60c0ec3ba0eee0a2b5c362752f5c5fb9e215f1c09c59c4f86814999ef379ee9c4fd3cff8e8a7424fcc541d7d41e58ea427f545994f1423",
   "cards": [
     {
       "id": "mcp-01-deterministic-authz",

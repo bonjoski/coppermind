@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -349,7 +349,7 @@ func (e *DefaultHostEvaluator) SubmitConsolidation(ctx context.Context, mgr *bra
 			if !allowedCands[c.NodeA] && !allowedCands[c.NodeB] {
 				continue
 			}
-			sum := sha256.Sum256([]byte("contradicts:" + c.NodeA + ":" + c.NodeB))
+			sum := sha512.Sum512([]byte("contradicts:" + c.NodeA + ":" + c.NodeB))
 			edges = append(edges, graph.Edge{
 				ID:        "edge_" + hex.EncodeToString(sum[:8]),
 				SourceID:  c.NodeA,
@@ -374,7 +374,7 @@ func (e *DefaultHostEvaluator) signConsolidationToken(claims ConsolidationTokenC
 		return "", err
 	}
 	encoded := base64.RawURLEncoding.EncodeToString(payload)
-	mac := hmac.New(sha256.New, e.signingKey)
+	mac := hmac.New(sha512.New, e.signingKey)
 	mac.Write([]byte(consolidateTokenPrefix + "." + encoded))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return consolidateTokenPrefix + "." + encoded + "." + sig, nil
@@ -385,7 +385,7 @@ func (e *DefaultHostEvaluator) verifyAndRedeemConsolidationToken(token, projectN
 	if len(parts) != 3 || parts[0] != consolidateTokenPrefix {
 		return nil, ErrEvalTokenInvalid
 	}
-	mac := hmac.New(sha256.New, e.signingKey)
+	mac := hmac.New(sha512.New, e.signingKey)
 	mac.Write([]byte(parts[0] + "." + parts[1]))
 	expectedSig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if !hmac.Equal([]byte(parts[2]), []byte(expectedSig)) {

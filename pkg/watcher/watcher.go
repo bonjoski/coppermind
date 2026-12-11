@@ -2,7 +2,7 @@ package watcher
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,6 +17,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/authz"
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/graph"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/security"
 	"github.com/bonjoski/coppermind/pkg/storage"
@@ -196,11 +197,20 @@ func SyncVaultOnce(ctx context.Context, mgr *brain.Manager, rootDir string, opts
 			return nil
 		}
 
-		sum := sha256.Sum256(rawBytes)
+		sum := sha512.Sum512(rawBytes)
 		fileSHA := hex.EncodeToString(sum[:])
-		if prev, ok := existing[relSlash]; ok && prev.ContentSHA256 == fileSHA {
-			stats.SkippedUnchanged++
-			return nil
+		if prev, ok := existing[relSlash]; ok {
+			if prev.ContentSHA256 == fileSHA {
+				stats.SkippedUnchanged++
+				return nil
+			}
+			// Transparent v0.12.2 -> v0.13.0 cache upgrade for unchanged files previously hashed with SHA-256.
+			if _, match := pqc.VerifyDigestHex(rawBytes, prev.ContentSHA256, true); match {
+				prev.ContentSHA256 = fileSHA
+				_ = idxStore.UpsertIndexedFile(ctx, prev)
+				stats.SkippedUnchanged++
+				return nil
+			}
 		}
 
 		// File is new or modified: remove stale chunks first
@@ -480,7 +490,7 @@ func ExtractWikilinkEdges(nodeID, relPath, title, content string) []graph.Edge {
 			return
 		}
 		seen[entity] = struct{}{}
-		sum := sha256.Sum256([]byte(nodeID + ":" + string(graph.RelRelatedTo) + ":" + entity))
+		sum := sha512.Sum512([]byte(nodeID + ":" + string(graph.RelRelatedTo) + ":" + entity))
 		edges = append(edges, graph.Edge{
 			ID:           "edge_" + hex.EncodeToString(sum[:8]),
 			SourceID:     nodeID,

@@ -3,7 +3,7 @@ package brain
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -384,7 +384,7 @@ func (m *Manager) Remember(ctx context.Context, req RememberRequest) (*MemoryNod
 		lifecycleStatus = string(authz.StatusActive)
 	}
 
-	contentSum := sha256.Sum256([]byte(normalized))
+	contentSum := sha512.Sum512([]byte(normalized))
 	node := &MemoryNode{
 		ID:              id,
 		SessionID:       req.SessionID,

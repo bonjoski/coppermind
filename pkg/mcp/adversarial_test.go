@@ -3,8 +3,6 @@ package mcp
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -17,6 +15,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/embedding"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
 )
@@ -275,11 +274,12 @@ func TestMCP_IdeationReceiptSignedAndSchemaConformant(t *testing.T) {
 		t.Fatalf("failed seeding open high observation: %v", err)
 	}
 
-	// Start mock LOCKSMITH_SOCKET UDS server handling action: "sign_dsse"
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	// Start mock LOCKSMITH_SOCKET UDS server handling action: "sign_dsse" (ML-DSA-87)
+	priv, err := pqc.GenerateMLDSA87()
 	if err != nil {
 		t.Fatalf("keygen: %v", err)
 	}
+	pub := pqc.VerifyingKey{MLDSA87: priv.PublicKey()}
 	// Use short path under /tmp to stay well below macOS 104-byte Unix domain socket sun_path limit
 	sockDir, err := os.MkdirTemp("/tmp", "cm-ls-*")
 	if err != nil {
@@ -314,7 +314,11 @@ func TestMCP_IdeationReceiptSignedAndSchemaConformant(t *testing.T) {
 					_ = json.NewEncoder(c).Encode(map[string]string{"error": "invalid pae_b64"})
 					return
 				}
-				sig := ed25519.Sign(priv, paeBytes)
+				sig, sErr := pqc.SignMLDSA87(priv, paeBytes)
+				if sErr != nil {
+					_ = json.NewEncoder(c).Encode(map[string]string{"error": sErr.Error()})
+					return
+				}
 				_ = json.NewEncoder(c).Encode(map[string]string{
 					"keyid": fmt.Sprintf("spiffe://bonjoski.local/session/%s", req.SessionID),
 					"sig":   base64.StdEncoding.EncodeToString(sig),

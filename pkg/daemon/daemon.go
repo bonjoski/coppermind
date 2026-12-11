@@ -23,6 +23,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/mcp"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/queue"
 	"github.com/bonjoski/coppermind/pkg/worker"
 )
@@ -150,10 +151,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			if err != nil {
 				return fmt.Errorf("failed loading daemon TLS keypair: %w", err)
 			}
-			tlsCfg = &tls.Config{
-				MinVersion:   tls.VersionTLS13,
-				Certificates: []tls.Certificate{cert},
-			}
+			var clientPool *x509.CertPool
 			if hasClientCA {
 				caPEM, err := os.ReadFile(d.cfg.TLSClientCAFile)
 				if err != nil {
@@ -163,9 +161,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 				if !pool.AppendCertsFromPEM(caPEM) {
 					return fmt.Errorf("invalid mTLS client CA PEM")
 				}
-				tlsCfg.ClientCAs = pool
-				tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+				clientPool = pool
 			}
+			tlsCfg = pqc.CNSA2TLSConfig([]tls.Certificate{cert}, clientPool, pqc.IsCNSA2Strict())
 		}
 	}
 

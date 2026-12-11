@@ -65,11 +65,14 @@ func (s *SQLiteStore) DeleteIndexedChunks(ctx context.Context, chunkIDs []string
 	}
 	return s.RunWriteTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range chunkIDs {
+			var sessionID string
+			_ = tx.QueryRow("SELECT session_id FROM memory_nodes WHERE id = ?", id).Scan(&sessionID)
 			_, _ = tx.Exec("DELETE FROM memory_edges WHERE source_id = ? OR target_id = ?", id, id)
 			_, _ = tx.Exec("DELETE FROM memory_fts WHERE id = ?", id)
 			if _, err := tx.Exec("DELETE FROM memory_nodes WHERE id = ?", id); err != nil {
 				return err
 			}
+			s.reconcileAnchorAfterDeleteTx(tx, sessionID, id)
 		}
 		return nil
 	})
@@ -79,9 +82,12 @@ func (s *SQLiteStore) DeleteIndexedChunks(ctx context.Context, chunkIDs []string
 func (s *SQLiteStore) PruneIndexedFile(ctx context.Context, repoRoot, relPath string, chunkIDs []string) error {
 	return s.RunWriteTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range chunkIDs {
+			var sessionID string
+			_ = tx.QueryRow("SELECT session_id FROM memory_nodes WHERE id = ?", id).Scan(&sessionID)
 			_, _ = tx.Exec("DELETE FROM memory_edges WHERE source_id = ? OR target_id = ?", id, id)
 			_, _ = tx.Exec("DELETE FROM memory_fts WHERE id = ?", id)
 			_, _ = tx.Exec("DELETE FROM memory_nodes WHERE id = ?", id)
+			s.reconcileAnchorAfterDeleteTx(tx, sessionID, id)
 		}
 		_, err := tx.Exec("DELETE FROM indexed_files WHERE repo_root = ? AND rel_path = ?", repoRoot, relPath)
 		return err

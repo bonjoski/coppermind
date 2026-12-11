@@ -2,7 +2,7 @@ package lenses
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -91,7 +91,7 @@ func ComputeRepoRootSHA256(repoRoot string) string {
 	if len(canonical) >= 2 && canonical[1] == ':' && canonical[0] >= 'a' && canonical[0] <= 'z' {
 		canonical = strings.ToUpper(canonical[:1]) + canonical[1:]
 	}
-	sum := sha256.Sum256([]byte(canonical))
+	sum := sha512.Sum512([]byte(canonical))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -215,8 +215,8 @@ func (e *DefaultHostEvaluator) PrepareBatchWithOptions(ctx context.Context, mgr 
 	}
 	sysPrompt, userPrompt := BuildBatchEvaluationPromptWithRound(sortedConfigs, sanitizedCandidate, contextMemories, siblings, verifyFixes, roundNum)
 
-	// 4. Compute SHA-256 digest and mint batch HMAC eval_token (strict XOR: LensName="", Lenses=[...]).
-	digest := sha256.Sum256([]byte(sanitizedCandidate.Content))
+	// 4. Compute SHA-512 digest and mint batch HMAC eval_token (strict XOR: LensName="", Lenses=[...]).
+	digest := sha512.Sum512([]byte(sanitizedCandidate.Content))
 	targetSHA := hex.EncodeToString(digest[:])
 
 	now := e.now()
@@ -434,7 +434,7 @@ func computeCrossLensFingerprint(project, targetScope, targetSHA, entryPoint, ca
 		normCat,
 		tokens,
 	}, "\x00")
-	sum := sha256.Sum256([]byte(raw))
+	sum := sha512.Sum512([]byte(raw))
 	return hex.EncodeToString(sum[:])
 }
 

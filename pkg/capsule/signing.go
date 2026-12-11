@@ -2,7 +2,7 @@ package capsule
 
 import (
 	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
@@ -11,32 +11,36 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"github.com/bonjoski/coppermind/pkg/pqc"
 )
 
 const (
-	// DefaultPrivateKeyFilename is the canonical private key filename emitted by `capsule keygen`.
-	DefaultPrivateKeyFilename = "ed25519.key"
+	// DefaultPrivateKeyFilename is the canonical CNSA 2.0 ML-DSA-87 private key filename emitted by `capsule keygen`.
+	DefaultPrivateKeyFilename = "mldsa87.key"
 
-	// DefaultPublicKeyFilename is the canonical public key filename emitted by `capsule keygen`.
-	DefaultPublicKeyFilename = "ed25519.pub"
+	// DefaultPublicKeyFilename is the canonical CNSA 2.0 ML-DSA-87 public key filename emitted by `capsule keygen`.
+	DefaultPublicKeyFilename = "mldsa87.pub"
 
-	maxKeyFileBytes = 16 * 1024 // 16KB anti-DoS cap on key files
+	maxKeyFileBytes = 32 * 1024 // 32KB anti-DoS cap on key files (accommodates ML-DSA-87 PEM/hex)
 )
 
 var (
 	ErrKeySymlinkRejected = errors.New("capsule key security violation: symlink target refused fail-closed")
 	ErrKeyFileExists      = errors.New("capsule key already exists (pass --force to overwrite)")
-	ErrInvalidKeyFormat   = errors.New("invalid Ed25519 key format")
+	ErrInvalidKeyFormat   = errors.New("invalid ML-DSA-87 / capsule key format")
 )
 
-// KeypairFiles summarizes a newly generated local Ed25519 signing keypair.
+// KeypairFiles summarizes a newly generated local ML-DSA-87 signing keypair.
 type KeypairFiles struct {
+	Algorithm      string
 	PrivateKeyPath string
 	PublicKeyPath  string
 	PublicKeyHex   string
-	PublicKey      ed25519.PublicKey
-	PrivateKey     ed25519.PrivateKey
+	PublicKey      *mldsa.PublicKey
+	PrivateKey     *mldsa.PrivateKey
 }
 
 // SignedCapsuleResult reports the outcome of signing or packing a Mentor or Requirements capsule.
@@ -48,6 +52,7 @@ type SignedCapsuleResult struct {
 	MerkleRoot    string `json:"merkle_root"`
 	AuthorityTier string `json:"authority_tier"`
 	Provenance    string `json:"provenance"`
+	SignatureAlg  string `json:"signature_alg,omitempty"`
 	PublicKeyHex  string `json:"public_key,omitempty"`
 	OutputPath    string `json:"output_path"`
 	Format        string `json:"format"` // "capsule" | "json"
@@ -62,6 +67,7 @@ type VerifiedCapsuleResult struct {
 	MerkleRoot    string `json:"merkle_root"`
 	AuthorityTier string `json:"authority_tier"`
 	Provenance    string `json:"provenance"`
+	SignatureAlg  string `json:"signature_alg,omitempty"`
 }
 
 func checkNoSymlinkPath(path string) error {
@@ -78,10 +84,10 @@ func checkNoSymlinkPath(path string) error {
 	return nil
 }
 
-// GenerateEd25519Keypair generates a fresh Ed25519 signing keypair inside outDir.
-// Private key permissions are enforced atomically as 0600 via os.OpenFile(O_CREATE|O_WRONLY|O_EXCL, 0600).
+// GenerateMLDSA87Keypair generates a fresh FIPS 204 ML-DSA-87 signing keypair inside outDir.
+// Private key permissions are enforced atomically as 0600 via os.OpenRoot + O_CREATE|O_WRONLY|O_EXCL.
 // Symlinks on outDir or target key paths are always refused fail-closed. Existing keys are refused unless force is true.
-func GenerateEd25519Keypair(outDir string, force bool) (*KeypairFiles, error) {
+func GenerateMLDSA87Keypair(outDir string, force bool) (*KeypairFiles, error) {
 	dir := strings.TrimSpace(outDir)
 	if dir == "" {
 		return nil, fmt.Errorf("output directory is required")
@@ -97,207 +103,293 @@ func GenerateEd25519Keypair(outDir string, force bool) (*KeypairFiles, error) {
 			return nil, fmt.Errorf("output path %s exists and is not a directory", cleanDir)
 		}
 	} else if os.IsNotExist(err) {
-		if mkErr := os.MkdirAll(cleanDir, 0700); mkErr != nil {
+		if mkErr := os.MkdirAll(cleanDir, 0o700); mkErr != nil {
 			return nil, fmt.Errorf("failed creating key directory %s: %w", cleanDir, mkErr)
 		}
 	} else {
 		return nil, fmt.Errorf("failed inspecting output directory %s: %w", cleanDir, err)
 	}
 
+	root, err := os.OpenRoot(cleanDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed opening key directory root %s: %w", cleanDir, err)
+	}
+	defer root.Close()
+
 	privPath := filepath.Join(cleanDir, DefaultPrivateKeyFilename)
 	pubPath := filepath.Join(cleanDir, DefaultPublicKeyFilename)
 
-	for _, p := range []string{privPath, pubPath} {
-		fi, err := os.Lstat(p)
-		if err == nil {
+	for _, name := range []string{DefaultPrivateKeyFilename, DefaultPublicKeyFilename} {
+		fi, lErr := root.Lstat(name)
+		if lErr == nil {
 			if fi.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("%w: %s is a symlink", ErrKeySymlinkRejected, p)
+				return nil, fmt.Errorf("%w: %s is a symlink", ErrKeySymlinkRejected, filepath.Join(cleanDir, name))
 			}
 			if !fi.Mode().IsRegular() {
-				return nil, fmt.Errorf("refusing non-regular file target %s", p)
+				return nil, fmt.Errorf("refusing non-regular file target %s", filepath.Join(cleanDir, name))
 			}
 			if !force {
-				return nil, fmt.Errorf("%w: %s", ErrKeyFileExists, p)
+				return nil, fmt.Errorf("%w: %s", ErrKeyFileExists, filepath.Join(cleanDir, name))
 			}
-		} else if !os.IsNotExist(err) {
-			return nil, err
+		} else if !os.IsNotExist(lErr) {
+			return nil, lErr
 		}
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := pqc.GenerateMLDSA87()
 	if err != nil {
-		return nil, fmt.Errorf("failed generating Ed25519 keypair: %w", err)
+		return nil, fmt.Errorf("failed generating ML-DSA-87 keypair: %w", err)
 	}
+	pub := priv.PublicKey()
 
 	if force {
-		// Re-verify non-symlink immediately before removal.
-		for _, p := range []string{privPath, pubPath} {
-			if err := checkNoSymlinkPath(p); err != nil {
-				return nil, err
+		for _, name := range []string{DefaultPrivateKeyFilename, DefaultPublicKeyFilename} {
+			if fi, lErr := root.Lstat(name); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("%w: %s is a symlink", ErrKeySymlinkRejected, filepath.Join(cleanDir, name))
 			}
-			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-				return nil, fmt.Errorf("failed removing existing key %s: %w", p, err)
+			if err := root.Remove(name); err != nil && !os.IsNotExist(err) {
+				return nil, fmt.Errorf("failed removing existing key %s: %w", name, err)
 			}
 		}
 	}
 
-	privHex := hex.EncodeToString(priv) + "\n"
-	pubHex := hex.EncodeToString(pub) + "\n"
+	seed := priv.Bytes()
+	defer clear(seed)
+	privHex := []byte(hex.EncodeToString(seed) + "\n")
+	defer clear(privHex)
+	pubHexStr := hex.EncodeToString(pub.Bytes())
+	pubHex := []byte(pubHexStr + "\n")
 
-	// Create private key atomically with 0600 + O_EXCL so it is never world-readable and never follows a newly raced symlink.
-	if err := writeKeyFileExclusive(privPath, []byte(privHex), 0600); err != nil {
+	if err := writeKeyFileExclusiveRoot(root, DefaultPrivateKeyFilename, privHex, 0o600); err != nil {
 		return nil, fmt.Errorf("failed writing private key %s: %w", privPath, err)
 	}
-	if err := writeKeyFileExclusive(pubPath, []byte(pubHex), 0644); err != nil {
-		_ = os.Remove(privPath)
+	if err := writeKeyFileExclusiveRoot(root, DefaultPublicKeyFilename, pubHex, 0o644); err != nil {
+		_ = root.Remove(DefaultPrivateKeyFilename)
 		return nil, fmt.Errorf("failed writing public key %s: %w", pubPath, err)
 	}
 
 	return &KeypairFiles{
+		Algorithm:      pqc.AlgMLDSA87,
 		PrivateKeyPath: privPath,
 		PublicKeyPath:  pubPath,
-		PublicKeyHex:   strings.TrimSpace(pubHex),
+		PublicKeyHex:   pubHexStr,
 		PublicKey:      pub,
 		PrivateKey:     priv,
 	}, nil
 }
 
-func writeKeyFileExclusive(path string, data []byte, perm os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
+func writeKeyFileExclusiveRoot(root *os.Root, name string, data []byte, perm os.FileMode) error {
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = os.Remove(path)
+		_ = root.Remove(name)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		_ = os.Remove(path)
+		_ = root.Remove(name)
 		return err
 	}
 	return f.Close()
 }
 
-// LoadEd25519PrivateKey loads an Ed25519 private key from either a file path (hex 64-byte key,
-// hex 32-byte seed, or PKCS8 PEM) or a direct hex-encoded private key string.
-func LoadEd25519PrivateKey(spec string) (ed25519.PrivateKey, error) {
+// LoadMLDSA87PrivateKey loads an ML-DSA-87 private key from either a direct 64-char hex 32-byte seed
+// or a local file path containing hex seed or PKCS8 PEM. Enforces 0600 permissions and refuses symlinks.
+func LoadMLDSA87PrivateKey(spec string) (*mldsa.PrivateKey, error) {
 	trimmed := strings.TrimSpace(spec)
 	if trimmed == "" {
-		return nil, fmt.Errorf("%w: private key path or hex is required", ErrInvalidKeyFormat)
+		return nil, fmt.Errorf("%w: private key path or hex seed is required", ErrInvalidKeyFormat)
 	}
 
-	// Direct hex string support (64-byte private key = 128 hex chars, or 32-byte seed = 64 hex chars)
-	if key, ok := tryDecodeEd25519PrivateHex(trimmed); ok {
-		return key, nil
+	if key, ok, err := tryDecodeMLDSA87PrivateHex(trimmed); ok {
+		return key, err
 	}
 
 	if err := checkNoSymlinkPath(trimmed); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(trimmed)
+	cleanPath := filepath.Clean(trimmed)
+	root, err := os.OpenRoot(filepath.Dir(cleanPath))
+	if err != nil {
+		return nil, fmt.Errorf("%w: cannot open key directory for %q: %v", ErrInvalidKeyFormat, trimmed, err)
+	}
+	defer root.Close()
+
+	base := filepath.Base(cleanPath)
+	lfi, err := root.Lstat(base)
+	if err != nil {
+		return nil, fmt.Errorf("%w: cannot stat private key file %q: %v", ErrInvalidKeyFormat, trimmed, err)
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %s", ErrKeySymlinkRejected, trimmed)
+	}
+	if !lfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: private key path %q is not a regular file", ErrInvalidKeyFormat, trimmed)
+	}
+	if runtime.GOOS != "windows" && lfi.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("%w: private key file %q has insecure permissions %04o (expected 0600)", ErrInvalidKeyFormat, trimmed, lfi.Mode().Perm())
+	}
+
+	f, err := root.Open(base)
 	if err != nil {
 		return nil, fmt.Errorf("%w: cannot open private key file %q: %v", ErrInvalidKeyFormat, trimmed, err)
 	}
 	defer f.Close()
 
+	ffi, err := f.Stat()
+	if err != nil || !os.SameFile(lfi, ffi) || !ffi.Mode().IsRegular() || (runtime.GOOS != "windows" && ffi.Mode().Perm()&0o077 != 0) {
+		return nil, fmt.Errorf("%w: private key file identity or permissions changed during load", ErrInvalidKeyFormat)
+	}
+
 	raw, err := io.ReadAll(io.LimitReader(f, maxKeyFileBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: failed reading private key file: %v", ErrInvalidKeyFormat, err)
 	}
+	defer clear(raw)
 	if len(raw) > maxKeyFileBytes {
 		return nil, fmt.Errorf("%w: private key file exceeds %d bytes", ErrInvalidKeyFormat, maxKeyFileBytes)
 	}
 
 	content := strings.TrimSpace(string(raw))
-	if key, ok := tryDecodeEd25519PrivateHex(content); ok {
-		return key, nil
+	if key, ok, err := tryDecodeMLDSA87PrivateHex(content); ok {
+		return key, err
 	}
 
 	if block, _ := pem.Decode(raw); block != nil {
+		defer clear(block.Bytes)
 		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid PKCS8 PEM private key: %v", ErrInvalidKeyFormat, err)
 		}
-		edKey, ok := parsed.(ed25519.PrivateKey)
+		mlKey, ok := parsed.(*mldsa.PrivateKey)
 		if !ok {
-			return nil, fmt.Errorf("%w: PEM private key is not Ed25519", ErrInvalidKeyFormat)
+			return nil, fmt.Errorf("%w: PEM private key is not ML-DSA-87", ErrInvalidKeyFormat)
 		}
-		return edKey, nil
+		if mlKey.PublicKey().Parameters() != mldsa.MLDSA87() {
+			return nil, fmt.Errorf("%w: PEM ML-DSA key parameter set is not ML-DSA-87", ErrInvalidKeyFormat)
+		}
+		return mlKey, nil
 	}
 
-	return nil, fmt.Errorf("%w: expected 64-byte hex Ed25519 private key or PKCS8 PEM", ErrInvalidKeyFormat)
+	return nil, fmt.Errorf("%w: expected 32-byte hex ML-DSA-87 seed or PKCS8 PEM", ErrInvalidKeyFormat)
 }
 
-func tryDecodeEd25519PrivateHex(s string) (ed25519.PrivateKey, bool) {
-	if len(s) != ed25519.PrivateKeySize*2 && len(s) != ed25519.SeedSize*2 {
-		return nil, false
+func tryDecodeMLDSA87PrivateHex(s string) (*mldsa.PrivateKey, bool, error) {
+	if len(s) != pqc.MLDSA87SeedSize*2 {
+		return nil, false, nil
 	}
 	b, err := hex.DecodeString(s)
-	if err != nil {
-		return nil, false
+	if err != nil || len(b) != pqc.MLDSA87SeedSize {
+		return nil, false, nil
 	}
-	if len(b) == ed25519.PrivateKeySize {
-		return ed25519.PrivateKey(b), true
-	}
-	if len(b) == ed25519.SeedSize {
-		return ed25519.NewKeyFromSeed(b), true
-	}
-	return nil, false
+	defer clear(b)
+	priv, err := pqc.NewMLDSA87PrivateKeyFromSeed(b)
+	return priv, true, err
 }
 
-// LoadEd25519PublicKey loads an Ed25519 public key from either a raw 64-char hex string
-// or a local file path containing hex or PKIX PEM.
-func LoadEd25519PublicKey(spec string) (ed25519.PublicKey, error) {
+// LoadVerifyingPublicKey loads an ML-DSA-87 (2,592-byte) or legacy Ed25519 (32-byte)
+// public key from either a raw hex string or a local file path containing hex or PKIX PEM.
+func LoadVerifyingPublicKey(spec string) (pqc.VerifyingKey, error) {
 	trimmed := strings.TrimSpace(spec)
 	if trimmed == "" {
-		return nil, fmt.Errorf("%w: public key path or hex is required", ErrInvalidKeyFormat)
+		return pqc.VerifyingKey{}, fmt.Errorf("%w: public key path or hex is required", ErrInvalidKeyFormat)
 	}
 
-	if len(trimmed) == ed25519.PublicKeySize*2 {
-		if b, err := hex.DecodeString(trimmed); err == nil && len(b) == ed25519.PublicKeySize {
-			return ed25519.PublicKey(b), nil
-		}
+	if vk, ok, err := tryDecodeVerifyingPublicHex(trimmed); ok {
+		return vk, err
 	}
 
 	if err := checkNoSymlinkPath(trimmed); err != nil {
-		return nil, err
+		return pqc.VerifyingKey{}, err
 	}
-	f, err := os.Open(trimmed)
+	cleanPath := filepath.Clean(trimmed)
+	root, err := os.OpenRoot(filepath.Dir(cleanPath))
 	if err != nil {
-		return nil, fmt.Errorf("%w: cannot open public key file %q: %v", ErrInvalidKeyFormat, trimmed, err)
+		return pqc.VerifyingKey{}, fmt.Errorf("%w: cannot open public key directory for %q: %v", ErrInvalidKeyFormat, trimmed, err)
+	}
+	defer root.Close()
+
+	base := filepath.Base(cleanPath)
+	lfi, err := root.Lstat(base)
+	if err != nil {
+		return pqc.VerifyingKey{}, fmt.Errorf("%w: cannot open public key file %q: %v", ErrInvalidKeyFormat, trimmed, err)
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return pqc.VerifyingKey{}, fmt.Errorf("%w: %s", ErrKeySymlinkRejected, trimmed)
+	}
+	if !lfi.Mode().IsRegular() {
+		return pqc.VerifyingKey{}, fmt.Errorf("%w: public key path %q is not a regular file", ErrInvalidKeyFormat, trimmed)
+	}
+
+	f, err := root.Open(base)
+	if err != nil {
+		return pqc.VerifyingKey{}, fmt.Errorf("%w: cannot open public key file %q: %v", ErrInvalidKeyFormat, trimmed, err)
 	}
 	defer f.Close()
 
+	ffi, err := f.Stat()
+	if err != nil || !os.SameFile(lfi, ffi) || !ffi.Mode().IsRegular() {
+		return pqc.VerifyingKey{}, fmt.Errorf("%w: public key file identity changed during load", ErrInvalidKeyFormat)
+	}
+
 	raw, err := io.ReadAll(io.LimitReader(f, maxKeyFileBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("%w: failed reading public key file: %v", ErrInvalidKeyFormat, err)
+		return pqc.VerifyingKey{}, fmt.Errorf("%w: failed reading public key file: %v", ErrInvalidKeyFormat, err)
 	}
 	if len(raw) > maxKeyFileBytes {
-		return nil, fmt.Errorf("%w: public key file exceeds %d bytes", ErrInvalidKeyFormat, maxKeyFileBytes)
+		return pqc.VerifyingKey{}, fmt.Errorf("%w: public key file exceeds %d bytes", ErrInvalidKeyFormat, maxKeyFileBytes)
 	}
 
 	content := strings.TrimSpace(string(raw))
-	if len(content) == ed25519.PublicKeySize*2 {
-		if b, err := hex.DecodeString(content); err == nil && len(b) == ed25519.PublicKeySize {
-			return ed25519.PublicKey(b), nil
-		}
+	if vk, ok, err := tryDecodeVerifyingPublicHex(content); ok {
+		return vk, err
 	}
 
 	if block, _ := pem.Decode(raw); block != nil {
 		parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
 		if err != nil {
-			return nil, fmt.Errorf("%w: invalid PKIX PEM public key: %v", ErrInvalidKeyFormat, err)
+			return pqc.VerifyingKey{}, fmt.Errorf("%w: invalid PKIX PEM public key: %v", ErrInvalidKeyFormat, err)
 		}
-		edPub, ok := parsed.(ed25519.PublicKey)
-		if !ok {
-			return nil, fmt.Errorf("%w: PEM public key is not Ed25519", ErrInvalidKeyFormat)
+		switch k := parsed.(type) {
+		case *mldsa.PublicKey:
+			if k.Parameters() != mldsa.MLDSA87() {
+				return pqc.VerifyingKey{}, fmt.Errorf("%w: PEM ML-DSA public key is not ML-DSA-87", ErrInvalidKeyFormat)
+			}
+			return pqc.VerifyingKey{MLDSA87: k}, nil
+		case ed25519.PublicKey:
+			return pqc.VerifyingKey{Ed25519: k}, nil
+		default:
+			return pqc.VerifyingKey{}, fmt.Errorf("%w: PEM public key is neither ML-DSA-87 nor legacy Ed25519", ErrInvalidKeyFormat)
 		}
-		return edPub, nil
 	}
 
-	return nil, fmt.Errorf("%w: expected 32-byte hex Ed25519 public key or PKIX PEM", ErrInvalidKeyFormat)
+	return pqc.VerifyingKey{}, fmt.Errorf("%w: expected ML-DSA-87 (2592-byte hex/PEM) or legacy Ed25519 (32-byte hex/PEM) public key", ErrInvalidKeyFormat)
+}
+
+func tryDecodeVerifyingPublicHex(s string) (pqc.VerifyingKey, bool, error) {
+	switch len(s) {
+	case pqc.MLDSA87PublicKeySize * 2:
+		b, err := hex.DecodeString(s)
+		if err != nil || len(b) != pqc.MLDSA87PublicKeySize {
+			return pqc.VerifyingKey{}, false, nil
+		}
+		pub, pErr := pqc.ParseMLDSA87PublicKey(b)
+		if pErr != nil {
+			return pqc.VerifyingKey{}, true, fmt.Errorf("%w: %v", ErrInvalidKeyFormat, pErr)
+		}
+		return pqc.VerifyingKey{MLDSA87: pub}, true, nil
+	case ed25519.PublicKeySize * 2:
+		b, err := hex.DecodeString(s)
+		if err != nil || len(b) != ed25519.PublicKeySize {
+			return pqc.VerifyingKey{}, false, nil
+		}
+		return pqc.VerifyingKey{Ed25519: ed25519.PublicKey(b)}, true, nil
+	default:
+		return pqc.VerifyingKey{}, false, nil
+	}
 }
 
 func defaultSignedOutputPath(inPath string) string {
@@ -314,15 +406,15 @@ func defaultSignedOutputPath(inPath string) string {
 	}
 }
 
-// SignCapsuleFile validates (cognitive firewall + secret quarantine), computes canonical Merkle root,
-// signs with the supplied Ed25519 private key, and emits either a `.capsule` (tar.gz) archive or
+// SignCapsuleFile validates (cognitive firewall + secret quarantine), computes canonical SHA-512 Merkle root,
+// signs with the supplied ML-DSA-87 private key, and emits either a `.capsule` (tar.gz) archive or
 // signed `.json` manifest (if outPath ends with `.json`). Supports both Mentor (bonjoski-mentor-v1)
 // and Requirements (bonjoski-requirements-v1) manifests.
 func SignCapsuleFile(inPath, keySpec, outPath string) (*SignedCapsuleResult, error) {
 	if strings.TrimSpace(inPath) == "" {
 		return nil, fmt.Errorf("input manifest path is required")
 	}
-	privKey, err := LoadEd25519PrivateKey(keySpec)
+	privKey, err := LoadMLDSA87PrivateKey(keySpec)
 	if err != nil {
 		return nil, err
 	}
@@ -362,6 +454,7 @@ func SignCapsuleFile(inPath, keySpec, outPath string) (*SignedCapsuleResult, err
 			MerkleRoot:    m.MerkleRoot,
 			AuthorityTier: m.AuthorityTier,
 			Provenance:    ProvenanceVerifiedSigned,
+			SignatureAlg:  m.SignatureAlg,
 			PublicKeyHex:  m.PublicKey,
 			OutputPath:    outPath,
 			Format:        format,
@@ -389,6 +482,7 @@ func SignCapsuleFile(inPath, keySpec, outPath string) (*SignedCapsuleResult, err
 		MerkleRoot:    m.MerkleRoot,
 		AuthorityTier: m.AuthorityTier,
 		Provenance:    ProvenanceVerifiedSigned,
+		SignatureAlg:  m.SignatureAlg,
 		PublicKeyHex:  m.PublicKey,
 		OutputPath:    outPath,
 		Format:        format,
@@ -396,8 +490,8 @@ func SignCapsuleFile(inPath, keySpec, outPath string) (*SignedCapsuleResult, err
 }
 
 // PackCapsuleFile packages a Mentor or Requirements manifest into a verifiable `.capsule` (tar.gz) archive.
-// If keySpec is provided, the manifest is freshly signed with Ed25519. If keySpec is omitted, an existing
-// valid Ed25519 signature is verified and preserved (or unsigned packing requires allowUnsigned=true).
+// If keySpec is provided, the manifest is freshly signed with ML-DSA-87. If keySpec is omitted, an existing
+// valid signature is verified and preserved (or unsigned packing requires allowUnsigned=true).
 func PackCapsuleFile(inPath, keySpec, outPath string, allowUnsigned bool) (*SignedCapsuleResult, error) {
 	if strings.TrimSpace(inPath) == "" {
 		return nil, fmt.Errorf("input manifest path is required")
@@ -436,6 +530,7 @@ func PackCapsuleFile(inPath, keySpec, outPath string, allowUnsigned bool) (*Sign
 			MerkleRoot:    m.MerkleRoot,
 			AuthorityTier: m.AuthorityTier,
 			Provenance:    prov,
+			SignatureAlg:  m.SignatureAlg,
 			PublicKeyHex:  m.PublicKey,
 			OutputPath:    outPath,
 			Format:        "capsule",
@@ -464,6 +559,7 @@ func PackCapsuleFile(inPath, keySpec, outPath string, allowUnsigned bool) (*Sign
 		MerkleRoot:    m.MerkleRoot,
 		AuthorityTier: m.AuthorityTier,
 		Provenance:    prov,
+		SignatureAlg:  m.SignatureAlg,
 		PublicKeyHex:  m.PublicKey,
 		OutputPath:    outPath,
 		Format:        "capsule",
@@ -471,7 +567,7 @@ func PackCapsuleFile(inPath, keySpec, outPath string, allowUnsigned bool) (*Sign
 }
 
 // VerifyCapsuleFile auto-detects Mentor or Requirements schema (in JSON or .capsule tar.gz form)
-// and runs the full Two-Gate Import Quarantine (Merkle + Ed25519 + cognitive firewall + secret scan).
+// and runs the full Two-Gate Import Quarantine (Merkle + ML-DSA-87/dual-verify + cognitive firewall + secret scan).
 func VerifyCapsuleFile(path string, opts MentorImportOptions) (*VerifiedCapsuleResult, error) {
 	if DetectCapsuleSchema(path) == RequirementsSchemaVersion {
 		m, err := ReadRequirementsCapsuleFile(path)
@@ -490,6 +586,7 @@ func VerifyCapsuleFile(path string, opts MentorImportOptions) (*VerifiedCapsuleR
 			MerkleRoot:    m.MerkleRoot,
 			AuthorityTier: TierMentorCapsule,
 			Provenance:    prov,
+			SignatureAlg:  m.SignatureAlg,
 		}, nil
 	}
 
@@ -509,5 +606,6 @@ func VerifyCapsuleFile(path string, opts MentorImportOptions) (*VerifiedCapsuleR
 		MerkleRoot:    m.MerkleRoot,
 		AuthorityTier: TierMentorCapsule,
 		Provenance:    prov,
+		SignatureAlg:  m.SignatureAlg,
 	}, nil
 }

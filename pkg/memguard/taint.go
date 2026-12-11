@@ -5,7 +5,7 @@ package memguard
 
 import (
 	"bytes"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -194,7 +194,7 @@ type TaintRecord struct {
 	ID          string      `json:"id"`
 	Source      TaintSource `json:"source"`
 	Path        string      `json:"path"`
-	Fingerprint [32]byte    `json:"fingerprint"`
+	Fingerprint [64]byte    `json:"fingerprint"`
 	Shingles    [][]byte    `json:"shingles"`
 	CreatedAt   time.Time   `json:"created_at"`
 }
@@ -264,7 +264,7 @@ func (l *TaintLedger) RegisterTaint(sessionID string, source TaintSource, path s
 	if strings.TrimSpace(sessionID) == "" {
 		return nil, errors.New("sessionID cannot be empty")
 	}
-	fp := sha256.Sum256(data)
+	fp := sha512.Sum512(data)
 	shingles := extractShingles(data, ShingleSize)
 	rec := &TaintRecord{
 		ID:          hex.EncodeToString(fp[:8]),

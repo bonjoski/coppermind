@@ -3,8 +3,6 @@ package mcp
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -16,6 +14,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/lenses"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 )
 
 func invokeRPC(t *testing.T, srv *Server, outBuf *bytes.Buffer, reqJSON string) JSONRPCMessage {
@@ -185,11 +184,12 @@ func TestMCP_LensPrepareAndSubmitRoundTripWithBLPRReceipt(t *testing.T) {
 		t.Fatalf("expected coppermind_lens_prepare and coppermind_lens_submit in tools/list, got: %+v", seenTools)
 	}
 
-	// Start mock LOCKSMITH_SOCKET UDS signer to verify BLPR-v1 receipt signing on submit
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	// Start mock LOCKSMITH_SOCKET UDS signer to verify BLPR receipt signing on submit (ML-DSA-87)
+	priv, err := pqc.GenerateMLDSA87()
 	if err != nil {
 		t.Fatalf("keygen: %v", err)
 	}
+	pub := pqc.VerifyingKey{MLDSA87: priv.PublicKey()}
 	sockDir, err := os.MkdirTemp("/tmp", "cm-lens-ls-*")
 	if err != nil {
 		t.Fatalf("mkdirtemp sockDir: %v", err)
@@ -218,7 +218,10 @@ func TestMCP_LensPrepareAndSubmitRoundTripWithBLPRReceipt(t *testing.T) {
 				if dErr != nil {
 					return
 				}
-				sig := ed25519.Sign(priv, paeBytes)
+				sig, sErr := pqc.SignMLDSA87(priv, paeBytes)
+				if sErr != nil {
+					return
+				}
 				_ = json.NewEncoder(c).Encode(map[string]string{
 					"keyid": fmt.Sprintf("spiffe://bonjoski.local/session/%s", req.SessionID),
 					"sig":   base64.StdEncoding.EncodeToString(sig),

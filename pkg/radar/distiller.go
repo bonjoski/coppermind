@@ -1,7 +1,7 @@
 package radar
 
 import (
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"regexp"
@@ -39,7 +39,7 @@ func DistillItem(item RawItem, feed FeedConfig) (*RadarFact, error) {
 	}
 
 	// 4. Determine deterministic ID: SHA256(feed_id + ":" + external_id)
-	h := sha256.Sum256([]byte(fmt.Sprintf("%s:%s", feed.ID, item.ExternalID)))
+	h := sha512.Sum512([]byte(fmt.Sprintf("%s:%s", feed.ID, item.ExternalID)))
 	factID := fmt.Sprintf("rf_%s", hex.EncodeToString(h[:8]))
 
 	// 5. Categorize and infer technology

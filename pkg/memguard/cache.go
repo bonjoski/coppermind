@@ -1,16 +1,16 @@
 package memguard
 
 import (
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"sync"
 )
 
-// HashKey computes a collision-free length-prefixed SHA-256 over taint, privilege,
+// HashKey computes a collision-free length-prefixed SHA-512 over taint, privilege,
 // task intent, and content for sub-millisecond verdict caching.
 func HashKey(taint string, privilege string, intent string, content string) string {
-	h := sha256.New()
+	h := sha512.New()
 	writeLP := func(s string) {
 		fmt.Fprintf(h, "%d:%s|", len(s), s)
 	}

@@ -2,7 +2,7 @@ package lenses
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -87,7 +87,7 @@ func EnforcePoCGate(f *Finding) bool {
 func ComputeDedupHash(project, lensName, targetHash, summary string) string {
 	cleanSummary := strings.ToLower(strings.TrimSpace(summary))
 	raw := fmt.Sprintf("%s:%s:%s:%s", project, lensName, targetHash, cleanSummary)
-	h := sha256.Sum256([]byte(raw))
+	h := sha512.Sum512([]byte(raw))
 	return hex.EncodeToString(h[:])
 }
 

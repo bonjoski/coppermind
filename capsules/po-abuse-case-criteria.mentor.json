@@ -5,7 +5,7 @@
   "author": "bonjoski",
   "created_at": "2026-11-22T00:00:00Z",
   "authority_tier": "TIER_2_MENTOR_CAPSULE",
-  "merkle_root": "c327f274619f42a6a6335cabd9d07edfa4da9a7a9eeeea42fd1d4ce08eee8a57",
+  "merkle_root": "178be37a3f69a5cec3f7a1f189c6b480e302fc8f17880f41fcba5c362945fc3504c53a1cad62773a38c19e27a23cfa041e6a3248fe70e7e3d448f4c522c0fe32",
   "criteria": [
     {
       "id": "req-det-01-tenant-object-authz",

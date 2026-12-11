@@ -4,8 +4,6 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +12,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/embedding"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
 )
@@ -45,11 +44,12 @@ func TestCapsule_ExportAndImportWithSignature(t *testing.T) {
 	}
 	mgr.Close()
 
-	// Generate Ed25519 keypair
-	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	// Generate ML-DSA-87 keypair
+	privKey, err := pqc.GenerateMLDSA87()
 	if err != nil {
 		t.Fatalf("key generation error: %v", err)
 	}
+	pubKey := pqc.VerifyingKey{MLDSA87: privKey.PublicKey()}
 
 	capsulePath := filepath.Join(tmpDir, "test.capsule")
 	manifest, err := ExportCapsule(ctx, srcDB, capsulePath, privKey)
@@ -125,7 +125,7 @@ func TestADV_CapsulePathTraversalZipSlip(t *testing.T) {
 	_ = gw.Close()
 
 	targetDB := filepath.Join(tmpDir, "test.db")
-	_, err = ImportCapsule(ctx, maliciousCapsule, targetDB, nil)
+	_, err = ImportCapsule(ctx, maliciousCapsule, targetDB, pqc.VerifyingKey{})
 	if err == nil {
 		t.Fatalf("ADV Failure: Malicious Zip-Slip path traversal was NOT rejected!")
 	}
@@ -159,7 +159,7 @@ func TestADV_CapsuleTamperedChecksum(t *testing.T) {
 	_ = gw.Close()
 
 	targetDB := filepath.Join(tmpDir, "tampered_target.db")
-	_, err = ImportCapsule(ctx, tamperedCapsule, targetDB, nil)
+	_, err = ImportCapsule(ctx, tamperedCapsule, targetDB, pqc.VerifyingKey{})
 	if err == nil {
 		t.Fatalf("ADV Failure: Tampered capsule with invalid checksum was NOT rejected!")
 	}

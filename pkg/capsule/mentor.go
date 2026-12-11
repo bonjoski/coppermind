@@ -6,8 +6,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/bonjoski/coppermind/capsules"
 	"github.com/bonjoski/coppermind/pkg/embedding"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/security"
 	"golang.org/x/text/unicode/norm"
 )
@@ -63,7 +65,7 @@ var (
 	ErrMentorValidation      = errors.New("mentor capsule validation failed")
 	ErrMentorTierEscalation  = errors.New("mentor capsule authority escalation rejected")
 	ErrMentorMerkleMismatch  = errors.New("mentor capsule merkle root mismatch")
-	ErrMentorSignatureFailed = errors.New("mentor capsule Ed25519 signature verification failed")
+	ErrMentorSignatureFailed = errors.New("mentor capsule cryptographic signature verification failed")
 	ErrMentorUnsigned        = errors.New("mentor capsule is unsigned")
 	ErrMentorFirewallBlocked = errors.New("mentor capsule blocked by cognitive firewall")
 	ErrMentorSecretDetected  = errors.New("mentor capsule blocked by secret quarantine")
@@ -96,6 +98,7 @@ type MentorCapsuleManifest struct {
 	CreatedAt     time.Time    `json:"created_at"`
 	AuthorityTier string       `json:"authority_tier,omitempty"`
 	MerkleRoot    string       `json:"merkle_root"`
+	SignatureAlg  string       `json:"signature_alg,omitempty"`
 	Signature     string       `json:"signature,omitempty"`
 	PublicKey     string       `json:"public_key,omitempty"`
 	Cards         []MentorCard `json:"cards"`
@@ -103,8 +106,9 @@ type MentorCapsuleManifest struct {
 
 // MentorImportOptions configures verification and trust gating on capsule import.
 type MentorImportOptions struct {
-	RequiredPubKey ed25519.PublicKey
+	RequiredPubKey pqc.VerifyingKey
 	AllowUnsigned  bool
+	CNSA2Strict    bool
 }
 
 // ImportedMentorCapsule summarizes an imported mentor capsule stored in SQLite.
@@ -157,10 +161,10 @@ func MentorWriteGeneration() uint64 {
 	return mentorWriteGen.Load()
 }
 
-// ComputeMerkleRoot computes a deterministic SHA-256 binary Merkle root over cards sorted by ID.
+// ComputeMerkleRoot computes a deterministic SHA-512 binary Merkle root over cards sorted by ID.
 func ComputeMerkleRoot(cards []MentorCard) string {
 	if len(cards) == 0 {
-		sum := sha256.Sum256(nil)
+		sum := sha512.Sum512(nil)
 		return hex.EncodeToString(sum[:])
 	}
 
@@ -170,6 +174,57 @@ func ComputeMerkleRoot(cards []MentorCard) string {
 		return sorted[i].ID < sorted[j].ID
 	})
 
+	level := make([][64]byte, len(sorted))
+	for i, c := range sorted {
+		triggersCopy := make([]string, len(c.Triggers))
+		copy(triggersCopy, c.Triggers)
+		canon := canonicalMentorCard{
+			ID:              c.ID,
+			Domain:          c.Domain,
+			Triggers:        triggersCopy,
+			Title:           c.Title,
+			DeterministicEq: c.DeterministicEq,
+			SecureDefault:   c.SecureDefault,
+			WhyOneLiner:     c.WhyOneLiner,
+			CodeSnippet:     c.CodeSnippet,
+			KataRef:         c.KataRef,
+			CWEOrOWASP:      c.CWEOrOWASP,
+		}
+		raw, _ := json.Marshal(canon)
+		level[i] = sha512.Sum512(raw)
+	}
+
+	for len(level) > 1 {
+		nextLen := (len(level) + 1) / 2
+		next := make([][64]byte, nextLen)
+		for i := 0; i < len(level); i += 2 {
+			left := level[i]
+			right := left
+			if i+1 < len(level) {
+				right = level[i+1]
+			}
+			var combined [128]byte
+			copy(combined[:64], left[:])
+			copy(combined[64:], right[:])
+			next[i/2] = sha512.Sum512(combined[:])
+		}
+		level = next
+	}
+
+	return hex.EncodeToString(level[0][:])
+}
+
+func computeLegacySHA256MentorMerkleRoot(cards []MentorCard) string {
+	if len(cards) == 0 {
+		// cbom:ignore-non-crypto reason="read-only legacy SHA-256 mentor capsule verification during CNSA 2.0 transition"
+		sum := sha256.Sum256(nil)
+		return hex.EncodeToString(sum[:])
+	}
+	sorted := make([]MentorCard, len(cards))
+	copy(sorted, cards)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ID < sorted[j].ID
+	})
 	level := make([][32]byte, len(sorted))
 	for i, c := range sorted {
 		triggersCopy := make([]string, len(c.Triggers))
@@ -187,9 +242,9 @@ func ComputeMerkleRoot(cards []MentorCard) string {
 			CWEOrOWASP:      c.CWEOrOWASP,
 		}
 		raw, _ := json.Marshal(canon)
+		// cbom:ignore-non-crypto reason="read-only legacy SHA-256 mentor capsule verification during CNSA 2.0 transition"
 		level[i] = sha256.Sum256(raw)
 	}
-
 	for len(level) > 1 {
 		nextLen := (len(level) + 1) / 2
 		next := make([][32]byte, nextLen)
@@ -202,11 +257,11 @@ func ComputeMerkleRoot(cards []MentorCard) string {
 			var combined [64]byte
 			copy(combined[:32], left[:])
 			copy(combined[32:], right[:])
+			// cbom:ignore-non-crypto reason="read-only legacy SHA-256 mentor capsule verification during CNSA 2.0 transition"
 			next[i/2] = sha256.Sum256(combined[:])
 		}
 		level = next
 	}
-
 	return hex.EncodeToString(level[0][:])
 }
 
@@ -484,7 +539,7 @@ func ValidateMentorManifest(m *MentorCapsuleManifest) error {
 }
 
 // VerifyMentorManifest executes the full Two-Gate Import Quarantine:
-// Gate 1: Schema validation, epistemic tier lock, Merkle root verification, and Ed25519 signature check.
+// Gate 1: Schema validation, epistemic tier lock, Merkle root verification, and ML-DSA-87 / dual-verify signature check.
 // Gate 2: Cognitive firewall (NFKC + homoglyphs + OWASP LLM01) and secret quarantine on every card field.
 // Returns the assigned provenance tag (TRUST_SIGNED_CAPSULE or TAINT_UNVERIFIED_DRAFT).
 func VerifyMentorManifest(m *MentorCapsuleManifest, opts MentorImportOptions) (string, error) {
@@ -492,20 +547,33 @@ func VerifyMentorManifest(m *MentorCapsuleManifest, opts MentorImportOptions) (s
 		return "", err
 	}
 
-	expectedRoot := ComputeMerkleRoot(m.Cards)
-	if strings.TrimSpace(m.MerkleRoot) == "" || !strings.EqualFold(strings.TrimSpace(m.MerkleRoot), expectedRoot) {
+	strict := opts.CNSA2Strict || pqc.IsCNSA2Strict()
+	gotRoot := strings.TrimSpace(m.MerkleRoot)
+	var expectedRoot string
+	switch len(gotRoot) {
+	case sha512.Size * 2:
+		expectedRoot = ComputeMerkleRoot(m.Cards)
+	case sha256.Size * 2:
+		if strict {
+			return "", fmt.Errorf("%w: legacy SHA-256 merkle_root rejected in CNSA 2.0 strict mode", ErrMentorMerkleMismatch)
+		}
+		expectedRoot = computeLegacySHA256MentorMerkleRoot(m.Cards)
+	default:
+		expectedRoot = ComputeMerkleRoot(m.Cards)
+	}
+	if gotRoot == "" || !strings.EqualFold(gotRoot, expectedRoot) {
 		return "", fmt.Errorf("%w: expected merkle_root %s, got %q. Remediation: re-compute and re-sign the capsule manifest from trusted source",
 			ErrMentorMerkleMismatch, expectedRoot, m.MerkleRoot)
 	}
 
 	hasSig := strings.TrimSpace(m.Signature) != ""
 	if !hasSig {
-		if len(opts.RequiredPubKey) == ed25519.PublicKeySize {
-			return "", fmt.Errorf("%w: capsule %q is unsigned, but a verified Ed25519 public key is required. Remediation: sign the capsule or omit --pubkey with --allow-unsigned for local drafts",
+		if !opts.RequiredPubKey.IsZero() {
+			return "", fmt.Errorf("%w: capsule %q is unsigned, but a verified public key is required. Remediation: sign the capsule or omit --pubkey with --allow-unsigned for local drafts",
 				ErrMentorUnsigned, m.Name)
 		}
 		if !opts.AllowUnsigned {
-			return "", fmt.Errorf("%w: capsule %q has no Ed25519 signature. Remediation: pass --allow-unsigned to import as %s, or verify a signed release",
+			return "", fmt.Errorf("%w: capsule %q has no cryptographic signature. Remediation: pass --allow-unsigned to import as %s, or verify a signed release",
 				ErrMentorUnsigned, m.Name, ProvenanceUnverifiedDraft)
 		}
 		m.AuthorityTier = TierMentorCapsule
@@ -513,35 +581,38 @@ func VerifyMentorManifest(m *MentorCapsuleManifest, opts MentorImportOptions) (s
 	}
 
 	sigBytes, err := hex.DecodeString(strings.TrimSpace(m.Signature))
-	if err != nil || len(sigBytes) != ed25519.SignatureSize {
-		return "", fmt.Errorf("%w: malformed hex Ed25519 signature. Remediation: re-sign capsule with a valid Ed25519 key", ErrMentorSignatureFailed)
+	if err != nil {
+		return "", fmt.Errorf("%w: malformed hex signature. Remediation: re-sign capsule with a valid ML-DSA-87 key", ErrMentorSignatureFailed)
 	}
 
-	var pubKey ed25519.PublicKey
-	if len(opts.RequiredPubKey) == ed25519.PublicKeySize {
-		pubKey = opts.RequiredPubKey
+	if !opts.RequiredPubKey.IsZero() {
+		if !opts.RequiredPubKey.Verify([]byte(expectedRoot), sigBytes, strict) {
+			return "", fmt.Errorf("%w: signature does not match merkle_root %s. Remediation: reject tampered archive and re-fetch from authoritative source",
+				ErrMentorSignatureFailed, expectedRoot)
+		}
+		m.SignatureAlg = opts.RequiredPubKey.Algorithm()
 	} else if strings.TrimSpace(m.PublicKey) != "" {
 		decodedPub, decErr := hex.DecodeString(strings.TrimSpace(m.PublicKey))
-		if decErr != nil || len(decodedPub) != ed25519.PublicKeySize {
+		if decErr != nil {
 			return "", fmt.Errorf("%w: malformed embedded public_key", ErrMentorSignatureFailed)
 		}
-		pubKey = ed25519.PublicKey(decodedPub)
+		alg, ok := pqc.VerifySignatureDual(decodedPub, []byte(expectedRoot), sigBytes, strict)
+		if !ok {
+			return "", fmt.Errorf("%w: cryptographic signature does not match merkle_root %s (or rejected by CNSA 2.0 strict mode)",
+				ErrMentorSignatureFailed, expectedRoot)
+		}
+		m.SignatureAlg = alg
 	} else {
 		return "", fmt.Errorf("%w: signature present without required or embedded public key. Remediation: supply --pubkey <hex>", ErrMentorSignatureFailed)
-	}
-
-	if !ed25519.Verify(pubKey, []byte(expectedRoot), sigBytes) {
-		return "", fmt.Errorf("%w: Ed25519 signature does not match merkle_root %s. Remediation: reject tampered archive and re-fetch from authoritative source",
-			ErrMentorSignatureFailed, expectedRoot)
 	}
 
 	m.AuthorityTier = TierMentorCapsule
 	return ProvenanceVerifiedSigned, nil
 }
 
-// SignMentorManifest validates, hard-locks TIER_2_MENTOR_CAPSULE, computes MerkleRoot,
-// and attaches a detached Ed25519 signature over MerkleRoot.
-func SignMentorManifest(m *MentorCapsuleManifest, privKey ed25519.PrivateKey) error {
+// SignMentorManifest validates, hard-locks TIER_2_MENTOR_CAPSULE, computes SHA-512 MerkleRoot,
+// and attaches a detached ML-DSA-87 signature over MerkleRoot.
+func SignMentorManifest(m *MentorCapsuleManifest, privKey *mldsa.PrivateKey) error {
 	if m == nil {
 		return fmt.Errorf("%w: manifest is nil", ErrMentorValidation)
 	}
@@ -558,13 +629,17 @@ func SignMentorManifest(m *MentorCapsuleManifest, privKey ed25519.PrivateKey) er
 	for i := range m.Cards {
 		m.Cards[i].AuthorityTier = ""
 	}
-	m.MerkleRoot = ComputeMerkleRoot(m.Cards)
-
-	if len(privKey) == ed25519.PrivateKeySize {
-		sig := ed25519.Sign(privKey, []byte(m.MerkleRoot))
+	if privKey != nil {
+		m.MerkleRoot = ComputeMerkleRoot(m.Cards)
+		sig, err := pqc.SignMLDSA87(privKey, []byte(m.MerkleRoot))
+		if err != nil {
+			return fmt.Errorf("%w: failed ML-DSA-87 signing: %v", ErrMentorSignatureFailed, err)
+		}
+		m.SignatureAlg = pqc.AlgMLDSA87
 		m.Signature = hex.EncodeToString(sig)
-		pub := privKey.Public().(ed25519.PublicKey)
-		m.PublicKey = hex.EncodeToString(pub)
+		m.PublicKey = hex.EncodeToString(privKey.PublicKey().Bytes())
+	} else if strings.TrimSpace(m.MerkleRoot) == "" {
+		m.MerkleRoot = ComputeMerkleRoot(m.Cards)
 	}
 	return nil
 }
@@ -721,7 +796,7 @@ func ReadMentorCapsuleFile(path string) (*MentorCapsuleManifest, error) {
 
 // ExportMentorCapsule validates, scans for leaked secrets/injections (fail-closed), optionally signs,
 // and writes a tar.gz `.capsule` archive containing `mentor_manifest.json`.
-func ExportMentorCapsule(m *MentorCapsuleManifest, outputPath string, privKey ed25519.PrivateKey) error {
+func ExportMentorCapsule(m *MentorCapsuleManifest, outputPath string, privKey *mldsa.PrivateKey) error {
 	if err := SignMentorManifest(m, privKey); err != nil {
 		return err
 	}
@@ -771,7 +846,7 @@ func ExportMentorCapsule(m *MentorCapsuleManifest, outputPath string, privKey ed
 
 // ExportMentorCapsuleJSON validates, scans for leaked secrets/injections (fail-closed), optionally signs,
 // and writes a canonical `.mentor.json` manifest file.
-func ExportMentorCapsuleJSON(m *MentorCapsuleManifest, outputPath string, privKey ed25519.PrivateKey) error {
+func ExportMentorCapsuleJSON(m *MentorCapsuleManifest, outputPath string, privKey *mldsa.PrivateKey) error {
 	if err := SignMentorManifest(m, privKey); err != nil {
 		return err
 	}

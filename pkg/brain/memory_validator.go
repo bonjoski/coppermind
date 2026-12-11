@@ -2,8 +2,7 @@ package brain
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/authz"
 	"github.com/bonjoski/coppermind/pkg/memguard"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/security"
 )
 
@@ -76,10 +76,10 @@ func (v *MemoryValidator) TaintLedger() *memguard.TaintLedger {
 	return v.ledger
 }
 
-// ComputeIntegrityDigest computes a canonical SHA-256 digest binding provenance taint and sanitized content.
+// ComputeIntegrityDigest computes a canonical SHA-512 digest binding provenance taint and sanitized content.
 func ComputeIntegrityDigest(effectiveTaint, cleanedContent string) string {
-	h := sha256.New()
-	h.Write([]byte("coppermind-memguard-v1:"))
+	h := sha512.New()
+	h.Write([]byte("coppermind-memguard-v2:"))
 	h.Write([]byte(effectiveTaint))
 	h.Write([]byte{0})
 	h.Write([]byte(cleanedContent))
@@ -146,7 +146,7 @@ func (v *MemoryValidator) Validate(_ context.Context, req *RememberRequest) (*Va
 		CleanedContent: req.Content,
 	}
 
-	// 1. Author Attribution Cryptographic Signature Check (if provided in metadata)
+	// 1. Author Attribution Cryptographic Signature Check (ML-DSA-87 default, legacy Ed25519 transition unless strict)
 	if req.Metadata != nil {
 		if sigHex, hasSig := req.Metadata["author_signature"]; hasSig && sigHex != "" {
 			pubHex, hasPub := req.Metadata["author_pubkey"]
@@ -154,19 +154,21 @@ func (v *MemoryValidator) Validate(_ context.Context, req *RememberRequest) (*Va
 				return nil, fmt.Errorf("%w: missing author_pubkey for signature verification", ErrInvalidAuthorSignature)
 			}
 			sigBytes, err := hex.DecodeString(sigHex)
-			if err != nil || len(sigBytes) != ed25519.SignatureSize {
+			if err != nil {
 				return nil, fmt.Errorf("%w: malformed signature bytes", ErrInvalidAuthorSignature)
 			}
 			pubBytes, err := hex.DecodeString(pubHex)
-			if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+			if err != nil {
 				return nil, fmt.Errorf("%w: malformed public key bytes", ErrInvalidAuthorSignature)
 			}
 			// Verify signature over payload: authorIdentity + ":" + content
 			msgPayload := []byte(req.AuthorIdentity + ":" + req.Content)
-			if !ed25519.Verify(pubBytes, msgPayload, sigBytes) {
-				return nil, fmt.Errorf("%w: ed25519 signature mismatch", ErrInvalidAuthorSignature)
+			alg, ok := pqc.VerifySignatureDual(pubBytes, msgPayload, sigBytes, pqc.IsCNSA2Strict())
+			if !ok {
+				return nil, fmt.Errorf("%w: cryptographic signature mismatch or rejected by CNSA 2.0 policy", ErrInvalidAuthorSignature)
 			}
 			verdict.SignatureVerified = true
+			verdict.Flags = append(verdict.Flags, "author_sig_alg:"+alg)
 		}
 	}
 

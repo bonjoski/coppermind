@@ -1,4 +1,4 @@
-# Coppermind (`bonjoski/coppermind` v0.12.2)
+# Coppermind (`bonjoski/coppermind` v0.13.0)
 
 > Local-first AI memory system giving coding agents persistent, searchable, tamper-evident memory across sessions—zero cloud dependencies.
 

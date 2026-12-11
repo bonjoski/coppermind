@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -19,6 +18,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/flightdeck"
 	"github.com/bonjoski/coppermind/pkg/hook"
 	"github.com/bonjoski/coppermind/pkg/lenses"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/storage"
 	"github.com/bonjoski/coppermind/pkg/watcher"
@@ -92,22 +92,27 @@ Actions:
 
 	case "pull":
 		fs := newFlagSet("models pull")
-		outPath := fs.String("out", embedding.DefaultStaticModelPath(), "Destination CMVEC1 pack path")
+		outPath := fs.String("out", embedding.DefaultStaticModelPath(), "Destination CMVEC2 pack path")
 		fromFile := fs.String("from-file", "", "Install from a verified local .cmvec file")
-		url := fs.String("url", "", "Remote HTTPS URL for a CMVEC1 pack (requires --sha256)")
-		shaPin := fs.String("sha256", "", "Expected SHA-256 hex digest pin")
-		parseFlagsOrExit(fs, args[1:], "Usage: coppermind models pull [--from-file <path> | --url <https> --sha256 <hex>] [alias]")
+		url := fs.String("url", "", "Remote HTTPS URL for a CMVEC2 pack (requires --sha512 or --sha256)")
+		sha512Pin := fs.String("sha512", "", "Expected SHA-512 hex digest pin (recommended CNSA 2.0)")
+		sha256Pin := fs.String("sha256", "", "Expected legacy SHA-256 hex digest pin (transition alias)")
+		parseFlagsOrExit(fs, args[1:], "Usage: coppermind models pull [--from-file <path> | --url <https> --sha512 <hex>] [alias]")
 
 		alias := "sovereign-dev-256"
 		if fs.NArg() > 0 {
 			alias = fs.Arg(0)
 		}
-
-		emb, sum, err := embedding.InstallStaticModel(context.Background(), alias, *outPath, *fromFile, *url, *shaPin)
-		if err != nil {
-			exitForError(err, "Provide --from-file or --url with a matching --sha256 digest.", false)
+		pin := strings.TrimSpace(*sha512Pin)
+		if pin == "" {
+			pin = strings.TrimSpace(*sha256Pin)
 		}
-		fmt.Printf("✓ Installed verified CMVEC1 static embedder %q\n  • Path:   %s\n  • Dim:    %d (vocab=%d)\n  • SHA256: %s\n  • Next:   coppermind reindex-vectors\n",
+
+		emb, sum, err := embedding.InstallStaticModel(context.Background(), alias, *outPath, *fromFile, *url, pin)
+		if err != nil {
+			exitForError(err, "Provide --from-file or --url with a matching --sha512 digest.", false)
+		}
+		fmt.Printf("✓ Installed verified CMVEC2 static embedder %q\n  • Path:   %s\n  • Dim:    %d (vocab=%d)\n  • SHA512: %s\n  • Next:   coppermind reindex-vectors\n",
 			emb.ModelName(), *outPath, emb.Dimension(), emb.VocabSize(), sum)
 
 	default:
@@ -565,8 +570,8 @@ func runCapsuleCartridgePack(args []string) {
 	scopeFlag := fs.String("scope", "", "Filter by hierarchical scope (e.g. platform/payments)")
 	scopeMode := fs.String("scope-mode", "subtree", "Scope matching mode for export (subtree|ancestors|exact|lineage|all)")
 	since := fs.String("since", "", "Filter created since (e.g. 30d or YYYY-MM-DD)")
-	keySpec := fs.String("key", "", "Optional Ed25519 private key file or hex for signing")
-	parseFlagsOrExit(fs, args, "Usage: coppermind capsule pack-memories [--out knowledge.capsule] [--scope <scope>] [--scope-mode subtree] [--key <ed25519.key>]\n\nExport selective portable .capsule v2 memory cartridge.")
+	keySpec := fs.String("key", "", "Optional ML-DSA-87 private key file (mldsa87.key) or 32-byte hex seed for signing")
+	parseFlagsOrExit(fs, args, "Usage: coppermind capsule pack-memories [--out knowledge.capsule] [--scope <scope>] [--scope-mode subtree] [--key <mldsa87.key>]\n\nExport selective portable .capsule v2 memory cartridge.")
 
 	mgr, _, err := initManager(*dataDir, *project)
 	if err != nil {
@@ -604,7 +609,7 @@ func runCapsuleCartridgePack(args []string) {
 		opts.Since = &t
 	}
 	if strings.TrimSpace(*keySpec) != "" {
-		priv, kErr := capsule.LoadEd25519PrivateKey(*keySpec)
+		priv, kErr := capsule.LoadMLDSA87PrivateKey(*keySpec)
 		if kErr != nil {
 			exitForError(kErr, "", false)
 		}
@@ -623,8 +628,9 @@ func runCapsuleCartridgeMerge(args []string) {
 	fs := newFlagSet("capsule merge")
 	dataDir := fs.String("data-dir", "", "Data directory")
 	project := fs.String("project", "", "Project vault")
-	pubKeySpec := fs.String("pubkey", "", "Ed25519 public key file or hex")
+	pubKeySpec := fs.String("pubkey", "", "ML-DSA-87 (mldsa87.pub) or legacy Ed25519 public key file or hex")
 	allowUnsigned := fs.Bool("allow-unsigned", false, "Allow merging an unsigned local cartridge (capped at TIER_2_MENTOR_CAPSULE / PROPOSED)")
+	cnsa2Strict := fs.Bool("cnsa2-strict", false, "Reject legacy Ed25519 signatures and SHA-256 Merkle roots fail-closed")
 	scopePrefix := fs.String("scope-prefix", "", "Optional hierarchical scope prefix to mount imported records beneath")
 	dryRun := fs.Bool("dry-run", false, "Verify and preview merge without writing to the vault")
 	yes := fs.Bool("yes", false, "Confirm non-interactive merge")
@@ -632,16 +638,16 @@ func runCapsuleCartridgeMerge(args []string) {
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
 	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind capsule merge [--pubkey <key>] [--allow-unsigned] [--dry-run] [--yes] [--json] <file.capsule>\n\nVerify and merge a portable .capsule v2 cartridge into the active vault.")
+	parseFlagsOrExit(fs, args, "Usage: coppermind capsule merge [--pubkey <key>] [--cnsa2-strict] [--allow-unsigned] [--dry-run] [--yes] [--json] <file.capsule>\n\nVerify and merge a portable .capsule v2 cartridge into the active vault.")
 
 	if fs.NArg() == 0 {
 		exitError(ExitUsage, "MISSING_ARGUMENT", "cartridge file path is required", "Run 'coppermind capsule merge --help' for usage.", *asJSON)
 	}
 	inPath := fs.Arg(0)
 
-	var pub ed25519.PublicKey
+	var pub pqc.VerifyingKey
 	if strings.TrimSpace(*pubKeySpec) != "" {
-		p, pErr := capsule.LoadEd25519PublicKey(*pubKeySpec)
+		p, pErr := capsule.LoadVerifyingPublicKey(*pubKeySpec)
 		if pErr != nil {
 			exitForError(pErr, "", *asJSON)
 		}
@@ -649,25 +655,26 @@ func runCapsuleCartridgeMerge(args []string) {
 	}
 
 	// Pre-flight inspection enforces signature & integrity fail-closed before confirmation or DB writes.
-	insp, err := capsule.InspectCartridge(inPath, pub)
+	insp, err := capsule.InspectCartridgeWithStrict(inPath, pub, *cnsa2Strict)
 	if err != nil {
 		exitForError(err, "", *asJSON)
 	}
 	if !*allowUnsigned && (!insp.Signed || !insp.SignatureValid) {
-		exitError(ExitPolicyBlocked, "UNSIGNED_CARTRIDGE", "cartridge is unsigned or failed signature verification (fail-closed)", "Pass --pubkey <ed25519.pub> for signed cartridges or --allow-unsigned for local drafts.", *asJSON)
+		exitError(ExitPolicyBlocked, "UNSIGNED_CARTRIDGE", "cartridge is unsigned or failed signature verification (fail-closed)", "Pass --pubkey <mldsa87.pub> for signed cartridges or --allow-unsigned for local drafts.", *asJSON)
 	}
 
 	if *dryRun {
 		if *asJSON {
 			printJSON(map[string]any{
-				"dry_run":      true,
-				"cartridge":    insp.Manifest.Name,
-				"record_count": insp.Manifest.RecordCount,
-				"edge_count":   insp.EdgeCount,
-				"signed":       insp.Signed,
-				"signature_ok": insp.SignatureValid,
-				"scope_prefix": *scopePrefix,
-				"merkle_valid": insp.MerkleValid,
+				"dry_run":       true,
+				"cartridge":     insp.Manifest.Name,
+				"record_count":  insp.Manifest.RecordCount,
+				"edge_count":    insp.EdgeCount,
+				"signed":        insp.Signed,
+				"signature_ok":  insp.SignatureValid,
+				"signature_alg": insp.SignatureAlg,
+				"scope_prefix":  *scopePrefix,
+				"merkle_valid":  insp.MerkleValid,
 			})
 			return
 		}
@@ -689,6 +696,7 @@ func runCapsuleCartridgeMerge(args []string) {
 	res, err := capsule.MergeCartridge(context.Background(), mgr, inPath, capsule.CartridgeMergeOptions{
 		RequiredPubKey: pub,
 		AllowUnsigned:  *allowUnsigned,
+		CNSA2Strict:    *cnsa2Strict,
 		ScopePrefix:    *scopePrefix,
 	})
 	if err != nil {
@@ -706,25 +714,26 @@ func runCapsuleCartridgeMerge(args []string) {
 
 func runCapsuleCartridgeInspect(args []string) {
 	fs := newFlagSet("capsule inspect")
-	pubKeySpec := fs.String("pubkey", "", "Optional Ed25519 public key file or hex to verify signature against")
+	pubKeySpec := fs.String("pubkey", "", "Optional ML-DSA-87 (mldsa87.pub) or legacy Ed25519 public key file or hex to verify signature against")
+	cnsa2Strict := fs.Bool("cnsa2-strict", false, "Reject legacy Ed25519 signatures and SHA-256 Merkle roots fail-closed")
 	asJSON := fs.Bool("json", false, "Emit inspection report as JSON")
-	parseFlagsOrExit(fs, args, "Usage: coppermind capsule inspect [--pubkey <ed25519.pub|hex>] [--json] <file.capsule>\n\nInspect metadata, Merkle root, and signature of a .capsule v2 cartridge.")
+	parseFlagsOrExit(fs, args, "Usage: coppermind capsule inspect [--pubkey <mldsa87.pub|hex>] [--cnsa2-strict] [--json] <file.capsule>\n\nInspect metadata, Merkle root, and signature of a .capsule v2 cartridge.")
 
 	if fs.NArg() == 0 {
 		exitError(ExitUsage, "MISSING_ARGUMENT", "cartridge file path is required", "Run 'coppermind capsule inspect --help' for usage.", *asJSON)
 	}
 	inPath := fs.Arg(0)
 
-	var pub ed25519.PublicKey
+	var pub pqc.VerifyingKey
 	if strings.TrimSpace(*pubKeySpec) != "" {
-		p, pErr := capsule.LoadEd25519PublicKey(*pubKeySpec)
+		p, pErr := capsule.LoadVerifyingPublicKey(*pubKeySpec)
 		if pErr != nil {
 			exitForError(pErr, "", *asJSON)
 		}
 		pub = p
 	}
 
-	res, err := capsule.InspectCartridge(inPath, pub)
+	res, err := capsule.InspectCartridgeWithStrict(inPath, pub, *cnsa2Strict)
 	if err != nil {
 		exitForError(err, "", *asJSON)
 	}

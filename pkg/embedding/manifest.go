@@ -3,6 +3,7 @@ package embedding
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/bonjoski/coppermind/pkg/pqc"
 )
 
 // ModelSpec defines a known static embedding pack supported by `coppermind models pull`.
@@ -113,6 +116,7 @@ func BuildSovereignDevPack(outPath string) (string, error) {
 		vec := make([]float32, dim)
 		// 1. Project shared semantic concept axes (first 128 dims, strong weight = 3.0)
 		for _, gIdx := range tokenGroups[tok] {
+			// cbom:ignore-non-crypto reason="non-cryptographic deterministic concept-axis projection preserving sovereign-dev-256 vector coordinates"
 			h := sha256.Sum256([]byte(fmt.Sprintf("concept-axis:%d", gIdx)))
 			for k := 0; k < 8; k++ {
 				slot := int(h[k*2]) % conceptAxes
@@ -207,9 +211,9 @@ func InstallStaticModel(ctx context.Context, alias, outPath, fromFile, remoteURL
 		if len(raw) > MaxCMVEC1FileBytes {
 			return nil, "", fmt.Errorf("%w: downloaded pack exceeds %d bytes", ErrInvalidCMVEC1, MaxCMVEC1FileBytes)
 		}
-		sum := sha256.Sum256(raw)
+		sum := sha512.Sum512(raw)
 		sumHex := hex.EncodeToString(sum[:])
-		if sumHex != strings.ToLower(strings.TrimSpace(expectedSHA256)) {
+		if _, ok := pqc.VerifyDigestHex(raw, expectedSHA256, !pqc.IsCNSA2Strict()); !ok {
 			return nil, "", fmt.Errorf("%w: expected %s, got %s", ErrCMVEC1ChecksumMismatch, expectedSHA256, sumHex)
 		}
 		tmp := cleanOut + ".tmp"

@@ -7,11 +7,11 @@ import (
 )
 
 func TestVersion_Format(t *testing.T) {
-	if Version != "0.12.2" {
-		t.Fatalf("expected Version 0.12.2, got %q", Version)
+	if Version != "0.13.0" {
+		t.Fatalf("expected Version 0.13.0, got %q", Version)
 	}
-	if SchemaVersion < 10 {
-		t.Fatalf("expected SchemaVersion >= 10, got %d", SchemaVersion)
+	if SchemaVersion < 11 {
+		t.Fatalf("expected SchemaVersion >= 11, got %d", SchemaVersion)
 	}
 	str := String()
 	if !strings.Contains(str, Version) {

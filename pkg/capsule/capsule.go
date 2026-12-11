@@ -4,8 +4,8 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
-	"crypto/sha256"
+	"crypto/mldsa"
+	"crypto/sha512"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +16,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/bonjoski/coppermind/pkg/pqc"
+	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
 )
 
 // MaxSnapshotDBBytes bounds snapshot SQLite DB extraction against gzip-bomb memory exhaustion (512 MiB).
@@ -24,9 +27,9 @@ const MaxSnapshotDBBytes = 512 * 1024 * 1024
 var (
 	// ErrUnsignedCapsule indicates a snapshot archive lacked a cryptographic signature and --allow-unsigned was not set.
 	ErrUnsignedCapsule = errors.New("security policy violation: snapshot capsule is unsigned (pass --allow-unsigned to override)")
-	// ErrSignatureInvalid indicates Ed25519 signature verification failed on a snapshot capsule.
+	// ErrSignatureInvalid indicates cryptographic signature verification failed on a snapshot capsule.
 	ErrSignatureInvalid = errors.New("security policy violation: cryptographic signature verification failed")
-	// ErrTamperedCapsule indicates SHA-256 integrity verification failed on a snapshot capsule.
+	// ErrTamperedCapsule indicates SHA-512/SHA-256 integrity verification failed on a snapshot capsule.
 	ErrTamperedCapsule = errors.New("capsule integrity failure: checksum mismatch")
 	// ErrPathTraversal indicates a Zip-Slip or illegal path entry inside a snapshot capsule archive.
 	ErrPathTraversal = errors.New("security policy violation: illegal path traversal attempt in capsule")
@@ -34,8 +37,9 @@ var (
 
 // ImportOptions configures fail-closed verification and dry-run behavior for snapshot restoration.
 type ImportOptions struct {
-	RequiredPubKey ed25519.PublicKey
+	RequiredPubKey pqc.VerifyingKey
 	AllowUnsigned  bool
+	CNSA2Strict    bool
 	DryRun         bool
 }
 
@@ -44,13 +48,14 @@ type Manifest struct {
 	Version      string    `json:"version"`
 	ExportedAt   time.Time `json:"exported_at"`
 	TotalRecords int       `json:"total_records"`
-	DBChecksum   string    `json:"db_checksum"` // SHA-256 hex
+	DBChecksum   string    `json:"db_checksum"` // SHA-512 hex (legacy SHA-256 accepted in non-strict transition)
+	SignatureAlg string    `json:"signature_alg,omitempty"`
 	Signature    string    `json:"signature,omitempty"`
 	PublicKey    string    `json:"public_key,omitempty"`
 }
 
-// ExportCapsule flushes the active SQLite database and packages it into a signed tar.gz capsule.
-func ExportCapsule(ctx context.Context, dbPath, outputPath string, privKey ed25519.PrivateKey) (*Manifest, error) {
+// ExportCapsule flushes the active SQLite database and packages it into an ML-DSA-87 signed tar.gz capsule.
+func ExportCapsule(ctx context.Context, dbPath, outputPath string, privKey *mldsa.PrivateKey) (*Manifest, error) {
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, fmt.Errorf("source database not found: %w", err)
 	}
@@ -87,12 +92,12 @@ func ExportCapsule(ctx context.Context, dbPath, outputPath string, privKey ed255
 		snapDB.Close()
 	}
 
-	// 2. Compute SHA-256 checksum of the snapshot database
+	// 2. Compute SHA-512 checksum of the snapshot database
 	snapshotData, err := os.ReadFile(snapshotPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read snapshot: %w", err)
 	}
-	checksumBytes := sha256.Sum256(snapshotData)
+	checksumBytes := sha512.Sum512(snapshotData)
 	checksumHex := hex.EncodeToString(checksumBytes[:])
 
 	manifest := &Manifest{
@@ -102,13 +107,16 @@ func ExportCapsule(ctx context.Context, dbPath, outputPath string, privKey ed255
 		DBChecksum:   checksumHex,
 	}
 
-	// Sign manifest if private key is supplied
-	if len(privKey) == ed25519.PrivateKeySize {
+	// Sign manifest with ML-DSA-87 if private key is supplied
+	if privKey != nil {
 		sigPayload := []byte(fmt.Sprintf("%s:%s:%d", manifest.Version, manifest.DBChecksum, manifest.TotalRecords))
-		sig := ed25519.Sign(privKey, sigPayload)
+		sig, sErr := pqc.SignMLDSA87(privKey, sigPayload)
+		if sErr != nil {
+			return nil, fmt.Errorf("failed signing snapshot manifest: %w", sErr)
+		}
+		manifest.SignatureAlg = pqc.AlgMLDSA87
 		manifest.Signature = hex.EncodeToString(sig)
-		pub := privKey.Public().(ed25519.PublicKey)
-		manifest.PublicKey = hex.EncodeToString(pub)
+		manifest.PublicKey = hex.EncodeToString(privKey.PublicKey().Bytes())
 	}
 
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
@@ -145,16 +153,16 @@ func ExportCapsule(ctx context.Context, dbPath, outputPath string, privKey ed255
 // ImportCapsule verifies and restores a brain capsule into targetDBPath with strict path traversal defenses.
 // For CLI fail-closed enforcement (rejecting unsigned archives unless --allow-unsigned is explicitly set),
 // use ImportCapsuleWithOptions.
-func ImportCapsule(ctx context.Context, capsulePath, targetDBPath string, requiredPubKey ed25519.PublicKey) (*Manifest, error) {
+func ImportCapsule(ctx context.Context, capsulePath, targetDBPath string, requiredPubKey pqc.VerifyingKey) (*Manifest, error) {
 	return ImportCapsuleWithOptions(ctx, capsulePath, targetDBPath, ImportOptions{
 		RequiredPubKey: requiredPubKey,
-		AllowUnsigned:  len(requiredPubKey) == 0,
+		AllowUnsigned:  requiredPubKey.IsZero(),
 	})
 }
 
-// ImportCapsuleWithOptions verifies path safety, SHA-256 checksum, and Ed25519 signatures fail-closed
+// ImportCapsuleWithOptions verifies path safety, SHA-512 checksum, and ML-DSA-87/dual signatures fail-closed
 // before restoring a SQLite vault snapshot archive (or returning manifest metadata in DryRun mode).
-func ImportCapsuleWithOptions(_ context.Context, capsulePath, targetDBPath string, opts ImportOptions) (*Manifest, error) {
+func ImportCapsuleWithOptions(ctx context.Context, capsulePath, targetDBPath string, opts ImportOptions) (*Manifest, error) {
 	inFile, err := os.Open(capsulePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open capsule file: %w", err)
@@ -216,15 +224,15 @@ func ImportCapsuleWithOptions(_ context.Context, capsulePath, targetDBPath strin
 		return nil, fmt.Errorf("invalid capsule: missing coppermind.db payload")
 	}
 
-	// 1. Verify SHA-256 Checksum
-	actualSum := sha256.Sum256(dbBytes)
-	actualHex := hex.EncodeToString(actualSum[:])
-	if actualHex != manifest.DBChecksum {
-		return nil, fmt.Errorf("%w (expected %s, got %s)", ErrTamperedCapsule, manifest.DBChecksum, actualHex)
+	strict := opts.CNSA2Strict || pqc.IsCNSA2Strict()
+
+	// 1. Verify Checksum (SHA-512 default; legacy SHA-256 accepted only during non-strict transition)
+	if _, ok := pqc.VerifyDigestHex(dbBytes, manifest.DBChecksum, !strict); !ok {
+		return nil, fmt.Errorf("%w (expected %s)", ErrTamperedCapsule, manifest.DBChecksum)
 	}
 
 	// 2. Verify Cryptographic Signature fail-closed unless AllowUnsigned is explicitly set
-	if len(opts.RequiredPubKey) == ed25519.PublicKeySize || !opts.AllowUnsigned {
+	if !opts.RequiredPubKey.IsZero() || !opts.AllowUnsigned {
 		if manifest.Signature == "" {
 			return nil, ErrUnsignedCapsule
 		}
@@ -232,20 +240,25 @@ func ImportCapsuleWithOptions(_ context.Context, capsulePath, targetDBPath strin
 		if err != nil {
 			return nil, fmt.Errorf("%w: corrupted signature format: %v", ErrSignatureInvalid, err)
 		}
-		verifyKey := opts.RequiredPubKey
-		if len(verifyKey) != ed25519.PublicKeySize {
+		sigPayload := []byte(fmt.Sprintf("%s:%s:%d", manifest.Version, manifest.DBChecksum, manifest.TotalRecords))
+		if !opts.RequiredPubKey.IsZero() {
+			if !opts.RequiredPubKey.Verify(sigPayload, sigBytes, strict) {
+				return nil, ErrSignatureInvalid
+			}
+			manifest.SignatureAlg = opts.RequiredPubKey.Algorithm()
+		} else {
 			if manifest.PublicKey == "" {
 				return nil, fmt.Errorf("%w: manifest missing public_key (pass --pubkey to pin trusted signer)", ErrSignatureInvalid)
 			}
 			pubBytes, pErr := hex.DecodeString(manifest.PublicKey)
-			if pErr != nil || len(pubBytes) != ed25519.PublicKeySize {
+			if pErr != nil {
 				return nil, fmt.Errorf("%w: invalid manifest public_key", ErrSignatureInvalid)
 			}
-			verifyKey = ed25519.PublicKey(pubBytes)
-		}
-		sigPayload := []byte(fmt.Sprintf("%s:%s:%d", manifest.Version, manifest.DBChecksum, manifest.TotalRecords))
-		if !ed25519.Verify(verifyKey, sigPayload, sigBytes) {
-			return nil, ErrSignatureInvalid
+			alg, ok := pqc.VerifySignatureDual(pubBytes, sigPayload, sigBytes, strict)
+			if !ok {
+				return nil, ErrSignatureInvalid
+			}
+			manifest.SignatureAlg = alg
 		}
 	}
 
@@ -284,6 +297,12 @@ func ImportCapsuleWithOptions(_ context.Context, capsulePath, targetDBPath strin
 	}
 	if err := tmpFile.Close(); err != nil {
 		return nil, fmt.Errorf("failed to close temp database: %w", err)
+	}
+
+	// Verify imported MERKLE_EPOCH_V3 anchors and re-seal them under targetDir's local ML-DSA-87 key
+	// so cross-machine and existing-directory restores keep single-key pinning intact for all sessions.
+	if err := sqlite.VerifyAndResealImportedMerkleEpochs(ctx, tmpTarget, targetDir); err != nil {
+		return nil, fmt.Errorf("failed verifying/resealing imported Merkle v3 anchors: %w", err)
 	}
 
 	// Remove any existing WAL / SHM files to prevent state collision

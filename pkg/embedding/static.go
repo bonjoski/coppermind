@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -13,17 +14,25 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/bonjoski/coppermind/pkg/pqc"
 )
 
 const (
 	// CMVEC1Magic identifies a Coppermind static neural embedding binary pack (Model2Vec/Potion-compatible).
 	CMVEC1Magic = "CMVEC1\x00\x00"
 
-	// CMVEC1Version is the current binary format version.
+	// CMVEC1Version is the legacy SHA-256 binary format version (read-only transition support).
 	CMVEC1Version uint32 = 1
 
-	// CMVEC1HeaderSize is the fixed header size in bytes.
+	// CMVEC2Version is the CNSA 2.0 SHA-512 binary format version.
+	CMVEC2Version uint32 = 2
+
+	// CMVEC1HeaderSize is the legacy v1 fixed header size in bytes (32-byte SHA-256 payload digest at [24:56]).
 	CMVEC1HeaderSize = 64
+
+	// CMVEC2HeaderSize is the v2 fixed header size in bytes (64-byte SHA-512 payload digest at [24:88]).
+	CMVEC2HeaderSize = 96
 
 	// CMVEC1QuantInt8Scale indicates per-token float32 scale + int8 quantized weights.
 	CMVEC1QuantInt8Scale uint8 = 1
@@ -247,15 +256,15 @@ func SaveCMVEC1(path string, dim int, tokens []string, vectors [][]float32) (str
 	}
 
 	payloadBytes := payload.Bytes()
-	payloadSum := sha256.Sum256(payloadBytes)
+	payloadSum := sha512.Sum512(payloadBytes)
 
-	header := make([]byte, CMVEC1HeaderSize)
+	header := make([]byte, CMVEC2HeaderSize)
 	copy(header[0:8], CMVEC1Magic)
-	binary.LittleEndian.PutUint32(header[8:12], CMVEC1Version)
+	binary.LittleEndian.PutUint32(header[8:12], CMVEC2Version)
 	binary.LittleEndian.PutUint32(header[12:16], uint32(dim))
 	binary.LittleEndian.PutUint32(header[16:20], uint32(len(tokens)))
 	header[20] = CMVEC1QuantInt8Scale
-	copy(header[24:56], payloadSum[:])
+	copy(header[24:88], payloadSum[:])
 
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -270,7 +279,7 @@ func SaveCMVEC1(path string, dim int, tokens []string, vectors [][]float32) (str
 	if err != nil {
 		return "", fmt.Errorf("failed creating temp model pack: %w", err)
 	}
-	fullHash := sha256.New()
+	fullHash := sha512.New()
 	mw := io.MultiWriter(f, fullHash)
 	if _, err := mw.Write(header); err != nil {
 		_ = f.Close()
@@ -334,20 +343,33 @@ func LoadStaticEmbedder(path string, expectedFileSHA256 string) (*StaticEmbedder
 		return nil, fmt.Errorf("%w: invalid byte length %d", ErrInvalidCMVEC1, len(raw))
 	}
 
-	fileSum := sha256.Sum256(raw)
+	fileSum := sha512.Sum512(raw)
 	fileSumHex := hex.EncodeToString(fileSum[:])
-	if trimmedExp := strings.ToLower(strings.TrimSpace(expectedFileSHA256)); trimmedExp != "" && fileSumHex != trimmedExp {
-		return nil, fmt.Errorf("%w: expected %s, got %s", ErrCMVEC1ChecksumMismatch, trimmedExp, fileSumHex)
+	if trimmedExp := strings.ToLower(strings.TrimSpace(expectedFileSHA256)); trimmedExp != "" {
+		if _, ok := pqc.VerifyDigestHex(raw, trimmedExp, !pqc.IsCNSA2Strict()); !ok {
+			return nil, fmt.Errorf("%w: expected %s, got %s", ErrCMVEC1ChecksumMismatch, trimmedExp, fileSumHex)
+		}
 	}
 
-	header := raw[:CMVEC1HeaderSize]
-	if string(header[0:8]) != CMVEC1Magic {
+	if string(raw[0:8]) != CMVEC1Magic {
 		return nil, fmt.Errorf("%w: bad magic header", ErrInvalidCMVEC1)
 	}
-	version := binary.LittleEndian.Uint32(header[8:12])
-	if version != CMVEC1Version {
+	version := binary.LittleEndian.Uint32(raw[8:12])
+	headerSize := CMVEC1HeaderSize
+	switch version {
+	case CMVEC2Version:
+		headerSize = CMVEC2HeaderSize
+		if len(raw) < CMVEC2HeaderSize {
+			return nil, fmt.Errorf("%w: truncated CMVEC2 header (%d bytes)", ErrInvalidCMVEC1, len(raw))
+		}
+	case CMVEC1Version:
+		if pqc.IsCNSA2Strict() {
+			return nil, fmt.Errorf("%w: legacy CMVEC1 SHA-256 pack rejected under %s=1", ErrCMVEC1ChecksumMismatch, pqc.CNSA2StrictEnv)
+		}
+	default:
 		return nil, fmt.Errorf("%w: unsupported version %d", ErrInvalidCMVEC1, version)
 	}
+	header := raw[:headerSize]
 	dim := binary.LittleEndian.Uint32(header[12:16])
 	vocabSize := binary.LittleEndian.Uint32(header[16:20])
 	quant := header[20]
@@ -362,7 +384,7 @@ func LoadStaticEmbedder(path string, expectedFileSHA256 string) (*StaticEmbedder
 		return nil, fmt.Errorf("%w: unsupported quantization mode %d", ErrInvalidCMVEC1, quant)
 	}
 
-	payload := raw[CMVEC1HeaderSize:]
+	payload := raw[headerSize:]
 	// Check minimum possible byte length before allocating to prevent OOM on crafted headers.
 	// Minimum per entry: 2 (tokLen) + 1 (tok) + 4 (scale) + dim (weights).
 	minEntryBytes := uint64(2 + 1 + 4 + dim)
@@ -370,9 +392,17 @@ func LoadStaticEmbedder(path string, expectedFileSHA256 string) (*StaticEmbedder
 		return nil, fmt.Errorf("%w: truncated payload for vocab_size=%d dim=%d", ErrInvalidCMVEC1, vocabSize, dim)
 	}
 
-	actualPayloadSum := sha256.Sum256(payload)
-	if !bytes.Equal(actualPayloadSum[:], header[24:56]) {
-		return nil, fmt.Errorf("%w: embedded payload digest mismatch", ErrCMVEC1ChecksumMismatch)
+	if version == CMVEC2Version {
+		actualPayloadSum := sha512.Sum512(payload)
+		if !bytes.Equal(actualPayloadSum[:], header[24:88]) {
+			return nil, fmt.Errorf("%w: embedded SHA-512 payload digest mismatch", ErrCMVEC1ChecksumMismatch)
+		}
+	} else {
+		// cbom:ignore-non-crypto reason="read-only legacy CMVEC1 SHA-256 model pack verification during CNSA 2.0 transition"
+		actualPayloadSum := sha256.Sum256(payload)
+		if !bytes.Equal(actualPayloadSum[:], header[24:56]) {
+			return nil, fmt.Errorf("%w: embedded payload digest mismatch", ErrCMVEC1ChecksumMismatch)
+		}
 	}
 
 	d := int(dim)

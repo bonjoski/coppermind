@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -343,8 +343,8 @@ func (e *DefaultHostEvaluator) PrepareWithOptions(ctx context.Context, mgr *brai
 	}
 	sysPrompt, userPrompt := BuildEvaluationPromptWithRound(lens, sanitizedCandidate, contextMemories, siblings, verifyFixes, roundNum)
 
-	// 5. Compute SHA-256 digest of candidate content and mint signed eval_token.
-	digest := sha256.Sum256([]byte(sanitizedCandidate.Content))
+	// 5. Compute SHA-512 digest of candidate content and mint signed eval_token.
+	digest := sha512.Sum512([]byte(sanitizedCandidate.Content))
 	targetSHA := hex.EncodeToString(digest[:])
 
 	now := e.now()
@@ -656,7 +656,7 @@ func (e *DefaultHostEvaluator) signToken(claims EvalTokenClaims) (string, error)
 	payloadB64 := base64.RawURLEncoding.EncodeToString(rawClaims)
 	signingInput := evalTokenVersion + "." + payloadB64
 
-	mac := hmac.New(sha256.New, e.signingKey)
+	mac := hmac.New(sha512.New, e.signingKey)
 	_, _ = mac.Write([]byte(signingInput))
 	sigB64 := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 
@@ -671,12 +671,12 @@ func (e *DefaultHostEvaluator) verifySignatureAndDecode(evalToken string) (*Eval
 	}
 
 	gotMAC, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil || len(gotMAC) != sha256.Size {
+	if err != nil || len(gotMAC) != sha512.Size {
 		return nil, ErrEvalTokenInvalid
 	}
 
 	signingInput := parts[0] + "." + parts[1]
-	mac := hmac.New(sha256.New, e.signingKey)
+	mac := hmac.New(sha512.New, e.signingKey)
 	_, _ = mac.Write([]byte(signingInput))
 	expectedMAC := mac.Sum(nil)
 

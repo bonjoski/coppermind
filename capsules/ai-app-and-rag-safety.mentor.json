@@ -5,7 +5,7 @@
   "author": "bonjoski",
   "created_at": "2026-11-22T00:00:00Z",
   "authority_tier": "TIER_2_MENTOR_CAPSULE",
-  "merkle_root": "6beed79f9c8cbd31cfa57e35b2b2e4d3f44d351f8875ecc3fd7eaeecf9532a4d",
+  "merkle_root": "37cf1731e3e5eaf0eb310db4651e986fbc27638ae6ea10579a6797bcaee97f1cdda0c187c449815bc97ed1980b7e174ba3734ec9954d7b45f884dab9993a3750",
   "cards": [
     {
       "id": "ai-rag-01-prompt-data-fence",

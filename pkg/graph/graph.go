@@ -2,7 +2,7 @@ package graph
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
@@ -114,7 +114,7 @@ func ExtractEdges(node *brain.MemoryNode) []Edge {
 			return
 		}
 		seen[key] = struct{}{}
-		sum := sha256.Sum256([]byte(node.ID + ":" + key))
+		sum := sha512.Sum512([]byte(node.ID + ":" + key))
 		edges = append(edges, Edge{
 			ID:           "edge_" + hex.EncodeToString(sum[:8]),
 			SourceID:     node.ID,

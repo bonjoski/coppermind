@@ -2,13 +2,12 @@ package capsule
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"path/filepath"
 	"testing"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/embedding"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
@@ -42,10 +41,11 @@ func TestScopedCartridgeExportAndPrefixMerge(t *testing.T) {
 		}
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := pqc.GenerateMLDSA87()
 	if err != nil {
 		t.Fatal(err)
 	}
+	pub := pqc.VerifyingKey{MLDSA87: priv.PublicKey()}
 
 	outPath := filepath.Join(dir, "payments.capsule")
 	manifest, err := ExportCartridge(ctx, srcStore, outPath, CartridgeExportOptions{

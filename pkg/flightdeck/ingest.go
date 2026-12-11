@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -243,7 +243,7 @@ func IngestTrace(ctx context.Context, mgr *brain.Manager, tracePath string, opts
 			res.PairsLinked++
 
 			if hasGraph {
-				sum := sha256.Sum256([]byte(fixID + ":" + string(graph.RelCausedBy) + ":" + deadID))
+				sum := sha512.Sum512([]byte(fixID + ":" + string(graph.RelCausedBy) + ":" + deadID))
 				_ = graphStore.StoreEdges(ctx, []graph.Edge{{
 					ID:        "edge_" + hex.EncodeToString(sum[:8]),
 					SourceID:  fixID,

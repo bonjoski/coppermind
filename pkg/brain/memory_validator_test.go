@@ -2,29 +2,32 @@ package brain_test
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/hex"
 	"strings"
 	"testing"
 
 	"github.com/bonjoski/coppermind/pkg/authz"
 	"github.com/bonjoski/coppermind/pkg/brain"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 )
 
 func TestMemoryValidator_AuthorSignatureAttribution(t *testing.T) {
 	ctx := context.Background()
 	validator := brain.NewMemoryValidator()
 
-	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	privKey, err := pqc.GenerateMLDSA87()
 	if err != nil {
-		t.Fatalf("failed to generate ed25519 key: %v", err)
+		t.Fatalf("failed to generate ML-DSA-87 key: %v", err)
 	}
+	pubKey := privKey.PublicKey().Bytes()
 
 	authorID := "agent-verifier-01"
 	content := "Validated security invariant: Landlock v5 requires AccessFSIoctlDev masking."
 	msgPayload := []byte(authorID + ":" + content)
-	signature := ed25519.Sign(privKey, msgPayload)
+	signature, err := pqc.SignMLDSA87(privKey, msgPayload)
+	if err != nil {
+		t.Fatalf("failed to sign payload with ML-DSA-87: %v", err)
+	}
 
 	// 1. Valid signature passes verification
 	reqValid := &brain.RememberRequest{

@@ -2,14 +2,15 @@ package mcp
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/gitscope"
 	"github.com/bonjoski/coppermind/pkg/lenses"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 )
 
 // BLPR-v1 DSSE / in-toto Statement v1 constants (RFC-2026-11-22-49).
@@ -118,9 +120,15 @@ func PAE(payloadType string, payload []byte) []byte {
 	return out
 }
 
-// VerifyEnvelope verifies a DSSEEnvelope against the supplied Ed25519 public key and decodes the BLPR-v1 statement.
-func VerifyEnvelope(env *DSSEEnvelope, pub ed25519.PublicKey) (*InTotoStatement, error) {
-	if env == nil || env.PayloadType != DSSEPayloadType || len(env.Signatures) == 0 {
+// VerifyEnvelope verifies a DSSEEnvelope against the supplied pinned verifying key
+// (ML-DSA-87 default, or legacy Ed25519 during non-strict transition) and decodes the BLPR statement.
+func VerifyEnvelope(env *DSSEEnvelope, pub pqc.VerifyingKey) (*InTotoStatement, error) {
+	return VerifyEnvelopeWithStrict(env, pub, false)
+}
+
+// VerifyEnvelopeWithStrict verifies a DSSEEnvelope against pub with optional CNSA 2.0 strict enforcement.
+func VerifyEnvelopeWithStrict(env *DSSEEnvelope, pub pqc.VerifyingKey, strict bool) (*InTotoStatement, error) {
+	if env == nil || env.PayloadType != DSSEPayloadType || len(env.Signatures) == 0 || pub.IsZero() {
 		return nil, errors.New("invalid or unsigned DSSE receipt envelope")
 	}
 	raw, err := base64.StdEncoding.DecodeString(env.Payload)
@@ -128,13 +136,14 @@ func VerifyEnvelope(env *DSSEEnvelope, pub ed25519.PublicKey) (*InTotoStatement,
 		return nil, fmt.Errorf("decode payload: %w", err)
 	}
 	pae := PAE(env.PayloadType, raw)
+	strictMode := strict || pqc.IsCNSA2Strict()
 	verified := false
 	for _, s := range env.Signatures {
 		sigBytes, err := base64.StdEncoding.DecodeString(s.Sig)
-		if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		if err != nil {
 			continue
 		}
-		if ed25519.Verify(pub, pae, sigBytes) {
+		if pub.Verify(pae, sigBytes, strictMode) {
 			verified = true
 			break
 		}
@@ -210,10 +219,17 @@ func EmitIdeationReceipt(ctx context.Context, in IdeationReceiptInput) (*Emitted
 	receiptID := generatePrefixedID("rcpt_")
 
 	// Hash the ideation query + lens + result count without leaking raw PII into the receipt.
-	subjHash := sha256.Sum256([]byte(fmt.Sprintf("coppermind:ideation:%s:%d:%s", lensName, in.ResultsCount, in.Query)))
+	// Emit dual sha512 (primary CNSA 2.0) + sha256 (external in-toto v1.0 interop).
+	subjInput := []byte(fmt.Sprintf("coppermind:ideation:%s:%d:%s", lensName, in.ResultsCount, in.Query))
+	subjHash512 := sha512.Sum512(subjInput)
+	// cbom:ignore-non-crypto reason="external in-toto/SLSA interop digest alongside sha512"
+	subjHash256 := sha256.Sum256(subjInput)
 	subject := ReceiptSubject{
-		Name:   fmt.Sprintf("coppermind:%s", lensName),
-		Digest: map[string]string{"sha256": hex.EncodeToString(subjHash[:])},
+		Name: fmt.Sprintf("coppermind:%s", lensName),
+		Digest: map[string]string{
+			"sha512": hex.EncodeToString(subjHash512[:]),
+			"sha256": hex.EncodeToString(subjHash256[:]),
+		},
 	}
 
 	verdict := VerdictAllow
@@ -382,7 +398,7 @@ func signDSSEViaLocksmith(ctx context.Context, sockPath, sessionID string, pae [
 	}
 
 	var resp locksmithSignDSSEResponse
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(conn, 128*1024)).Decode(&resp); err != nil {
 		return "", "", err
 	}
 	if resp.Error != "" {

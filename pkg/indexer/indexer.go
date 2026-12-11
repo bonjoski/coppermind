@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -16,6 +16,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/gitscope"
+	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/security"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
@@ -355,13 +356,25 @@ func IndexDirectory(ctx context.Context, mgr *brain.Manager, rootDir string, opt
 			continue
 		}
 
-		sum := sha256.Sum256(raw)
+		sum := sha512.Sum512(raw)
 		shaHex := hex.EncodeToString(sum[:])
 
 		prevRec, existed := existingManifest[cand.relPath]
-		if !opts.FullRebuild && existed && prevRec.ContentSHA256 == shaHex {
-			stats.FilesUnchanged++
-			continue
+		if !opts.FullRebuild && existed {
+			if prevRec.ContentSHA256 == shaHex {
+				stats.FilesUnchanged++
+				continue
+			}
+			// Transparent v0.12.2 -> v0.13.0 cache upgrade: recognize unchanged files indexed with legacy SHA-256
+			// and upgrade their manifest digest in place without re-embedding unchanged chunks.
+			if _, ok := pqc.VerifyDigestHex(raw, prevRec.ContentSHA256, true); ok {
+				if incStore != nil {
+					prevRec.ContentSHA256 = shaHex
+					_ = incStore.UpsertIndexedFile(ctx, prevRec)
+				}
+				stats.FilesUnchanged++
+				continue
+			}
 		}
 
 		// File is new or modified: remove stale chunks first before inserting fresh AST chunks
