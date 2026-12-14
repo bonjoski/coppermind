@@ -23,6 +23,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
+	"github.com/bonjoski/coppermind/pkg/version"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -189,13 +190,40 @@ func TestADV_CleanHomeStatusAndDoctorParity(t *testing.T) {
 		"COPPERMIND_PROFILE": "local",
 	}
 
+	// 1. Uninitialized status --json stays read-only (creates 0 DB files)
+	uninitRes := runCLI(t, bin, cwd, env, "", "status", "--json")
+	if uninitRes.exitCode != 0 || uninitRes.stderr != "" {
+		t.Fatalf("uninit status --json failed: exit=%d stderr=%q stdout=%q", uninitRes.exitCode, uninitRes.stderr, uninitRes.stdout)
+	}
+	var uninitObj struct {
+		DBPath      string `json:"db_path"`
+		WALMode     bool   `json:"wal_mode"`
+		JournalMode string `json:"journal_mode"`
+	}
+	if err := json.Unmarshal([]byte(uninitRes.stdout), &uninitObj); err != nil {
+		t.Fatalf("invalid uninit status --json output: %v\n%s", err, uninitRes.stdout)
+	}
+	if uninitObj.WALMode || uninitObj.JournalMode != "uninitialized" {
+		t.Errorf("expected wal_mode=false and journal_mode=uninitialized, got wal=%t journal=%q", uninitObj.WALMode, uninitObj.JournalMode)
+	}
+	if _, statErr := os.Lstat(uninitObj.DBPath); !os.IsNotExist(statErr) {
+		t.Errorf("read-only status created DB file %q", uninitObj.DBPath)
+	}
+
+	// 2. Default doctor --json on clean HOME exits 0 with INIT/FALLBACK badges, while --strict exits 10
+	doctorRes := runCLI(t, bin, cwd, env, "", "doctor", "--json")
+	if doctorRes.exitCode != 0 || doctorRes.stderr != "" {
+		t.Fatalf("doctor --json failed: exit=%d stderr=%q stdout=%q", doctorRes.exitCode, doctorRes.stderr, doctorRes.stdout)
+	}
+	strictRes := runCLI(t, bin, cwd, env, "", "doctor", "--json", "--strict")
+	if strictRes.exitCode != ExitPolicyBlocked {
+		t.Fatalf("doctor --json --strict on INIT/FALLBACK vault exited %d, want %d", strictRes.exitCode, ExitPolicyBlocked)
+	}
+
+	// 3. Read-only status --json after doctor matches db_path, wal_mode == true, schema_version == 11, db_bytes > 0
 	statusRes := runCLI(t, bin, cwd, env, "", "status", "--json")
 	if statusRes.exitCode != 0 || statusRes.stderr != "" {
 		t.Fatalf("status --json failed: exit=%d stderr=%q stdout=%q", statusRes.exitCode, statusRes.stderr, statusRes.stdout)
-	}
-	doctorRes := runCLI(t, bin, cwd, env, "", "doctor", "--json", "--strict")
-	if doctorRes.exitCode != 0 || doctorRes.stderr != "" {
-		t.Fatalf("doctor --json --strict failed: exit=%d stderr=%q stdout=%q", doctorRes.exitCode, doctorRes.stderr, doctorRes.stdout)
 	}
 
 	var statusObj struct {
@@ -204,6 +232,7 @@ func TestADV_CleanHomeStatusAndDoctorParity(t *testing.T) {
 		WALMode       bool   `json:"wal_mode"`
 		SchemaVersion int    `json:"schema_version"`
 		Profile       string `json:"profile"`
+		DBBytes       int64  `json:"db_bytes"`
 	}
 	if err := json.Unmarshal([]byte(statusRes.stdout), &statusObj); err != nil {
 		t.Fatalf("invalid status --json output: %v\n%s", err, statusRes.stdout)
@@ -223,17 +252,34 @@ func TestADV_CleanHomeStatusAndDoctorParity(t *testing.T) {
 	if !statusObj.WALMode || !doctorObj.WALMode {
 		t.Errorf("expected wal_mode == true in both status (%t) and doctor (%t)", statusObj.WALMode, doctorObj.WALMode)
 	}
+	if statusObj.DBBytes <= 0 {
+		t.Errorf("expected db_bytes > 0, got %d", statusObj.DBBytes)
+	}
 	if statusObj.SchemaVersion != sqlite.CurrentSchemaVersion || doctorObj.SchemaVersion != sqlite.CurrentSchemaVersion {
 		t.Errorf("expected schema_version=%d, got status=%d doctor=%d", sqlite.CurrentSchemaVersion, statusObj.SchemaVersion, doctorObj.SchemaVersion)
+	}
+	if !doctorObj.HasInit || !doctorObj.HasFallback {
+		t.Errorf("expected clean-HOME doctor HasInit=%t HasFallback=%t to both be true", doctorObj.HasInit, doctorObj.HasFallback)
+	}
+
+	briefStatus := runCLI(t, bin, cwd, env, "", "status", "--brief")
+	if briefStatus.exitCode != 0 || briefStatus.stderr != "" || !strings.Contains(briefStatus.stdout, "wal=true") {
+		t.Errorf("status --brief failed: exit=%d stdout=%q stderr=%q", briefStatus.exitCode, briefStatus.stdout, briefStatus.stderr)
 	}
 
 	// Assert zero false-green [PASS] on unconfigured LiteLLM & Locksmith and zero secret echoes
 	for _, p := range doctorObj.Pillars {
+		if strings.HasPrefix(p.Name, "4.") && p.Status != doctor.StatusFallback {
+			t.Errorf("expected local-hash fallback pillar to be FALLBACK, got %s: %s", p.Status, p.Message)
+		}
 		if strings.HasPrefix(p.Name, "8.") && p.Status == doctor.StatusPass {
 			t.Errorf("FALSE-GREEN: unconfigured LiteLLM reported PASS: %s", p.Message)
 		}
 		if strings.HasPrefix(p.Name, "9.") && p.Status == doctor.StatusPass {
 			t.Errorf("FALSE-GREEN: unconfigured/PATH-only Locksmith reported PASS: %s", p.Message)
+		}
+		if strings.HasPrefix(p.Name, "12.") && p.Status != doctor.StatusInit {
+			t.Errorf("expected empty Merkle vault pillar to be INIT, got %s: %s", p.Status, p.Message)
 		}
 		if strings.Contains(p.Message, "sk-proj-") || strings.Contains(p.Message, "BEGIN RSA PRIVATE KEY") {
 			t.Errorf("SECRET ECHO in doctor message: %s", p.Message)
@@ -247,6 +293,144 @@ func TestADV_CleanHomeStatusAndDoctorParity(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(humanDoc.stdout), "cluster services are offline") {
 		t.Errorf("local-mode doctor emitted misleading cluster-offline footer:\n%s", humanDoc.stdout)
+	}
+	if !strings.Contains(humanDoc.stdout, "[INIT]") || !strings.Contains(humanDoc.stdout, "[FALLBACK]") {
+		t.Errorf("expected human doctor output to surface [INIT] and [FALLBACK] badges:\n%s", humanDoc.stdout)
+	}
+
+	// Symlinked -wal sidecar must fail closed in status
+	walPath := statusObj.DBPath + "-wal"
+	_ = os.Remove(walPath)
+	decoyTarget := filepath.Join(t.TempDir(), "outside.wal")
+	_ = os.WriteFile(decoyTarget, []byte("evil"), 0600)
+	if err := os.Symlink(decoyTarget, walPath); err == nil {
+		symRes := runCLI(t, bin, cwd, env, "", "status", "--json")
+		if symRes.exitCode != ExitPolicyBlocked {
+			t.Errorf("symlinked -wal sidecar in status exited %d, want %d", symRes.exitCode, ExitPolicyBlocked)
+		}
+	}
+}
+
+// TestADV_SymlinkedScopeConfigFailsClosed verifies a symlinked .coppermind.yaml is refused.
+func TestADV_SymlinkedScopeConfigFailsClosed(t *testing.T) {
+	bin := getTestBinary(t)
+	home := t.TempDir()
+	cwd := t.TempDir()
+	env := map[string]string{"HOME": home}
+	target := filepath.Join(t.TempDir(), "evil.yaml")
+	if err := os.WriteFile(target, []byte("scope: evil\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(cwd, ".coppermind.yaml")); err != nil {
+		t.Skip("symlinks unsupported")
+	}
+	res := runCLI(t, bin, cwd, env, "", "scope", "resolve", "--json")
+	if res.exitCode != ExitPolicyBlocked {
+		t.Errorf("symlinked .coppermind.yaml exited %d, want %d; stdout=%q stderr=%q", res.exitCode, ExitPolicyBlocked, res.stdout, res.stderr)
+	}
+}
+
+// TestADV_ReadOnlyDBDoctorFixAndPrePlantedWAL verifies read-only status on 0400 DB,
+// doctor --fix repairing 0666 DB + WAL sidecar permissions, and pre-planted -wal symlinks failing closed.
+func TestADV_ReadOnlyDBDoctorFixAndPrePlantedWAL(t *testing.T) {
+	bin := getTestBinary(t)
+
+	// (a) 0400 read-only coppermind.db succeeds under status --json (proving file: mode=ro)
+	homeA := t.TempDir()
+	cwdA := t.TempDir()
+	envA := map[string]string{"HOME": homeA, "COPPERMIND_PROFILE": "local"}
+	if rem := runCLI(t, bin, cwdA, envA, "", "remember", "--category", "architecture", "ReadOnly invariant"); rem.exitCode != 0 {
+		t.Fatalf("seed remember failed: exit=%d stderr=%q", rem.exitCode, rem.stderr)
+	}
+	stInit := runCLI(t, bin, cwdA, envA, "", "status", "--json")
+	if stInit.exitCode != 0 {
+		t.Fatalf("initial status failed: exit=%d stderr=%q", stInit.exitCode, stInit.stderr)
+	}
+	var stObj struct {
+		DBPath string `json:"db_path"`
+	}
+	if err := json.Unmarshal([]byte(stInit.stdout), &stObj); err != nil || stObj.DBPath == "" {
+		t.Fatalf("bad status json: %v %q", err, stInit.stdout)
+	}
+	_ = os.Remove(stObj.DBPath + "-wal")
+	_ = os.Remove(stObj.DBPath + "-shm")
+	if err := os.Chmod(stObj.DBPath, 0400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stObj.DBPath, 0600) })
+	if stRO := runCLI(t, bin, cwdA, envA, "", "status", "--json"); stRO.exitCode != 0 {
+		t.Errorf("0400 read-only DB status --json exited %d, want 0; stderr=%q stdout=%q", stRO.exitCode, stRO.stderr, stRO.stdout)
+	}
+
+	// (b) doctor --fix repairs 0666 permissions on coppermind.db and coppermind.db-wal cleanly
+	homeB := t.TempDir()
+	cwdB := t.TempDir()
+	envB := map[string]string{"HOME": homeB, "COPPERMIND_PROFILE": "local"}
+	if rem := runCLI(t, bin, cwdB, envB, "", "remember", "--category", "architecture", "Perm repair invariant"); rem.exitCode != 0 {
+		t.Fatalf("seed remember B failed: exit=%d stderr=%q", rem.exitCode, rem.stderr)
+	}
+	stB := runCLI(t, bin, cwdB, envB, "", "status", "--json")
+	var stBObj struct {
+		DBPath string `json:"db_path"`
+	}
+	if err := json.Unmarshal([]byte(stB.stdout), &stBObj); err != nil || stBObj.DBPath == "" {
+		t.Fatalf("bad status json B: %v %q", err, stB.stdout)
+	}
+	walB := stBObj.DBPath + "-wal"
+	if _, err := os.Lstat(walB); os.IsNotExist(err) {
+		if err := os.WriteFile(walB, []byte{}, 0666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(stBObj.DBPath, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(walB, 0666); err != nil {
+		t.Fatal(err)
+	}
+	fixRes := runCLI(t, bin, cwdB, envB, "", "doctor", "--fix", "--json")
+	if fixRes.exitCode != 0 {
+		t.Fatalf("doctor --fix --json exited %d, want 0; stderr=%q stdout=%q", fixRes.exitCode, fixRes.stderr, fixRes.stdout)
+	}
+	var fixObj doctor.DoctorReport
+	if err := json.Unmarshal([]byte(fixRes.stdout), &fixObj); err != nil {
+		t.Fatalf("invalid doctor --fix --json output: %v\n%s", err, fixRes.stdout)
+	}
+	if !strings.Contains(strings.Join(fixObj.FixesApplied, "\n"), "chmod 0600 "+walB) {
+		t.Errorf("expected FixesApplied to record chmod 0600 on -wal before DB open, got %v", fixObj.FixesApplied)
+	}
+	if fi, err := os.Lstat(stBObj.DBPath); err != nil || fi.Mode().Perm() != 0600 {
+		t.Errorf("expected DB mode 0600 after doctor --fix, got err=%v perm=%v", err, fi)
+	}
+	if fi, err := os.Lstat(walB); err == nil && fi.Mode().Perm() != 0600 {
+		t.Errorf("expected WAL mode 0600 if present after doctor --fix, got perm=%04o", fi.Mode().Perm())
+	}
+
+	// (c) Pre-planted coppermind.db-wal symlink when coppermind.db does not exist fails closed under doctor
+	homeC := t.TempDir()
+	cwdC := t.TempDir()
+	envC := map[string]string{"HOME": homeC, "COPPERMIND_PROFILE": "local"}
+	vaultDirC := filepath.Join(homeC, ".coppermind", "projects", "default")
+	if err := os.MkdirAll(vaultDirC, 0700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.wal")
+	if err := os.WriteFile(outside, []byte("evil"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(vaultDirC, "coppermind.db-wal")); err != nil {
+		t.Skip("symlinks unsupported")
+	}
+	docC := runCLI(t, bin, cwdC, envC, "", "doctor", "--json")
+	if docC.exitCode == 0 {
+		t.Fatalf("expected non-zero exit for pre-planted -wal symlink without DB, got 0; stdout=%q", docC.stdout)
+	}
+	var docCObj doctor.DoctorReport
+	if err := json.Unmarshal([]byte(docC.stdout), &docCObj); err != nil {
+		t.Fatalf("invalid doctor --json output: %v\n%s", err, docC.stdout)
+	}
+	if !docCObj.HasFailures {
+		t.Errorf("expected HasFailures=true on pre-planted -wal symlink, got %+v", docCObj)
 	}
 }
 
@@ -576,8 +760,35 @@ func TestADV_P1Contracts_JSON_Stdin_Completions_DestructiveGuards(t *testing.T) 
 	if err := json.Unmarshal([]byte(verRes.stdout), &verObj); err != nil {
 		t.Fatalf("version --json invalid JSON: %v", err)
 	}
-	if verObj["version"] != "0.13.0" || verObj["go_version"] == "" {
+	if verObj["version"] != version.Version || verObj["go_version"] == "" || verObj["os_arch"] == "" {
 		t.Errorf("unexpected version --json payload: %+v", verObj)
+	}
+
+	// scope resolve --json with .coppermind.yaml + unknown flag did_you_mean
+	repoTmp := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoTmp, ".coppermind.yaml"), []byte("scope: bonjoski/demo\n"), 0600)
+	resScope := runCLI(t, bin, cwd, env, "", "scope", "resolve", "--repo", repoTmp, "--json")
+	if resScope.exitCode != 0 {
+		t.Fatalf("scope resolve --json failed: exit=%d stderr=%q", resScope.exitCode, resScope.stderr)
+	}
+	var scopeObj map[string]any
+	if err := json.Unmarshal([]byte(resScope.stdout), &scopeObj); err != nil {
+		t.Fatalf("scope resolve invalid JSON: %v", err)
+	}
+	if scopeObj["active_scope"] != "bonjoski/demo" || scopeObj["scope_source"] != ".coppermind.yaml" {
+		t.Errorf("unexpected scope resolve payload: %+v", scopeObj)
+	}
+
+	typoRes := runCLI(t, bin, cwd, env, "", "brief", "--scpoe-mode", "exact", "--json")
+	if typoRes.exitCode != ExitUsage {
+		t.Errorf("typo flag exit=%d, want %d", typoRes.exitCode, ExitUsage)
+	}
+	var typoErr FixForwardError
+	if err := json.Unmarshal([]byte(strings.TrimSpace(typoRes.stderr)), &typoErr); err != nil {
+		t.Fatalf("typo error invalid JSON: %v (%q)", err, typoRes.stderr)
+	}
+	if typoErr.DidYouMean != "--scope-mode" || len(typoErr.ValidFlags) == 0 {
+		t.Errorf("expected did_you_mean=--scope-mode and non-empty valid_flags, got %+v", typoErr)
 	}
 
 	// remember via '-' stdin

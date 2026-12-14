@@ -22,7 +22,7 @@ type ActiveVaultContext struct {
 	DBPath           string `json:"db_path"`
 	Profile          string `json:"profile"` // "local" | "cluster"
 	Scope            string `json:"scope,omitempty"`
-	ScopeSource      string `json:"scope_source,omitempty"` // "flag" | "env" | "coppermind.yaml" | "none"
+	ScopeSource      string `json:"scope_source,omitempty"` // "flag" | "env" | ".coppermind.yaml" | "none"
 	PendingInbox     int    `json:"pending_inbox"`
 	PendingProposals int    `json:"pending_proposals"`
 }
@@ -53,7 +53,10 @@ func ResolveActiveVaultLight(dataDir, projectFlag, cwd string) (*ActiveVaultCont
 	dbPath := filepath.Join(vaultDir, "coppermind.db")
 	profile := ResolveProfile()
 	gitCtx := gitscope.Detect(cwd)
-	resolvedScope, scopeSource := resolveScopeWithSource("", cwd, gitCtx.RepoPath)
+	resolvedScope, scopeSource, scErr := resolveScopeWithSource("", cwd, gitCtx.RepoPath)
+	if scErr != nil {
+		return nil, scErr
+	}
 	return &ActiveVaultContext{
 		VaultName:   vaultName,
 		DataDir:     pm.RootDataDir(),
@@ -77,7 +80,10 @@ func ResolveActiveVaultWithScope(dataDir, projectFlag, scopeFlag, cwd string) (*
 	profile := ResolveProfile()
 
 	gitCtx := gitscope.Detect(cwd)
-	resolvedScope, scopeSource := resolveScopeWithSource(scopeFlag, cwd, gitCtx.RepoPath)
+	resolvedScope, scopeSource, scErr := resolveScopeWithSource(scopeFlag, cwd, gitCtx.RepoPath)
+	if scErr != nil {
+		return nil, scErr
+	}
 
 	ctxOut := &ActiveVaultContext{
 		VaultName:   vaultName,
@@ -96,32 +102,44 @@ func ResolveActiveVaultWithScope(dataDir, projectFlag, scopeFlag, cwd string) (*
 	return ctxOut, nil
 }
 
-func resolveScopeWithSource(explicit, cwd, repoRoot string) (string, string) {
+func resolveScopeWithSource(explicit, cwd, repoRoot string) (string, string, error) {
 	if strings.TrimSpace(explicit) != "" {
-		if norm, err := scope.Normalize(explicit); err == nil && norm != "" {
-			return norm, "flag"
+		norm, err := scope.Normalize(explicit)
+		if err != nil {
+			return "", "", err
+		}
+		if norm != "" {
+			return norm, "flag", nil
 		}
 	}
 	if env := strings.TrimSpace(os.Getenv("COPPERMIND_SCOPE")); env != "" {
-		if norm, err := scope.Normalize(env); err == nil && norm != "" {
-			return norm, "env"
+		norm, err := scope.Normalize(env)
+		if err != nil {
+			return "", "", err
+		}
+		if norm != "" {
+			return norm, "env", nil
 		}
 	}
-	if fromYAML, err := scope.ResolveFromDir(cwd, repoRoot); err == nil && fromYAML != "" {
-		return fromYAML, "coppermind.yaml"
+	fromYAML, err := scope.ResolveFromDir(cwd, repoRoot)
+	if err != nil {
+		return "", "", err
 	}
-	return "", "none"
+	if fromYAML != "" {
+		return fromYAML, ".coppermind.yaml", nil
+	}
+	return "", "none", nil
 }
 
 // readPendingCountsReadOnly inspects pending inbox tickets and PROPOSED memories using a
-// bounded read-only SQLite connection (zero write locks under N=8 concurrency).
+// bounded read-only SQLite connection after strict Lstat sidecar verification.
 func readPendingCountsReadOnly(dbPath string) (pendingInbox int, pendingProposals int) {
-	info, err := os.Stat(dbPath)
-	if err != nil || info.IsDir() || info.Size() == 0 {
+	dbBytes, walBytes, _, exists, err := VerifySafeSQLiteSidecars(dbPath)
+	if err != nil || !exists || dbBytes == 0 {
 		return 0, 0
 	}
 
-	dsn := dbPath + "?mode=ro&_pragma=busy_timeout(2000)"
+	dsn := ReadOnlyURI(dbPath, walBytes == 0)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return 0, 0

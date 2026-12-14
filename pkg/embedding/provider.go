@@ -61,3 +61,31 @@ func NewEmbedderFromEnv() Embedder {
 		return NewLocalHashEmbedder(DefaultDimension)
 	}
 }
+
+// InspectConfiguredModel returns the expected embedder model name and dimension without
+// opening/loading full static weights into memory (for sub-25ms read-only status/doctor).
+func InspectConfiguredModel() (string, int) {
+	provider := strings.ToLower(strings.TrimSpace(os.Getenv("COPPERMIND_EMBEDDER")))
+	switch provider {
+	case "ollama":
+		m := strings.TrimSpace(os.Getenv("COPPERMIND_OLLAMA_MODEL"))
+		if m == "" {
+			m = "nomic-embed-text"
+		}
+		return m, 768
+	case "openai":
+		m := strings.TrimSpace(os.Getenv("COPPERMIND_OPENAI_MODEL"))
+		if m == "" {
+			m = "text-embedding-3-small"
+		}
+		return m, 1536
+	case "hash", "local-hash":
+		return NewLocalHashEmbedder(DefaultDimension).ModelName(), DefaultDimension
+	default:
+		packPath := DefaultStaticModelPath()
+		if fi, err := os.Lstat(packPath); err == nil && fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
+			return "cmvec1-static", DefaultDimension
+		}
+		return NewLocalHashEmbedder(DefaultDimension).ModelName(), DefaultDimension
+	}
+}

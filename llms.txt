@@ -1,4 +1,4 @@
-# Coppermind (`bonjoski/coppermind` v0.13.0)
+# Coppermind (`bonjoski/coppermind` v0.13.1)
 
 > Local-first AI memory system giving coding agents persistent, searchable, tamper-evident memory across sessions—zero cloud dependencies.
 
@@ -18,6 +18,6 @@
 - `coppermind_recall` supports `scope`, `scope_mode`, `lens` (`mentor`/`requirements`), `emit_receipt` (`BLPR-v1`), and `UB-MCP-v1` denials (`exit_code: 10`).
 
 ## Quick Recipes
-- `coppermind brief --json` | `coppermind status --json` | `coppermind doctor --json --strict`
+- `coppermind brief --json` | `coppermind status --json` | `coppermind doctor --json`
 - `echo "fact" | coppermind remember --category architecture -` | `coppermind recall --json --why "<q>"`
 - `coppermind recall --lens mentor --json "<topic>"` | `coppermind requirements --json "<story>"` | `coppermind distill -`

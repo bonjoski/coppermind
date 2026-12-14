@@ -15,8 +15,8 @@
 # 1. Install via Homebrew
 brew install bonjoski/tap/coppermind
 
-# 2. Verify your local SQLite WAL vault (zero cloud config needed)
-coppermind doctor --strict && coppermind status
+# 2. Verify your local SQLite WAL vault (zero cloud config needed; add --strict in hardened CI gates)
+coppermind doctor && coppermind status
 
 # 3. Store and recall a durable architectural invariant (supports '-' stdin piping)
 coppermind remember --category architecture "Serialize SQLite WAL writes through a single-writer channel."
@@ -26,7 +26,17 @@ coppermind recall --why "How are SQLite writes serialized?"
 coppermind brief --json
 
 # 5. Mount in Claude Code / Cursor / Antigravity over MCP STDIO
-coppermind mcp
+# Add to mcp_config.json / .mcp.json (see docs/use-cases/01-cross-session-memory.md):
+cat <<'EOF'
+{
+  "mcpServers": {
+    "coppermind": {
+      "command": "coppermind",
+      "args": ["mcp"]
+    }
+  }
+}
+EOF
 ```
 
 > **Quick tips:** Run `coppermind --help` for the 5-tier workflow command guide, `coppermind <cmd> --help` for any subcommand, or `coppermind completion zsh` for shell completions.

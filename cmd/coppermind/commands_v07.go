@@ -19,6 +19,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/hook"
 	"github.com/bonjoski/coppermind/pkg/lenses"
 	"github.com/bonjoski/coppermind/pkg/pqc"
+	"github.com/bonjoski/coppermind/pkg/project"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/storage"
 	"github.com/bonjoski/coppermind/pkg/watcher"
@@ -306,7 +307,7 @@ func runBrief(args []string) {
 	showWhy := fs.Bool("why", false, "Include retrieval provenance explaining why each item was selected")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output (emit brief body only)")
 	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind brief [--scope <scope>] [--scope-mode ancestors|exact|subtree] [--why] [--json] [-q]\n\nCompile a <8ms, <=800-token deterministic workspace context brief.")
+	parseFlagsOrExit(fs, args, "Usage: coppermind brief [--scope <scope>] [--scope-mode ancestors|exact|subtree|lineage|all] [--why] [--json] [-q]\n\nCompile a <8ms, <=800-token deterministic workspace context brief.")
 
 	useJSON := *asJSON || strings.EqualFold(strings.TrimSpace(*format), "json")
 	fmtMode := "markdown"
@@ -934,31 +935,76 @@ func runIngestFlightdeck(args []string) {
 }
 
 func runScope(args []string) {
-	const helpText = `Usage: coppermind scope <list | show <scope>> [flags]
+	const helpText = `Usage: coppermind scope <list | show <scope> | resolve> [flags]
 
-Inspect hierarchical scopes and inherited invariants inside a vault.
+Inspect hierarchical scopes, inherited invariants, and active .coppermind.yaml resolution.
 
 Actions:
   list            List all active hierarchical scopes with memory & invariant counts
-  show <scope>    Show inheritance chain and inherited invariants for a scope`
+  show <scope>    Show inheritance chain and inherited invariants for a scope
+  resolve         Resolve active project vault and hierarchical scope without mutating DB
+
+Flags:
+  --project <vault>   Override target project vault
+  --data-dir <dir>    Override root data directory
+  --repo <dir>        Repository directory to inspect (for resolve; default cwd)
+  --scope <scope>     Explicit scope override (for resolve)
+  --limit <n>         Maximum inherited invariants to display (for show, default: 15)
+  --json              Emit machine-readable JSON output
+  -q, --quiet         Suppress non-essential output`
 
 	if isActionHelp(args) {
 		printSubcommandHelp(helpText, nil)
 	}
 	if len(args) < 1 {
-		exitError(ExitUsage, "MISSING_ACTION", "scope action is required (list or show)", "Run 'coppermind scope --help' for usage.", hasJSONFlag(args))
+		exitError(ExitUsage, "MISSING_ACTION", "scope action is required (list, show, or resolve)", "Run 'coppermind scope --help' for usage.", hasJSONFlag(args))
 	}
 	action := strings.ToLower(strings.TrimSpace(args[0]))
 	fs := newFlagSet("scope " + action)
 	dataDir := fs.String("data-dir", "", "Data directory")
-	project := fs.String("project", "", "Project vault")
+	projectFlag := fs.String("project", "", "Project vault")
+	repoDir := fs.String("repo", "", "Repository directory (for resolve)")
+	scopeOverride := fs.String("scope", "", "Explicit scope override (for resolve)")
 	asJSON := fs.Bool("json", false, "Emit output as JSON")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
 	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
 	limit := fs.Int("limit", 15, "Maximum inherited invariants to display (for show)")
 	parseFlagsOrExit(fs, args[1:], helpText)
 
-	mgr, activeProj, err := initManager(*dataDir, *project)
+	if action == "resolve" {
+		cwd := strings.TrimSpace(*repoDir)
+		vCtx, vErr := project.ResolveActiveVaultWithScope(*dataDir, *projectFlag, *scopeOverride, cwd)
+		if vErr != nil {
+			exitForError(vErr, "", *asJSON)
+		}
+		src := vCtx.ScopeSource
+		if src == "coppermind.yaml" {
+			src = ".coppermind.yaml"
+		}
+		if *asJSON {
+			printJSON(map[string]any{
+				"active_project": vCtx.VaultName,
+				"active_scope":   vCtx.Scope,
+				"scope_source":   src,
+				"db_path":        vCtx.DBPath,
+				"profile":        vCtx.Profile,
+			})
+			return
+		}
+		if *quiet {
+			fmt.Printf("%s %s\n", vCtx.VaultName, vCtx.Scope)
+			return
+		}
+		fmt.Printf("Active Project Vault: %s (%s)\n", vCtx.VaultName, vCtx.DBPath)
+		if vCtx.Scope != "" {
+			fmt.Printf("Active Scope:         %s (source: %s)\n", vCtx.Scope, src)
+		} else {
+			fmt.Printf("Active Scope:         (vault-global; source: %s)\n", src)
+		}
+		return
+	}
+
+	mgr, activeProj, err := initManager(*dataDir, *projectFlag)
 	if err != nil {
 		exitForError(err, "", *asJSON)
 	}

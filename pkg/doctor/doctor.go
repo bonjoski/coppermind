@@ -29,15 +29,19 @@ type CheckStatus string
 type PillarStatus = CheckStatus
 
 const (
-	StatusPass CheckStatus = "PASS"
-	StatusInfo CheckStatus = "INFO" // optional / unconfigured local-mode integration
-	StatusWarn CheckStatus = "WARN"
-	StatusFail CheckStatus = "FAIL"
+	StatusPass     CheckStatus = "PASS"
+	StatusInit     CheckStatus = "INIT"     // initialized vault with 0 records yet
+	StatusFallback CheckStatus = "FALLBACK" // degraded/fallback capability (e.g. local-hash-128)
+	StatusInfo     CheckStatus = "INFO"     // optional / unconfigured local-mode integration
+	StatusWarn     CheckStatus = "WARN"
+	StatusFail     CheckStatus = "FAIL"
 
-	PillarPass PillarStatus = StatusPass
-	PillarInfo PillarStatus = StatusInfo
-	PillarWarn PillarStatus = StatusWarn
-	PillarFail PillarStatus = StatusFail
+	PillarPass     PillarStatus = StatusPass
+	PillarInit     PillarStatus = StatusInit
+	PillarFallback PillarStatus = StatusFallback
+	PillarInfo     PillarStatus = StatusInfo
+	PillarWarn     PillarStatus = StatusWarn
+	PillarFail     PillarStatus = StatusFail
 )
 
 // DoctorOptions controls diagnostic execution, safe remediation (--fix), and strict CI gating (--strict).
@@ -76,6 +80,8 @@ type DoctorReport struct {
 	HasWarnings      bool           `json:"has_warnings"`
 	HasFailures      bool           `json:"has_failures"`
 	HasInfo          bool           `json:"has_info"`
+	HasInit          bool           `json:"has_init"`
+	HasFallback      bool           `json:"has_fallback"`
 	Pillars          []PillarResult `json:"pillars"`
 }
 
@@ -128,25 +134,41 @@ func RunDiagnosticsWithOptions(ctx context.Context, opts DoctorOptions) *DoctorR
 
 	dbPath := vaultCtx.DBPath
 
-	// Ensure clean-slate DB bootstrap initializes schema and PRAGMA journal_mode=WAL before Pillar 2 runs.
-	if info, statErr := os.Stat(dbPath); os.IsNotExist(statErr) || (statErr == nil && info.Size() == 0) {
-		if initStore, initErr := sqlite.NewSQLiteStore(dbPath); initErr == nil {
-			_ = initStore.Close()
-		}
-	}
-
-	// Safe remediation (--fix): enforce 0700 directory and 0600 DB permissions (refusing symlinks via Lstat).
+	// Safe remediation (--fix): repair 0700 dir and 0600 DB/-wal/-shm permissions (refusing symlinks via Lstat)
+	// before strict sidecar verification so loose regular files are fixed while symlinks fail closed.
 	if opts.Fix {
 		vaultDir := filepath.Dir(dbPath)
-		if fi, sErr := os.Lstat(vaultDir); sErr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().Perm()&0077 != 0 {
+		if fi, sErr := os.Lstat(vaultDir); sErr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() && fi.Mode().Perm()&0o077 != 0 {
 			if os.Chmod(vaultDir, 0700) == nil {
 				report.FixesApplied = append(report.FixesApplied, fmt.Sprintf("chmod 0700 %s", vaultDir))
 			}
 		}
-		if fi, sErr := os.Lstat(dbPath); sErr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().Perm()&0077 != 0 {
-			if os.Chmod(dbPath, 0600) == nil {
-				report.FixesApplied = append(report.FixesApplied, fmt.Sprintf("chmod 0600 %s", dbPath))
+		for _, fpath := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			if fi, sErr := os.Lstat(fpath); sErr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() && fi.Mode().Perm()&0o077 != 0 {
+				if os.Chmod(fpath, 0600) == nil {
+					report.FixesApplied = append(report.FixesApplied, fmt.Sprintf("chmod 0600 %s", fpath))
+				}
 			}
+		}
+	}
+
+	// Refuse symlink or unsafe SQLite DB / -wal / -shm sidecars before any bootstrap or open.
+	if _, _, _, dbExists, sidecarErr := project.VerifySafeSQLiteSidecars(dbPath); sidecarErr != nil {
+		report.Pillars = append(report.Pillars, makePillar(
+			"1. Database Access & Schema Integrity",
+			StatusFail,
+			fmt.Sprintf("Unsafe SQLite file or sidecar: %v", sidecarErr),
+			0,
+		))
+		finalizeReport(report)
+		return report
+	} else if !dbExists {
+		if initStore, initErr := sqlite.NewSQLiteStore(dbPath); initErr == nil {
+			_ = initStore.Close()
+		}
+	} else if info, statErr := os.Lstat(dbPath); statErr == nil && info.Mode().IsRegular() && info.Size() == 0 {
+		if initStore, initErr := sqlite.NewSQLiteStore(dbPath); initErr == nil {
+			_ = initStore.Close()
 		}
 	}
 
@@ -264,10 +286,17 @@ func RunDiagnosticsWithOptions(ctx context.Context, opts DoctorOptions) *DoctorR
 	v1, err1 := embedder.Embed(ctx, "architecture test")
 	v2, err2 := embedder.Embed(ctx, "architecture test")
 	if err1 == nil && err2 == nil && len(v1) == embedder.Dimension() && embedding.CosineSimilarity(v1, v2) > 0.999 {
+		modelName := embedding.ModelNameFor(embedder)
+		status := StatusPass
+		msg := fmt.Sprintf("%d-dim semantic vectorizer (%s) operational", embedder.Dimension(), modelName)
+		if strings.HasPrefix(modelName, "local-hash-") {
+			status = StatusFallback
+			msg = fmt.Sprintf("Using %d-dim deterministic local-hash fallback (%s); run `coppermind models pull` for CMVEC1 static neural vectors", embedder.Dimension(), modelName)
+		}
 		report.Pillars = append(report.Pillars, makePillar(
 			"4. Vector Embedding Engine",
-			StatusPass,
-			fmt.Sprintf("%d-dim normalized semantic vectorizer operational", embedder.Dimension()),
+			status,
+			msg,
 			time.Since(start),
 		))
 	} else {
@@ -491,12 +520,17 @@ func RunDiagnosticsWithOptions(ctx context.Context, opts DoctorOptions) *DoctorR
 				fmt.Sprintf("Merkle chain verification failed (node=%s): %v", badID, vErr),
 				time.Since(start),
 			))
+		} else if anchor == nil && count == 0 {
+			report.Pillars = append(report.Pillars, makePillar(
+				"12. Merkle Chain Integrity",
+				StatusInit,
+				"Vault initialized (0 Merkle records in default session; run `coppermind remember` to seal Merkle v3 genesis)",
+				time.Since(start),
+			))
 		} else {
 			epochLabel := "Merkle v3 (SHA-512 / ML-DSA-87 anchored)"
 			if anchor == nil && count > 0 {
 				epochLabel = "Merkle v2 legacy (SHA-256; non-destructive v3 anchor pending first write or verify --migrate-v3)"
-			} else if anchor == nil {
-				epochLabel = "Merkle v3 ready (SHA-512 / ML-DSA-87 anchored)"
 			}
 			report.Pillars = append(report.Pillars, makePillar(
 				"12. Merkle Chain Integrity",
@@ -558,6 +592,8 @@ func finalizeReport(r *DoctorReport) {
 	r.HasFailures = false
 	r.HasWarnings = false
 	r.HasInfo = false
+	r.HasInit = false
+	r.HasFallback = false
 	for _, p := range r.Pillars {
 		switch p.Status {
 		case StatusFail:
@@ -566,6 +602,10 @@ func finalizeReport(r *DoctorReport) {
 			r.HasWarnings = true
 		case StatusInfo:
 			r.HasInfo = true
+		case StatusInit:
+			r.HasInit = true
+		case StatusFallback:
+			r.HasFallback = true
 		}
 	}
 	r.Healthy = !r.HasFailures && !r.HasWarnings

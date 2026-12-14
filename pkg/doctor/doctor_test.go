@@ -14,7 +14,8 @@ func TestDoctor_13PillarsAndCleanHomeWAL(t *testing.T) {
 	tmpDir := t.TempDir()
 	cleanCwd := t.TempDir()
 
-	// Isolate env so optional integrations report INFO rather than false-green PASS
+	// Isolate env & HOME so optional integrations and CMVEC1 packs report FALLBACK/INFO deterministically
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("COPPERMIND_PROFILE", "local")
 	t.Setenv("COPPERMIND_PROJECT", "")
 	t.Setenv("COPPERMIND_PROVIDER", "")
@@ -41,16 +42,28 @@ func TestDoctor_13PillarsAndCleanHomeWAL(t *testing.T) {
 	if !rep.Healthy {
 		t.Errorf("expected clean-slate local report to be Healthy (warnings=%t failures=%t)", rep.HasWarnings, rep.HasFailures)
 	}
+	if !rep.HasInit {
+		t.Errorf("expected clean-slate vault to report HasInit=true on empty Merkle chain")
+	}
+	if !rep.HasFallback {
+		t.Errorf("expected clean-slate vault without CMVEC1 pack to report HasFallback=true")
+	}
 
 	for _, p := range rep.Pillars {
 		if p.Status == StatusFail {
 			t.Errorf("diagnostic pillar failed: %s - %s", p.Name, p.Message)
+		}
+		if strings.HasPrefix(p.Name, "4.") && p.Status != StatusFallback {
+			t.Errorf("expected unconfigured CMVEC1 pillar to report FALLBACK, got %s (%s)", p.Status, p.Message)
 		}
 		if strings.HasPrefix(p.Name, "8.") && p.Status != StatusInfo {
 			t.Errorf("expected unconfigured LiteLLM pillar to be INFO, got %s (%s)", p.Status, p.Message)
 		}
 		if strings.HasPrefix(p.Name, "9.") && p.Status != StatusInfo {
 			t.Errorf("expected unconfigured/PATH-only Locksmith pillar to be INFO, got %s (%s)", p.Status, p.Message)
+		}
+		if strings.HasPrefix(p.Name, "12.") && p.Status != StatusInit {
+			t.Errorf("expected empty Merkle vault pillar to report INIT, got %s (%s)", p.Status, p.Message)
 		}
 		if strings.Contains(p.Message, "sk-proj-") {
 			t.Errorf("secret probe leaked into diagnostic output: %s", p.Message)

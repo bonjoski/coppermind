@@ -39,7 +39,7 @@ var cliCommands = []CommandSpec{
 
 	// Tier 2: Vaults & Scopes
 	{Name: "project", Aliases: []string{"projects"}, Tier: "Vaults & Scopes", Summary: "Manage isolated project vaults (list, use, create, delete)", AgentSafe: true, SubActions: []string{"list", "use", "create", "delete"}},
-	{Name: "scope", Aliases: []string{"scopes"}, Tier: "Vaults & Scopes", Summary: "Inspect hierarchical scopes & inherited invariants (list, show)", AgentSafe: true, SubActions: []string{"list", "show"}},
+	{Name: "scope", Aliases: []string{"scopes"}, Tier: "Vaults & Scopes", Summary: "Inspect hierarchical scopes & inherited invariants (list, show, resolve)", AgentSafe: true, SubActions: []string{"list", "show", "resolve"}},
 	{Name: "config", Tier: "Vaults & Scopes", Summary: "Display or update persistent CLI config (provider, model, endpoint)", AgentSafe: true, SubActions: []string{"list", "get", "set"}},
 	{Name: "tui", Tier: "Vaults & Scopes", Summary: "Launch terminal Memory Explorer (search, graph, timeline, inbox)", Badge: "[interactive]", AgentSafe: false},
 	{Name: "ui", Tier: "Vaults & Scopes", Summary: "Launch loopback 127.0.0.1 token-gated Web Memory Explorer", Badge: "[interactive]", AgentSafe: false},
@@ -62,7 +62,7 @@ var cliCommands = []CommandSpec{
 	{Name: "capsule", Tier: "Capsules & Security", Summary: "Manage signed Mentor/Requirements capsules & .capsule v2 cartridges", AgentSafe: true, SubActions: []string{"keygen", "sign", "pack", "pack-memories", "export", "inspect", "merge", "import", "list", "verify"}},
 	{Name: "export", Tier: "Capsules & Security", Summary: "Export full SQLite vault snapshot archive (see 'capsule export' for v2)", AgentSafe: true},
 	{Name: "import", Tier: "Capsules & Security", Summary: "Restore full SQLite vault snapshot (signed fail-closed; --dry-run, --yes)", Badge: "[destructive]", AgentSafe: false},
-	{Name: "verify", Tier: "Capsules & Security", Summary: "Audit cryptographic Merkle v2 chain integrity for a session", AgentSafe: true},
+	{Name: "verify", Tier: "Capsules & Security", Summary: "Audit cryptographic Merkle v3 (SHA-512 / ML-DSA-87) chain integrity for a session", AgentSafe: true},
 	{Name: "requirements", Tier: "Capsules & Security", Summary: "Generate <=3 sprint-ready Given/When/Then abuse-case criteria (ephemeral)", AgentSafe: true},
 	{Name: "distill", Tier: "Capsules & Security", Summary: "Distill sanitized post-mortem lesson into capsule JSON (supports '-' stdin)", AgentSafe: true},
 
@@ -109,7 +109,7 @@ func RenderRootUsage() string {
 	sb.WriteString("  coppermind remember --category architecture \"Use pure-Go SQLite WAL mode\"\n")
 	sb.WriteString("  coppermind recall --json --why \"Which database mode do we use?\"\n")
 	sb.WriteString("  coppermind brief --scope-mode ancestors --json\n")
-	sb.WriteString("  coppermind status --json && coppermind doctor --strict\n")
+	sb.WriteString("  coppermind status --json && coppermind doctor\n")
 	sb.WriteString("  coppermind <command> --help\n")
 	return sb.String()
 }
@@ -146,7 +146,7 @@ func GenerateLLMsTxt() string {
 	sb.WriteString("- `coppermind_recall` supports `scope`, `scope_mode`, `lens` (`mentor`/`requirements`), `emit_receipt` (`BLPR-v1`), and `UB-MCP-v1` denials (`exit_code: 10`).\n\n")
 
 	sb.WriteString("## Quick Recipes\n")
-	sb.WriteString("- `coppermind brief --json` | `coppermind status --json` | `coppermind doctor --json --strict`\n")
+	sb.WriteString("- `coppermind brief --json` | `coppermind status --json` | `coppermind doctor --json`\n")
 	sb.WriteString("- `echo \"fact\" | coppermind remember --category architecture -` | `coppermind recall --json --why \"<q>\"`\n")
 	sb.WriteString("- `coppermind recall --lens mentor --json \"<topic>\"` | `coppermind requirements --json \"<story>\"` | `coppermind distill -`\n")
 	return sb.String()

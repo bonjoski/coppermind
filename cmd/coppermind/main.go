@@ -200,6 +200,7 @@ func runVersion(args []string) {
 			"commit":         version.Commit,
 			"build_time":     version.BuildTime,
 			"go_version":     runtime.Version(),
+			"os_arch":        version.OSArch(),
 			"schema_version": version.SchemaVersion,
 		})
 		return
@@ -208,7 +209,7 @@ func runVersion(args []string) {
 		fmt.Println(version.Version)
 		return
 	}
-	fmt.Printf("coppermind version %s (go=%s, schema=v%d)\n", version.String(), runtime.Version(), version.SchemaVersion)
+	fmt.Printf("coppermind version %s (go=%s, os=%s, schema=v%d)\n", version.String(), runtime.Version(), version.OSArch(), version.SchemaVersion)
 }
 
 func runCompletion(args []string) {
@@ -1660,7 +1661,7 @@ func runDoctor(args []string) {
 	dataDir := fs.String("data-dir", "", "Data directory")
 	projectFlag := fs.String("project", "", "Target project vault")
 	fix := fs.Bool("fix", false, "Safely enable WAL mode and repair 0700/0600 permissions")
-	strict := fs.Bool("strict", false, "Exit non-zero if any WARN or FAIL pillar is detected (for CI gates)")
+	strict := fs.Bool("strict", false, "Fail closed (exit 10) on any WARN, INIT, or FALLBACK pillar, or runtime failure (for CI gates)")
 	asJSON := fs.Bool("json", false, "Emit structured JSON diagnostic report")
 	quiet := fs.Bool("quiet", false, "Suppress output when healthy (exit code only)")
 	fs.BoolVar(quiet, "q", false, "Suppress output when healthy (alias)")
@@ -1674,15 +1675,19 @@ func runDoctor(args []string) {
 		JSON:    *asJSON,
 	})
 
+	strictBlocked := *strict && (rep.HasWarnings || rep.HasInit || rep.HasFallback)
 	if *asJSON {
 		printJSON(rep)
-		if rep.HasFailures || (*strict && rep.HasWarnings) {
+		if rep.HasFailures {
 			os.Exit(ExitRuntime)
+		}
+		if strictBlocked {
+			os.Exit(ExitPolicyBlocked)
 		}
 		return
 	}
 
-	if !*quiet || rep.HasFailures || rep.HasWarnings {
+	if !*quiet || rep.HasFailures || (strictBlocked) || rep.HasWarnings {
 		fmt.Printf("🏥 Running Coppermind %d-Pillar Diagnostic Inspection (profile=%s)...\n", len(rep.Pillars), rep.Profile)
 		fmt.Printf("• Active Vault: %s (%s)\n", rep.VaultName, rep.DBPath)
 		if rep.Scope != "" {
@@ -1696,6 +1701,10 @@ func runDoctor(args []string) {
 		for _, p := range rep.Pillars {
 			icon := "✓"
 			switch p.Status {
+			case doctor.StatusInit:
+				icon = "○"
+			case doctor.StatusFallback:
+				icon = "ℹ"
 			case doctor.StatusInfo:
 				icon = "ℹ"
 			case doctor.StatusWarn:
@@ -1715,15 +1724,20 @@ func runDoctor(args []string) {
 			} else {
 				fmt.Println("⚠️ Diagnostic warnings detected in local vault. Run `coppermind doctor --fix` or review the warnings above.")
 			}
-		} else if rep.HasInfo {
-			fmt.Println("✓ Coppermind local vault is healthy and operating within SLAs (optional integrations shown as INFO).")
+		} else if strictBlocked {
+			fmt.Println("⚠️ Strict mode blocked (exit 10): vault is in INIT or FALLBACK state (run `coppermind models pull` and `coppermind remember`).")
+		} else if rep.HasFallback || rep.HasInit || rep.HasInfo {
+			fmt.Println("✓ Coppermind local vault is operational (optional/fallback states shown above; pass --strict for hard CI gating).")
 		} else {
 			fmt.Println("✓ All Coppermind health pillars PASSED! Memory system is healthy and operating within SLAs.")
 		}
 	}
 
-	if rep.HasFailures || (*strict && rep.HasWarnings) {
+	if rep.HasFailures {
 		os.Exit(ExitRuntime)
+	}
+	if strictBlocked {
+		os.Exit(ExitPolicyBlocked)
 	}
 }
 
@@ -2206,35 +2220,66 @@ func runStatus(args []string) {
 	projectFlag := fs.String("project", "", "Target project vault")
 	scopeFlag := fs.String("scope", "", "Optional explicit scope override")
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON status")
+	briefMode := fs.Bool("brief", false, "Emit ultra-compact single-line summary (<15ms for prompts)")
 	quiet := fs.Bool("quiet", false, "Emit compact single-line summary")
 	fs.BoolVar(quiet, "q", false, "Emit compact single-line summary (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind status [--project <vault>] [--scope <scope>] [--json] [-q]\n\nDisplay active vault path, WAL concurrency status, resolved scope, memory counts, and pending curation queues.")
+	parseFlagsOrExit(fs, args, "Usage: coppermind status [--project <vault>] [--scope <scope>] [--brief] [--json] [-q]\n\nDisplay active vault path, WAL concurrency status, resolved scope, memory counts, and pending curation queues.")
 
 	vCtx, err := project.ResolveActiveVaultWithScope(*dataDir, *projectFlag, *scopeFlag, "")
 	if err != nil {
 		exitForError(err, "", *asJSON)
 	}
 
-	mgr, activeProj, err := initManager(*dataDir, *projectFlag)
-	if err != nil {
-		exitForError(err, "", *asJSON)
-	}
-	defer mgr.Close()
-
-	total, err := mgr.Count(context.Background(), "")
-	if err != nil {
-		exitForError(err, "", *asJSON)
-	}
-
-	// Re-read pending counts & live SQLite PRAGMAs after store bootstrap so clean installs report exact live state.
+	activeProj := vCtx.VaultName
+	total := 0
 	walMode := false
-	journalMode := ""
-	schemaVer := version.SchemaVersion
-	if vCtx.Profile == "local" {
-		if db, dErr := sql.Open("sqlite", vCtx.DBPath+"?mode=ro&_pragma=busy_timeout(2000)"); dErr == nil {
+	journalMode := "uninitialized"
+	schemaVer := 0
+	var dbBytes, walBytes, shmBytes int64
+	embedModel, embedDim := embedding.InspectConfiguredModel()
+
+	if vCtx.Profile == "cluster" {
+		mgr, clProj, mErr := initManager(*dataDir, *projectFlag)
+		if mErr != nil {
+			exitForError(mErr, "", *asJSON)
+		}
+		defer mgr.Close()
+		activeProj = clProj
+		c, cErr := mgr.Count(context.Background(), "")
+		if cErr != nil {
+			exitForError(cErr, "", *asJSON)
+		}
+		total = c
+		embedModel = mgr.EmbedderModelName()
+		embedDim = mgr.Embedder().Dimension()
+		schemaVer = version.SchemaVersion
+	} else {
+		var dbExists bool
+		var sidecarErr error
+		dbBytes, walBytes, shmBytes, dbExists, sidecarErr = project.VerifySafeSQLiteSidecars(vCtx.DBPath)
+		if sidecarErr != nil {
+			exitError(ExitPolicyBlocked, "UNSAFE_SQLITE_FILE", sidecarErr.Error(), "Remove symlinks and run `coppermind doctor --fix` to repair vault permissions.", *asJSON)
+		}
+		if dbExists && dbBytes > 0 {
+			roDSN := project.ReadOnlyURI(vCtx.DBPath, walBytes == 0)
+			db, dErr := sql.Open("sqlite", roDSN)
+			if dErr != nil {
+				exitForError(dErr, "", *asJSON)
+			}
 			_ = db.QueryRow("PRAGMA journal_mode").Scan(&journalMode)
 			walMode = strings.EqualFold(journalMode, "wal")
+			if !walMode {
+				// immutable=1 reports "delete"; the persistent WAL flag lives in header bytes 18-19.
+				if f, oErr := os.Open(vCtx.DBPath); oErr == nil {
+					hdr := make([]byte, 20)
+					if n, _ := f.ReadAt(hdr, 0); n == 20 && hdr[18] == 2 && hdr[19] == 2 {
+						walMode, journalMode = true, "wal"
+					}
+					_ = f.Close()
+				}
+			}
 			_ = db.QueryRow("PRAGMA user_version").Scan(&schemaVer)
+			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes").Scan(&total)
 			_ = db.QueryRow("SELECT COUNT(*) FROM pending_lens_tickets WHERE status = 'pending'").Scan(&vCtx.PendingInbox)
 			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE lifecycle_status = 'PROPOSED'").Scan(&vCtx.PendingProposals)
 			_ = db.Close()
@@ -2250,20 +2295,27 @@ func runStatus(args []string) {
 			"wal_mode":          walMode,
 			"journal_mode":      journalMode,
 			"schema_version":    schemaVer,
+			"db_bytes":          dbBytes,
+			"wal_bytes":         walBytes,
+			"shm_bytes":         shmBytes,
 			"scope":             vCtx.Scope,
 			"scope_source":      vCtx.ScopeSource,
 			"total_memories":    total,
 			"pending_inbox":     vCtx.PendingInbox,
 			"pending_proposals": vCtx.PendingProposals,
-			"embedding_model":   mgr.EmbedderModelName(),
-			"embedding_dim":     mgr.Embedder().Dimension(),
+			"embedding_model":   embedModel,
+			"embedding_dim":     embedDim,
 			"version":           version.Version,
 		})
 		return
 	}
 
-	if *quiet {
-		fmt.Printf("%s %d wal=%t inbox=%d proposals=%d\n", activeProj, total, walMode, vCtx.PendingInbox, vCtx.PendingProposals)
+	if *briefMode || *quiet {
+		if vCtx.Scope != "" {
+			fmt.Printf("%s[%s] %d wal=%t inbox=%d proposals=%d\n", activeProj, vCtx.Scope, total, walMode, vCtx.PendingInbox, vCtx.PendingProposals)
+		} else {
+			fmt.Printf("%s %d wal=%t inbox=%d proposals=%d\n", activeProj, total, walMode, vCtx.PendingInbox, vCtx.PendingProposals)
+		}
 		return
 	}
 
@@ -2271,7 +2323,11 @@ func runStatus(args []string) {
 	fmt.Printf("• Runtime Profile: Profile %s\n", strings.ToUpper(vCtx.Profile[:1])+vCtx.Profile[1:])
 	fmt.Printf("• Active Project Vault: %s\n", activeProj)
 	if vCtx.Scope != "" {
-		fmt.Printf("• Active Scope: %s (source: %s)\n", vCtx.Scope, vCtx.ScopeSource)
+		src := vCtx.ScopeSource
+		if src == "coppermind.yaml" {
+			src = ".coppermind.yaml"
+		}
+		fmt.Printf("• Active Scope: %s (source: %s)\n", vCtx.Scope, src)
 	} else {
 		fmt.Println("• Active Scope: (vault-global; source: none)")
 	}
@@ -2280,7 +2336,7 @@ func runStatus(args []string) {
 		fmt.Println("• Working Memory: Redis Cluster / Dragonfly RESP")
 		fmt.Println("• Message Broker: RabbitMQ AMQP 0-9-1")
 	} else {
-		fmt.Printf("• Database Path: %s\n", vCtx.DBPath)
+		fmt.Printf("• Database Path: %s (%d bytes; wal=%d, shm=%d)\n", vCtx.DBPath, dbBytes, walBytes, shmBytes)
 		walLabel := fmt.Sprintf("Pure-Go SQLite (journal_mode=%s, schema=v%d)", journalMode, schemaVer)
 		if walMode {
 			walLabel = fmt.Sprintf("Pure-Go SQLite WAL Mode (schema=v%d)", schemaVer)
@@ -2291,7 +2347,7 @@ func runStatus(args []string) {
 	}
 	fmt.Printf("• Total Stored Memories: %s\n", strconv.Itoa(total))
 	fmt.Printf("• Pending Curation Queue: %d inbox ticket(s), %d proposed memory(s)\n", vCtx.PendingInbox, vCtx.PendingProposals)
-	fmt.Printf("• Embedding Engine: %s (%d-dim)\n", mgr.EmbedderModelName(), mgr.Embedder().Dimension())
+	fmt.Printf("• Embedding Engine: %s (%d-dim)\n", embedModel, embedDim)
 	fmt.Println("• Interface: Model Context Protocol (MCP) over STDIO")
 }
 
