@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bonjoski/coppermind/pkg/daemon"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/gitscope"
 	"github.com/bonjoski/coppermind/pkg/hook"
@@ -579,6 +580,59 @@ func RunDiagnosticsWithOptions(ctx context.Context, opts DoctorOptions) *DoctorR
 				"13. Git Episodic Hook Status",
 				StatusInfo,
 				fmt.Sprintf("Optional git hooks not installed in %s (run `coppermind hook install`)", gitCtx.RepoName),
+				time.Since(start),
+			))
+		}
+	}
+
+	// Pillar 14: Daemon UDS & PID Hygiene
+	start = time.Now()
+	sockPath := filepath.Join(vaultCtx.DataDir, "coppermind.sock")
+	dInfo, dErr := daemon.CheckStatus(sockPath, opts.Fix)
+	if dErr != nil {
+		report.Pillars = append(report.Pillars, makePillar(
+			"14. Daemon UDS & PID Hygiene",
+			StatusFail,
+			fmt.Sprintf("Unsafe daemon control path: %v", dErr),
+			time.Since(start),
+		))
+	} else if dInfo.StaleCleaned {
+		report.FixesApplied = append(report.FixesApplied, fmt.Sprintf("cleaned stale daemon socket/PID at %s", sockPath))
+		report.Pillars = append(report.Pillars, makePillar(
+			"14. Daemon UDS & PID Hygiene",
+			StatusPass,
+			fmt.Sprintf("Cleaned stale daemon UDS/PID files at %s", sockPath),
+			time.Since(start),
+		))
+	} else if dInfo.Running && dInfo.Healthy {
+		report.Pillars = append(report.Pillars, makePillar(
+			"14. Daemon UDS & PID Hygiene",
+			StatusPass,
+			dInfo.Message,
+			time.Since(start),
+		))
+	} else if dInfo.Running && !dInfo.Healthy {
+		report.Pillars = append(report.Pillars, makePillar(
+			"14. Daemon UDS & PID Hygiene",
+			StatusWarn,
+			fmt.Sprintf("%s; run `coppermind daemon restart`", dInfo.Message),
+			time.Since(start),
+		))
+	} else {
+		_, sockStatErr := os.Lstat(sockPath)
+		_, pidStatErr := os.Lstat(sockPath + ".pid")
+		if sockStatErr == nil || pidStatErr == nil {
+			report.Pillars = append(report.Pillars, makePillar(
+				"14. Daemon UDS & PID Hygiene",
+				StatusWarn,
+				fmt.Sprintf("Stale daemon UDS/PID file present at %s (run `coppermind doctor --fix` or `coppermind daemon status`)", sockPath),
+				time.Since(start),
+			))
+		} else {
+			report.Pillars = append(report.Pillars, makePillar(
+				"14. Daemon UDS & PID Hygiene",
+				StatusInfo,
+				fmt.Sprintf("No background UDS daemon running (%s)", sockPath),
 				time.Since(start),
 			))
 		}

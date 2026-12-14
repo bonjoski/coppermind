@@ -90,15 +90,10 @@ type IngestResult struct {
 	QuarantinedCount int      `json:"quarantined_count"`
 }
 
-// IngestTrace deterministically extracts failed command episodes (exit_code != 0) paired with
-// subsequent exit-0 recovery commands into sanitized dead_end + troubleshooting memories linked
-// by a graph.RelCausedBy edge.
-func IngestTrace(ctx context.Context, mgr *brain.Manager, tracePath string, opts IngestOptions) (*IngestResult, error) {
-	if mgr == nil {
-		return nil, fmt.Errorf("brain manager is required")
-	}
+// ResolveAndValidateTracePath resolves a bare trace ID or path and fails closed on symlinks,
+// non-regular files, missing files, or files exceeding maxFileBytes.
+func ResolveAndValidateTracePath(tracePath string, maxFileBytes int64) (string, int64, error) {
 	trimmedArg := strings.TrimSpace(tracePath)
-	// Allow passing a bare Tinmind trace ID (e.g. tm-20261127-a81c) in addition to a file path.
 	if trimmedArg != "" && !strings.ContainsAny(trimmedArg, `/\`) {
 		if _, statErr := os.Lstat(trimmedArg); os.IsNotExist(statErr) {
 			if defaultDir, derr := tmtrace.DefaultTraceDir(); derr == nil {
@@ -114,25 +109,37 @@ func IngestTrace(ctx context.Context, mgr *brain.Manager, tracePath string, opts
 	}
 	absPath, err := filepath.Abs(trimmedArg)
 	if err != nil {
-		return nil, err
+		return "", 0, err
 	}
 	fi, err := os.Lstat(absPath)
 	if err != nil {
-		return nil, fmt.Errorf("cannot access trace %q: %w", absPath, err)
+		return "", 0, fmt.Errorf("cannot access trace %q: %w", absPath, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: %s", ErrTraceSymlinkRefused, absPath)
+		return "", 0, fmt.Errorf("%w: %s", ErrTraceSymlinkRefused, absPath)
 	}
 	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("trace path %q is not a regular file", absPath)
+		return "", 0, fmt.Errorf("trace path %q is not a regular file", absPath)
 	}
+	if maxFileBytes <= 0 {
+		maxFileBytes = DefaultMaxTraceBytes
+	}
+	if fi.Size() > maxFileBytes {
+		return "", 0, fmt.Errorf("%w (%d bytes > %d)", ErrTraceTooLarge, fi.Size(), maxFileBytes)
+	}
+	return absPath, fi.Size(), nil
+}
 
-	maxBytes := opts.MaxFileBytes
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxTraceBytes
+// IngestTrace deterministically extracts failed command episodes (exit_code != 0) paired with
+// subsequent exit-0 recovery commands into sanitized dead_end + troubleshooting memories linked
+// by a graph.RelCausedBy edge.
+func IngestTrace(ctx context.Context, mgr *brain.Manager, tracePath string, opts IngestOptions) (*IngestResult, error) {
+	if mgr == nil {
+		return nil, fmt.Errorf("brain manager is required")
 	}
-	if fi.Size() > maxBytes {
-		return nil, fmt.Errorf("%w (%d bytes > %d)", ErrTraceTooLarge, fi.Size(), maxBytes)
+	absPath, _, err := ResolveAndValidateTracePath(tracePath, opts.MaxFileBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	maxDecompressed := opts.MaxDecompressedBytes

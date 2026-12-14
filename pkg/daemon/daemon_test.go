@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -132,4 +133,38 @@ func TestDaemon_TCPListener(t *testing.T) {
 
 	// Give listener a moment to bind
 	time.Sleep(10 * time.Millisecond)
+}
+
+func TestDaemon_StopStaleAndSymlinkRefusal(t *testing.T) {
+	tmpDir := t.TempDir()
+	sockPath := filepath.Join(tmpDir, "coppermind.sock")
+	pidPath := sockPath + ".pid"
+
+	// 1. Stale unheld PID file cleaned cleanly by StopDaemonProcess
+	if err := os.WriteFile(pidPath, []byte("999999\n"), 0600); err != nil {
+		t.Fatalf("write pid: %v", err)
+	}
+	info, err := daemon.StopDaemonProcess(sockPath, time.Second)
+	if err != nil {
+		t.Fatalf("StopDaemonProcess failed on stale files: %v", err)
+	}
+	if info.Running || !info.StaleCleaned {
+		t.Errorf("expected Running=false StaleCleaned=true, got %+v", info)
+	}
+	if _, err := os.Lstat(pidPath); !os.IsNotExist(err) {
+		t.Errorf("expected stale PID file removed")
+	}
+
+	// 2. Symlink in control path fails closed without touching target
+	target := filepath.Join(t.TempDir(), "protected.txt")
+	_ = os.WriteFile(target, []byte("keep"), 0600)
+	if err := os.Symlink(target, pidPath); err != nil {
+		t.Fatalf("symlink failed: %v", err)
+	}
+	if _, err := daemon.StopDaemonProcess(sockPath, time.Second); err == nil {
+		t.Fatalf("expected StopDaemonProcess to refuse symlinked pid path")
+	}
+	if got, _ := os.ReadFile(target); string(got) != "keep" {
+		t.Errorf("target modified through symlink: %q", string(got))
+	}
 }

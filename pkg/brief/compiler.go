@@ -369,7 +369,7 @@ func (r *BriefResult) MarshalJSONOutput() (string, error) {
 func detectDirtyFiles(ctx context.Context, repoDir string) []string {
 	tctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
-	cmd := exec.CommandContext(tctx, "git", "status", "--porcelain")
+	cmd := exec.CommandContext(tctx, "git", "-c", "core.fsmonitor=", "status", "--porcelain")
 	if repoDir != "" {
 		cmd.Dir = repoDir
 	}

@@ -10,8 +10,18 @@ import (
 //  1. Explicit COPPERMIND_EMBEDDER=ollama|openai (wrapped in ResilientEmbedder)
 //  2. Explicit COPPERMIND_EMBEDDER=static OR auto-detected verified CMVEC1 pack at DefaultStaticModelPath()
 //  3. LocalHashEmbedder(128) zero-dependency offline fallback (with concept-cluster synonym expansion)
+// IsOfflineEnv reports whether COPPERMIND_OFFLINE disables all outbound network calls.
+func IsOfflineEnv() bool {
+	v := strings.TrimSpace(os.Getenv("COPPERMIND_OFFLINE"))
+	return strings.EqualFold(v, "1") || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+}
+
 func NewEmbedderFromEnv() Embedder {
+	offline := IsOfflineEnv()
 	provider := strings.ToLower(strings.TrimSpace(os.Getenv("COPPERMIND_EMBEDDER")))
+	if offline && (provider == "ollama" || provider == "openai") {
+		provider = "static"
+	}
 
 	switch provider {
 	case "ollama":
@@ -66,6 +76,9 @@ func NewEmbedderFromEnv() Embedder {
 // opening/loading full static weights into memory (for sub-25ms read-only status/doctor).
 func InspectConfiguredModel() (string, int) {
 	provider := strings.ToLower(strings.TrimSpace(os.Getenv("COPPERMIND_EMBEDDER")))
+	if IsOfflineEnv() && (provider == "ollama" || provider == "openai") {
+		provider = "static"
+	}
 	switch provider {
 	case "ollama":
 		m := strings.TrimSpace(os.Getenv("COPPERMIND_OLLAMA_MODEL"))

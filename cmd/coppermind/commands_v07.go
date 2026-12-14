@@ -98,7 +98,21 @@ Actions:
 		url := fs.String("url", "", "Remote HTTPS URL for a CMVEC2 pack (requires --sha512 or --sha256)")
 		sha512Pin := fs.String("sha512", "", "Expected SHA-512 hex digest pin (recommended CNSA 2.0)")
 		sha256Pin := fs.String("sha256", "", "Expected legacy SHA-256 hex digest pin (transition alias)")
-		parseFlagsOrExit(fs, args[1:], "Usage: coppermind models pull [--from-file <path> | --url <https> --sha512 <hex>] [alias]")
+		offlineFlag := fs.Bool("offline", false, "Block remote HTTPS downloads (fail closed exit 10)")
+		asJSON := fs.Bool("json", false, "Emit result as JSON")
+		quiet := fs.Bool("quiet", false, "Suppress non-essential output")
+		fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
+		parseFlagsOrExit(fs, args[1:], "Usage: coppermind models pull [--from-file <path> | --url <https> --sha512 <hex>] [--offline] [--json] [-q] [alias]")
+
+		if strings.TrimSpace(*url) != "" && (*offlineFlag || isOfflineMode()) {
+			exitError(
+				ExitPolicyBlocked,
+				"OFFLINE_MODE_BLOCKED",
+				fmt.Sprintf("blocked remote 'models pull --url %s' in --offline mode (fail-closed network denial)", strings.TrimSpace(*url)),
+				"Use '--from-file <local.cmvec>' for offline pack installation or unset COPPERMIND_OFFLINE / --offline.",
+				*asJSON,
+			)
+		}
 
 		alias := "sovereign-dev-256"
 		if fs.NArg() > 0 {
@@ -111,10 +125,22 @@ Actions:
 
 		emb, sum, err := embedding.InstallStaticModel(context.Background(), alias, *outPath, *fromFile, *url, pin)
 		if err != nil {
-			exitForError(err, "Provide --from-file or --url with a matching --sha512 digest.", false)
+			exitForError(err, "Provide --from-file or --url with a matching --sha512 digest.", *asJSON)
 		}
-		fmt.Printf("✓ Installed verified CMVEC2 static embedder %q\n  • Path:   %s\n  • Dim:    %d (vocab=%d)\n  • SHA512: %s\n  • Next:   coppermind reindex-vectors\n",
-			emb.ModelName(), *outPath, emb.Dimension(), emb.VocabSize(), sum)
+		if *asJSON {
+			printJSON(map[string]any{
+				"model":      emb.ModelName(),
+				"out_path":   *outPath,
+				"dimension":  emb.Dimension(),
+				"vocab_size": emb.VocabSize(),
+				"sha512":     sum,
+			})
+			return
+		}
+		if !*quiet {
+			fmt.Printf("✓ Installed verified CMVEC2 static embedder %q\n  • Path:   %s\n  • Dim:    %d (vocab=%d)\n  • SHA512: %s\n  • Next:   coppermind reindex-vectors\n",
+				emb.ModelName(), *outPath, emb.Dimension(), emb.VocabSize(), sum)
+		}
 
 	default:
 		exitError(ExitUsage, "UNKNOWN_ACTION", fmt.Sprintf("Unknown models action %q (expected list or pull)", action), "Run 'coppermind models --help' for usage.", hasJSONFlag(args))
@@ -489,6 +515,9 @@ Actions:
 	maxNodes := fs.Int("max-nodes", lenses.ConsolidationMaxCandidates, "Max episodic candidates (<=30)")
 	token := fs.String("token", "", "HMAC eval_token (for submit)")
 	payload := fs.String("json", "", "Strict JSON consolidation payload (for submit)")
+	dryRun := fs.Bool("dry-run", false, "Preview submit payload validation without mutating the vault")
+	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
+	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
 	parseFlagsOrExit(fs, args[1:], helpText)
 
 	mgr, activeProj, err := initManager(*dataDir, *project)
@@ -508,16 +537,34 @@ Actions:
 		if err != nil {
 			exitForError(err, "", false)
 		}
-		printJSON(bundle)
+		if !*quiet {
+			printJSON(bundle)
+		}
 	case "submit":
 		if strings.TrimSpace(*token) == "" || strings.TrimSpace(*payload) == "" {
 			exitError(ExitUsage, "MISSING_FLAGS", "--token and --json are required for 'consolidate submit'", "Usage: coppermind consolidate submit --token <eval_token> --json '<json>'", false)
+		}
+		if *dryRun {
+			var parsed map[string]any
+			if jErr := json.Unmarshal([]byte(*payload), &parsed); jErr != nil {
+				exitError(ExitUsage, "INVALID_JSON", fmt.Sprintf("invalid consolidation JSON payload: %v", jErr), "Supply valid JSON matching {\"learnings\":[...],\"contradictions\":[...]}.", false)
+			}
+			if !*quiet {
+				printJSON(map[string]any{
+					"project":       activeProj,
+					"dry_run":       true,
+					"valid_payload": true,
+				})
+			}
+			return
 		}
 		res, err := ev.SubmitConsolidation(context.Background(), mgr, activeProj, *token, *payload, *session)
 		if err != nil {
 			exitForError(err, "", false)
 		}
-		printJSON(res)
+		if !*quiet {
+			printJSON(res)
+		}
 	default:
 		exitError(ExitUsage, "UNKNOWN_ACTION", fmt.Sprintf("Unknown consolidate action %q (expected prepare or submit)", action), "Run 'coppermind consolidate --help' for usage.", false)
 	}
@@ -897,20 +944,47 @@ func runWatch(args []string) {
 func runIngestFlightdeck(args []string) {
 	fs := newFlagSet("ingest-tinmind")
 	dataDir := fs.String("data-dir", "", "Data directory")
-	project := fs.String("project", "", "Project vault")
+	projectFlag := fs.String("project", "", "Project vault")
 	session := fs.String("session", "tinmind", "Target session ID")
 	repo := fs.String("repo", "", "Optional git_repo metadata override")
+	dryRun := fs.Bool("dry-run", false, "Validate trace path and inspect metadata without writing to the vault")
 	asJSON := fs.Bool("json", false, "Emit ingestion report as JSON")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
 	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind ingest-tinmind [--project <vault>] [--repo <name>] [--json] [-q] <trace-id | trace.jsonl | trace.jsonl.zst>\n\nIngest Tinmind traces (64 MiB bounded zstd decompression cap, TAINT_EXTERNAL_USER provenance).")
+	parseFlagsOrExit(fs, args, "Usage: coppermind ingest-tinmind [--project <vault>] [--repo <name>] [--dry-run] [--json] [-q] <trace-id | trace.jsonl | trace.jsonl.zst>\n\nIngest Tinmind traces (64 MiB bounded zstd decompression cap, TAINT_EXTERNAL_USER provenance).")
 
 	if fs.NArg() == 0 {
 		exitError(ExitUsage, "MISSING_ARGUMENT", "trace ID or path is required", "Run 'coppermind ingest-tinmind --help' for usage.", *asJSON)
 	}
 	tracePath := fs.Arg(0)
 
-	mgr, activeProj, err := initManager(*dataDir, *project)
+	if *dryRun {
+		resolvedPath, sizeBytes, rErr := flightdeck.ResolveAndValidateTracePath(tracePath, 0)
+		if rErr != nil {
+			exitForError(rErr, "", *asJSON)
+		}
+		vCtx, vErr := project.ResolveActiveVaultLight(*dataDir, *projectFlag, "")
+		if vErr != nil {
+			exitForError(vErr, "", *asJSON)
+		}
+		if *asJSON {
+			printJSON(map[string]any{
+				"project":    vCtx.VaultName,
+				"trace":      resolvedPath,
+				"session":    *session,
+				"size_bytes": sizeBytes,
+				"dry_run":    true,
+			})
+			return
+		}
+		if !*quiet {
+			fmt.Printf("✓ [dry-run] Would ingest Tinmind trace %q (%d bytes) into vault %q (session=%s); zero rows modified.\n",
+				resolvedPath, sizeBytes, vCtx.VaultName, *session)
+		}
+		return
+	}
+
+	mgr, activeProj, err := initManager(*dataDir, *projectFlag)
 	if err != nil {
 		exitForError(err, "", *asJSON)
 	}

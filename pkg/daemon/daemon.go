@@ -49,6 +49,7 @@ type Config struct {
 type StatusInfo struct {
 	Running      bool   `json:"running"`
 	Healthy      bool   `json:"healthy"`
+	LockHeld     bool   `json:"lock_held,omitempty"`
 	SocketPath   string `json:"socket_path"`
 	PID          int    `json:"pid,omitempty"`
 	StaleCleaned bool   `json:"stale_cleaned"`
@@ -171,7 +172,11 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if d.cfg.SocketPath != "" {
 		_ = os.MkdirAll(filepath.Dir(d.cfg.SocketPath), 0700)
 		lockPath := d.cfg.SocketPath + ".lock"
-		lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+		pidPath := d.cfg.SocketPath + ".pid"
+		if err := ensureNoSymlinks(d.cfg.SocketPath, pidPath, lockPath); err != nil {
+			return err
+		}
+		lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 		if err != nil {
 			return fmt.Errorf("failed opening daemon lock file %s: %w", lockPath, err)
 		}
@@ -181,9 +186,12 @@ func (d *Daemon) Start(ctx context.Context) error {
 		}
 		d.lockFile = lf
 
-		// Lock acquired: safe to clean up any stale socket and record our PID.
+		// Lock acquired: safe to clean up any stale socket and record our PID without following symlinks.
 		_ = os.Remove(d.cfg.SocketPath)
-		_ = os.WriteFile(d.cfg.SocketPath+".pid", []byte(strconv.Itoa(os.Getpid())+"\n"), 0600)
+		if pf, pErr := os.OpenFile(pidPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0600); pErr == nil {
+			_, _ = pf.WriteString(strconv.Itoa(os.Getpid()) + "\n")
+			_ = pf.Close()
+		}
 
 		l, err := net.Listen("unix", d.cfg.SocketPath)
 		if err != nil {
@@ -192,7 +200,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 			d.lockFile = nil
 			return fmt.Errorf("failed to bind unix socket at %s: %w", d.cfg.SocketPath, err)
 		}
-		_ = os.Chmod(d.cfg.SocketPath, 0600)
+		if sfi, lErr := os.Lstat(d.cfg.SocketPath); lErr == nil && sfi.Mode()&os.ModeSymlink == 0 {
+			_ = os.Chmod(d.cfg.SocketPath, 0600)
+		}
 		d.udsListener = l
 
 		d.wg.Add(1)
@@ -313,6 +323,18 @@ func (d *Daemon) Stop() error {
 	return nil
 }
 
+func ensureNoSymlinks(paths ...string) error {
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("security policy violation: refusing symlink in daemon control path %s", p)
+		}
+	}
+	return nil
+}
+
 // CheckStatus probes a Coppermind UDS daemon using non-blocking flock and JSON-RPC ping,
 // optionally cleaning up stale UDS/PID files when no live daemon holds the lock.
 func CheckStatus(socketPath string, cleanupStale bool) (*StatusInfo, error) {
@@ -325,16 +347,17 @@ func CheckStatus(socketPath string, cleanupStale bool) (*StatusInfo, error) {
 
 	pidPath := socketPath + ".pid"
 	lockPath := socketPath + ".lock"
+	if err := ensureNoSymlinks(socketPath, pidPath, lockPath); err != nil {
+		return info, err
+	}
 
-	if rawPID, err := os.ReadFile(pidPath); err == nil {
-		if p, pErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); pErr == nil && p > 0 {
-			info.PID = p
-		}
+	if pid, uidOK := readSafePIDFile(pidPath); uidOK && pid > 0 {
+		info.PID = pid
 	}
 
 	// Probe flock non-blockingly if lock file exists
 	lockHeld := false
-	if lf, err := os.OpenFile(lockPath, os.O_RDWR, 0600); err == nil {
+	if lf, err := os.OpenFile(lockPath, os.O_RDWR|syscall.O_NOFOLLOW, 0600); err == nil {
 		if flockErr := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); flockErr != nil {
 			lockHeld = true
 		} else {
@@ -344,6 +367,7 @@ func CheckStatus(socketPath string, cleanupStale bool) (*StatusInfo, error) {
 	}
 
 	if lockHeld {
+		info.LockHeld = true
 		info.Running = true
 		if pingUnixSocket(socketPath) {
 			info.Healthy = true
@@ -365,13 +389,13 @@ func CheckStatus(socketPath string, cleanupStale bool) (*StatusInfo, error) {
 
 	// Not running: clean up stale socket / PID files if present
 	staleFound := false
-	if _, err := os.Lstat(socketPath); err == nil {
+	if fi, err := os.Lstat(socketPath); err == nil && fi.Mode()&os.ModeSymlink == 0 {
 		staleFound = true
 		if cleanupStale {
 			_ = os.Remove(socketPath)
 		}
 	}
-	if _, err := os.Lstat(pidPath); err == nil {
+	if fi, err := os.Lstat(pidPath); err == nil && fi.Mode()&os.ModeSymlink == 0 {
 		staleFound = true
 		if cleanupStale {
 			_ = os.Remove(pidPath)
@@ -385,6 +409,52 @@ func CheckStatus(socketPath string, cleanupStale bool) (*StatusInfo, error) {
 		info.Message = fmt.Sprintf("Coppermind daemon is stopped (%s)", socketPath)
 	}
 	return info, nil
+}
+
+// StopDaemonProcess signals a running flock-backed UDS daemon with SIGTERM, waits up to timeout
+// for the flock to release, and cleans up non-symlink stale socket/PID files.
+func StopDaemonProcess(socketPath string, timeout time.Duration) (*StatusInfo, error) {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	st, err := CheckStatus(socketPath, true)
+	if err != nil {
+		return st, err
+	}
+	if !st.Running {
+		return st, nil
+	}
+	if !st.LockHeld {
+		return st, fmt.Errorf("daemon socket %s has no held flock; refusing unverified SIGTERM", socketPath)
+	}
+	if st.PID <= 1 {
+		return st, fmt.Errorf("daemon lock held at %s but valid PID missing in %s.pid", socketPath, socketPath)
+	}
+	if st.PID == os.Getpid() {
+		return st, fmt.Errorf("refusing to SIGTERM current process (pid=%d)", st.PID)
+	}
+	if err := ensureNoSymlinks(socketPath, socketPath+".pid", socketPath+".lock"); err != nil {
+		return st, err
+	}
+	if err := syscall.Kill(st.PID, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return st, fmt.Errorf("failed signaling daemon pid %d: %w", st.PID, err)
+	}
+
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		after, err := CheckStatus(socketPath, true)
+		if err != nil {
+			return after, err
+		}
+		if !after.Running {
+			after.PID = st.PID
+			after.StaleCleaned = true
+			after.Message = fmt.Sprintf("Stopped Coppermind daemon (pid=%d, socket=%s)", st.PID, socketPath)
+			return after, nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return st, fmt.Errorf("timed out waiting %v for daemon pid %d to release %s", timeout, st.PID, socketPath)
 }
 
 func pingUnixSocket(socketPath string) bool {
@@ -437,4 +507,28 @@ func generateCSPRNGToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+func readSafePIDFile(pidPath string) (int, bool) {
+	f, err := os.OpenFile(pidPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return 0, false
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Getuid()) {
+		return 0, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 32))
+	if err != nil {
+		return 0, false
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || p <= 0 {
+		return 0, false
+	}
+	return p, true
 }

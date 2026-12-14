@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
+	"github.com/bonjoski/coppermind/pkg/brief"
 	"github.com/bonjoski/coppermind/pkg/capsule"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/gitscope"
@@ -322,6 +323,21 @@ func registeredToolDefs() []ToolDef {
 			}`),
 		},
 		{
+			Name:        "coppermind_brief",
+			Description: "Compile a deterministic <=800-token 4-slot workspace context brief (invariants, open alerts/inbox, recent decisions/dead-ends, active handoffs & mentor nudges) using read-only SQLite WAL queries.",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"project": { "type": "string", "description": "Optional isolated project vault name (e.g. github, personal, work)." },
+					"scope": { "type": "string", "description": "Optional canonical hierarchical scope within the vault." },
+					"scope_mode": { "type": "string", "enum": ["ancestors", "exact", "subtree", "lineage", "all"], "description": "Scope matching mode (default: ancestors)." },
+					"max_tokens": { "type": "integer", "description": "Token budget ceiling (default and hard cap: 800)." },
+					"include_why": { "type": "boolean", "description": "Include retrieval provenance metadata explaining why each slot item was included." },
+					"repo_dir": { "type": "string", "description": "Optional repository root directory for git branch/dirty-file detection." }
+				}
+			}`),
+		},
+		{
 			Name:        "coppermind_dispatch_task",
 			Description: "Dispatch an asynchronous memory workflow onto the RabbitMQ/AMQP message bus (e.g. session reflection, memory defragmentation, or analytical lens reflection).",
 			InputSchema: json.RawMessage(`{
@@ -427,6 +443,8 @@ func (s *Server) handleToolsCall(ctx context.Context, msg *JSONRPCMessage) *JSON
 		result, err = s.callDispatchTask(ctx, params.Arguments)
 	case "coppermind_status":
 		result, err = s.callStatus(ctx)
+	case "coppermind_brief":
+		result, err = s.callBrief(ctx, params.Arguments)
 	case "coppermind_lens_prepare":
 		result, err = s.callLensPrepare(ctx, params.Arguments, params.Meta)
 	case "coppermind_lens_submit":
@@ -1173,6 +1191,48 @@ func (s *Server) callStatus(ctx context.Context) (*ToolCallResult, error) {
 	return &ToolCallResult{
 		Content: []TextContent{{Type: "text", Text: status}},
 	}, nil
+}
+
+func (s *Server) callBrief(ctx context.Context, args json.RawMessage) (*ToolCallResult, error) {
+	var input struct {
+		Project    string `json:"project"`
+		Scope      string `json:"scope"`
+		ScopeMode  string `json:"scope_mode"`
+		MaxTokens  int    `json:"max_tokens"`
+		IncludeWhy bool   `json:"include_why"`
+		RepoDir    string `json:"repo_dir"`
+	}
+	if len(bytesTrimSpace(args)) > 0 {
+		if err := json.Unmarshal(args, &input); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+
+	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	res, err := brief.Compile(ctx, mgr, brief.BriefRequest{
+		RepoDir:    strings.TrimSpace(input.RepoDir),
+		Scope:      strings.TrimSpace(input.Scope),
+		ScopeMode:  strings.TrimSpace(input.ScopeMode),
+		IncludeWhy: input.IncludeWhy,
+		MaxTokens:  input.MaxTokens,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("validation failed: %w", err)
+	}
+
+	return &ToolCallResult{
+		Content:           []TextContent{{Type: "text", Text: res.Markdown}},
+		StructuredContent: res,
+	}, nil
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
 }
 
 type canonicalPromptSpec struct {

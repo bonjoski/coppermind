@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,7 +10,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
 )
 
-func TestDoctor_13PillarsAndCleanHomeWAL(t *testing.T) {
+func TestDoctor_14PillarsAndCleanHomeWAL(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	cleanCwd := t.TempDir()
@@ -27,8 +28,8 @@ func TestDoctor_13PillarsAndCleanHomeWAL(t *testing.T) {
 		DataDir: tmpDir,
 		Cwd:     cleanCwd,
 	})
-	if len(rep.Pillars) != 13 {
-		t.Fatalf("expected 13 diagnostic pillars, got %d", len(rep.Pillars))
+	if len(rep.Pillars) != 14 {
+		t.Fatalf("expected 14 diagnostic pillars, got %d", len(rep.Pillars))
 	}
 	if rep.VaultName != "default" {
 		t.Errorf("expected clean-slate vault name 'default', got %q", rep.VaultName)
@@ -89,5 +90,44 @@ func TestDoctor_LegacyRootDBMigrationAndBackwardCompat(t *testing.T) {
 		if p.Status == StatusFail {
 			t.Errorf("diagnostic pillar failed: %s - %s", p.Name, p.Message)
 		}
+	}
+}
+
+func TestDoctor_DaemonUDSHygieneAndSymlinkRefusal(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	cleanCwd := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("COPPERMIND_PROFILE", "local")
+
+	// 1. Stale regular PID file triggers WARN without --fix, cleaned with --fix
+	stalePID := filepath.Join(tmpDir, "coppermind.sock.pid")
+	if err := os.WriteFile(stalePID, []byte("999999\n"), 0600); err != nil {
+		t.Fatalf("write stale pid: %v", err)
+	}
+	repWarn := RunDiagnosticsWithOptions(ctx, DoctorOptions{DataDir: tmpDir, Cwd: cleanCwd})
+	last := repWarn.Pillars[len(repWarn.Pillars)-1]
+	if last.Status != StatusWarn {
+		t.Errorf("expected WARN on stale PID without --fix, got %s (%s)", last.Status, last.Message)
+	}
+	repFix := RunDiagnosticsWithOptions(ctx, DoctorOptions{DataDir: tmpDir, Cwd: cleanCwd, Fix: true})
+	lastFix := repFix.Pillars[len(repFix.Pillars)-1]
+	if lastFix.Status != StatusPass {
+		t.Errorf("expected PASS after --fix stale cleanup, got %s (%s)", lastFix.Status, lastFix.Message)
+	}
+	if _, err := os.Lstat(stalePID); !os.IsNotExist(err) {
+		t.Errorf("expected stale PID to be removed by doctor --fix")
+	}
+
+	// 2. Symlink in daemon control path must FAIL closed even with --fix
+	victim := filepath.Join(t.TempDir(), "victim")
+	_ = os.WriteFile(victim, []byte("do-not-touch"), 0600)
+	if err := os.Symlink(victim, stalePID); err != nil {
+		t.Fatalf("symlink failed: %v", err)
+	}
+	repSym := RunDiagnosticsWithOptions(ctx, DoctorOptions{DataDir: tmpDir, Cwd: cleanCwd, Fix: true})
+	lastSym := repSym.Pillars[len(repSym.Pillars)-1]
+	if lastSym.Status != StatusFail {
+		t.Errorf("expected FAIL closed on symlink daemon control path, got %s (%s)", lastSym.Status, lastSym.Message)
 	}
 }

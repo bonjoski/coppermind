@@ -131,8 +131,21 @@ func TestADV_AllSubcommandsHelpPOSIXStreams(t *testing.T) {
 			t.Errorf("root --help missing workflow tier %q", tier)
 		}
 	}
-	if !strings.Contains(rootRes.stdout, "[interactive]") || !strings.Contains(rootRes.stdout, "[destructive]") {
-		t.Errorf("root --help missing [interactive]/[destructive] annotations")
+	if !strings.Contains(rootRes.stdout, "[interactive]") || !strings.Contains(rootRes.stdout, "[destructive]") || !strings.Contains(rootRes.stdout, "[network]") {
+		t.Errorf("root --help missing [interactive]/[destructive]/[network] annotations")
+	}
+	if !strings.Contains(rootRes.stdout, "--help-all") {
+		t.Errorf("trimmed root --help missing --help-all pointer")
+	}
+
+	helpAllRes := runCLI(t, bin, cwd, env, "", "--help-all")
+	if helpAllRes.exitCode != 0 || helpAllRes.stderr != "" {
+		t.Fatalf("--help-all failed: exit=%d stderr=%q", helpAllRes.exitCode, helpAllRes.stderr)
+	}
+	for _, spec := range cliCommands {
+		if !strings.Contains(helpAllRes.stdout, spec.Name) {
+			t.Errorf("--help-all missing command %q", spec.Name)
+		}
 	}
 
 	// Table-driven check across ALL registered subcommands (36 commands)
@@ -890,5 +903,96 @@ func TestLLMsTxtMatchesRegistry(t *testing.T) {
 	}
 	if string(actualBytes) != expected {
 		t.Fatalf("DRIFT: root llms.txt does not match GenerateLLMsTxt() from live CLI & MCP registries.\n--- GOT ---\n%s\n--- WANT ---\n%s", string(actualBytes), expected)
+	}
+}
+
+func TestADV_CapabilitiesOfflineStatus4QueuesAndDryRun(t *testing.T) {
+	bin := getTestBinary(t)
+	home := t.TempDir()
+	cwd := t.TempDir()
+	env := map[string]string{"HOME": home, "COPPERMIND_PROFILE": "local"}
+
+	// 1. capabilities --json (<50ms static UB-CAP-v1)
+	capRes := runCLI(t, bin, cwd, env, "", "capabilities", "--json")
+	if capRes.exitCode != 0 || capRes.stderr != "" {
+		t.Fatalf("capabilities --json failed: exit=%d stderr=%q", capRes.exitCode, capRes.stderr)
+	}
+	var capObj map[string]any
+	if err := json.Unmarshal([]byte(capRes.stdout), &capObj); err != nil {
+		t.Fatalf("invalid capabilities JSON: %v", err)
+	}
+	if capObj["schema"] != "ub-cap-v1" || !strings.Contains(capRes.stdout, `"coppermind_brief"`) {
+		t.Errorf("capabilities JSON missing ub-cap-v1 or coppermind_brief: %s", capRes.stdout)
+	}
+
+	// 2. Fail-closed global --offline (exit 10)
+	offRadar := runCLI(t, bin, cwd, env, "", "--offline", "radar", "sync", "--enable", "--json")
+	if offRadar.exitCode != ExitPolicyBlocked || !strings.Contains(offRadar.stderr, "OFFLINE_MODE_BLOCKED") {
+		t.Errorf("expected offline radar sync --enable exit %d, got %d (stderr=%q)", ExitPolicyBlocked, offRadar.exitCode, offRadar.stderr)
+	}
+	offModels := runCLI(t, bin, cwd, env, "", "--offline", "models", "pull", "--url", "https://example.com/a.cmvec", "--sha512", strings.Repeat("a", 128), "--json")
+	if offModels.exitCode != ExitPolicyBlocked || !strings.Contains(offModels.stderr, "OFFLINE_MODE_BLOCKED") {
+		t.Errorf("expected offline models pull --url exit %d, got %d (stderr=%q)", ExitPolicyBlocked, offModels.exitCode, offModels.stderr)
+	}
+
+	// 3. status --json surfaces 4 curation queues + vacuumable_records
+	stRes := runCLI(t, bin, cwd, env, "", "status", "--json")
+	if stRes.exitCode != 0 {
+		t.Fatalf("status --json failed: exit=%d stderr=%q", stRes.exitCode, stRes.stderr)
+	}
+	var stObj map[string]any
+	if err := json.Unmarshal([]byte(stRes.stdout), &stObj); err != nil {
+		t.Fatalf("invalid status JSON: %v", err)
+	}
+	for _, field := range []string{"pending_inbox", "open_observations", "pending_proposals", "episodic_awaiting_consolidate", "vacuumable_records"} {
+		if _, ok := stObj[field]; !ok {
+			t.Errorf("status --json missing curation queue field %q", field)
+		}
+	}
+
+	// 4. Non-mutating --dry-run on seed, index, ingest-tinmind, hook install
+	seedDoc := filepath.Join(cwd, "note.md")
+	_ = os.WriteFile(seedDoc, []byte("# Title\n\nhello\n"), 0600)
+	for _, args := range [][]string{
+		{"seed", "--dry-run", "--json", seedDoc},
+		{"index", "--dir", cwd, "--dry-run", "--json"},
+		{"ingest-tinmind", "--dry-run", "--json", seedDoc},
+		{"hook", "install", "--repo", cwd, "--dry-run", "--json"},
+	} {
+		r := runCLI(t, bin, cwd, env, "", args...)
+		if r.exitCode != 0 || !strings.Contains(r.stdout, `"dry_run": true`) {
+			t.Errorf("coppermind %v --dry-run failed: exit=%d stdout=%q stderr=%q", args, r.exitCode, r.stdout, r.stderr)
+		}
+	}
+
+	// 5. Offline embedder & router fail closed on COPPERMIND_OFFLINE=yes
+	t.Setenv("COPPERMIND_OFFLINE", "yes")
+	t.Setenv("COPPERMIND_EMBEDDER", "openai")
+	if modelName, _ := embedding.InspectConfiguredModel(); strings.Contains(modelName, "text-embedding") {
+		t.Errorf("InspectConfiguredModel ignored COPPERMIND_OFFLINE=yes, got %q", modelName)
+	}
+	if emb := embedding.NewEmbedderFromEnv(); strings.Contains(embedding.ModelNameFor(emb), "text-embedding") {
+		t.Errorf("NewEmbedderFromEnv ignored COPPERMIND_OFFLINE=yes, got %q", embedding.ModelNameFor(emb))
+	}
+	if _, rErr := initRouter().Complete(context.Background(), nil); rErr == nil || !strings.Contains(rErr.Error(), "offline") {
+		t.Errorf("initRouter ignored COPPERMIND_OFFLINE=yes, got err=%v", rErr)
+	}
+
+	// 6. --dry-run must still fail closed on nonexistent paths
+	badIdx := runCLI(t, bin, cwd, env, "", "index", "--dir", filepath.Join(cwd, "does-not-exist"), "--dry-run", "--json")
+	if badIdx.exitCode == 0 {
+		t.Errorf("expected index --dry-run on nonexistent dir to fail non-zero")
+	}
+	badIng := runCLI(t, bin, cwd, env, "", "ingest-tinmind", "--dry-run", "--json", filepath.Join(cwd, "missing.jsonl"))
+	if badIng.exitCode == 0 {
+		t.Errorf("expected ingest-tinmind --dry-run on missing file to fail non-zero")
+	}
+
+	// 7. daemon stop cleans stale PID/socket safely
+	staleSock := filepath.Join(t.TempDir(), "stale.sock")
+	_ = os.WriteFile(staleSock+".pid", []byte("999999\n"), 0600)
+	stopRes := runCLI(t, bin, cwd, env, "", "daemon", "stop", "--socket", staleSock, "--json")
+	if stopRes.exitCode != 0 || !strings.Contains(stopRes.stdout, `"stale_cleaned": true`) {
+		t.Errorf("daemon stop stale failed: exit=%d stdout=%q stderr=%q", stopRes.exitCode, stopRes.stdout, stopRes.stderr)
 	}
 }

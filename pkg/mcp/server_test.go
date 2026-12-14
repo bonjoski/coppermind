@@ -222,3 +222,57 @@ func TestMCPServer_RequirementsRecallEndToEnd(t *testing.T) {
 		t.Fatalf("expected 0 persisted memory nodes after ephemeral requirements recall, got %d", count)
 	}
 }
+
+func TestMCPServer_CoppermindBriefEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "mcp_brief_test.db")
+
+	store, err := sqlite.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer store.Close()
+
+	manager := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	_, err = manager.Remember(ctx, brain.RememberRequest{
+		Category: "architecture",
+		Scope:    "platform/core",
+		Content:  "All SQLite writes use single-writer WAL mode",
+	})
+	if err != nil {
+		t.Fatalf("remember failed: %v", err)
+	}
+
+	var inBuf, outBuf bytes.Buffer
+	server := NewServer(manager, &outBuf)
+	inBuf.WriteString(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}` + "\n")
+	inBuf.WriteString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coppermind_brief","arguments":{"scope":"platform/core","scope_mode":"ancestors","max_tokens":400,"include_why":true}}}` + "\n")
+
+	if err := server.ServeSTDIO(ctx, &inBuf); err != nil {
+		t.Fatalf("ServeSTDIO failed: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %s", len(lines), outBuf.String())
+	}
+	if !strings.Contains(lines[0], `"coppermind_brief"`) {
+		t.Errorf("tools/list missing coppermind_brief: %s", lines[0])
+	}
+
+	var resp JSONRPCMessage
+	if err := json.Unmarshal([]byte(lines[1]), &resp); err != nil {
+		t.Fatalf("unmarshal brief response: %v", err)
+	}
+	var res ToolCallResult
+	if err := json.Unmarshal(resp.Result, &res); err != nil {
+		t.Fatalf("unmarshal ToolCallResult: %v", err)
+	}
+	if res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "<coppermind_brief") {
+		t.Fatalf("expected <coppermind_brief> markdown result, got: %+v", res)
+	}
+	if !strings.Contains(res.Content[0].Text, "single-writer WAL") {
+		t.Errorf("expected brief to include matching scope invariant, got:\n%s", res.Content[0].Text)
+	}
+}

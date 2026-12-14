@@ -58,6 +58,26 @@ func NewLiteLLMRouter(endpoint, apiKey string) *LiteLLMRouter {
 	return NewLiteLLMRouterWithModel(endpoint, apiKey, "default")
 }
 
+// offlineRouter fails closed without touching any socket or HTTP client.
+type offlineRouter struct{}
+
+// NewOfflineRouter returns a zero-network fail-closed ModelRouter for --offline sessions.
+func NewOfflineRouter() ModelRouter {
+	return &offlineRouter{}
+}
+
+func (r *offlineRouter) Complete(context.Context, *CompletionRequest) (*CompletionResponse, error) {
+	return nil, fmt.Errorf("network policy violation: remote model completion blocked in --offline mode")
+}
+
+func (r *offlineRouter) Reflect(context.Context, string, []*brain.MemoryNode) (string, error) {
+	return "", fmt.Errorf("network policy violation: remote model reflection blocked in --offline mode")
+}
+
+func (r *offlineRouter) DistillDecisions(context.Context, string, []*brain.MemoryNode) (string, error) {
+	return "", fmt.Errorf("network policy violation: remote model distillation blocked in --offline mode")
+}
+
 // NewLiteLLMRouterWithModel creates a new router targeting an endpoint with a specific model.
 func NewLiteLLMRouterWithModel(endpoint, apiKey, defaultModel string) *LiteLLMRouter {
 	if endpoint == "" {

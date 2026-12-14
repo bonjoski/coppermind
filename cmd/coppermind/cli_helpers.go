@@ -11,6 +11,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/capsule"
 	"github.com/bonjoski/coppermind/pkg/daemon"
+	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/flightdeck"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/security"
@@ -81,9 +82,34 @@ func hasJSONFlag(args []string) bool {
 	return false
 }
 
+func isOfflineMode(args ...string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--offline" || a == "-offline" || a == "--offline=true" {
+			return true
+		}
+	}
+	return embedding.IsOfflineEnv()
+}
+
+func requireOnlineOrExit(operation string, explicitJSON bool, args ...string) {
+	if isOfflineMode(args...) {
+		exitError(
+			ExitPolicyBlocked,
+			"OFFLINE_MODE_BLOCKED",
+			fmt.Sprintf("blocked %s in --offline mode (fail-closed network denial)", operation),
+			"Omit --offline (and unset COPPERMIND_OFFLINE) or supply local --from-file / cached capsules instead.",
+			explicitJSON,
+		)
+	}
+}
+
 func newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	fs.Bool("no-color", false, "Disable ANSI color styling")
 	return fs
 }
 
@@ -194,6 +220,9 @@ func parseFlagsOrExit(fs *flag.FlagSet, args []string, header string) {
 			}
 		}
 		exitErrorWithMeta(ExitUsage, "INVALID_FLAGS", err.Error(), hint, didYouMean, collectValidFlags(fs), hasJSONFlag(args))
+	}
+	if nc := fs.Lookup("no-color"); nc != nil && nc.Value.String() == "true" {
+		_ = os.Setenv("NO_COLOR", "1")
 	}
 }
 

@@ -76,6 +76,12 @@ func main() {
 		} else if strings.HasPrefix(args[0], "-profile=") {
 			_ = os.Setenv("COPPERMIND_PROFILE", strings.TrimPrefix(args[0], "-profile="))
 			args = args[1:]
+		} else if args[0] == "--offline" || args[0] == "-offline" || args[0] == "--offline=true" {
+			_ = os.Setenv("COPPERMIND_OFFLINE", "1")
+			args = args[1:]
+		} else if args[0] == "--no-color" || args[0] == "-no-color" || args[0] == "--no-color=true" {
+			_ = os.Setenv("NO_COLOR", "1")
+			args = args[1:]
 		} else {
 			break
 		}
@@ -159,10 +165,18 @@ func main() {
 		runStatus(cmdArgs)
 	case "completion":
 		runCompletion(cmdArgs)
+	case "capabilities":
+		runCapabilities(cmdArgs)
 	case "version", "--version", "-v":
 		runVersion(cmdArgs)
+	case "--help-all", "-help-all":
+		printFullUsage()
 	case "help", "--help", "-h":
-		printUsage()
+		if len(cmdArgs) > 0 && (cmdArgs[0] == "--all" || cmdArgs[0] == "-all" || cmdArgs[0] == "all") {
+			printFullUsage()
+		} else {
+			printUsage()
+		}
 	default:
 		if strings.HasPrefix(command, "-") {
 			exitError(
@@ -185,6 +199,33 @@ func main() {
 
 func printUsage() {
 	fmt.Fprint(os.Stdout, RenderRootUsage())
+}
+
+func printFullUsage() {
+	fmt.Fprint(os.Stdout, RenderFullUsage())
+}
+
+func runCapabilities(args []string) {
+	fs := newFlagSet("capabilities")
+	asJSON := fs.Bool("json", false, "Emit UB-CAP-v1 JSON capability descriptor")
+	quiet := fs.Bool("quiet", false, "Emit command names only")
+	fs.BoolVar(quiet, "q", false, "Emit command names only (alias)")
+	parseFlagsOrExit(fs, args, "Usage: coppermind capabilities [--json] [-q]\n\nEmit static UB-CAP-v1 capability descriptor (<5ms, zero DB or network I/O).")
+
+	desc := BuildCapabilitiesDescriptor()
+	if *asJSON {
+		printJSON(desc)
+		return
+	}
+	if *quiet {
+		for _, c := range cliCommands {
+			fmt.Println(c.Name)
+		}
+		return
+	}
+	fmt.Printf("Coppermind v%s (schema=ub-cap-v1, sqlite_schema=v%d, go=%s)\n", version.Version, version.SchemaVersion, runtime.Version())
+	fmt.Printf("CLI Commands (%d): core=%d | MCP Tools (%d)\n", len(cliCommands), 13, len(mcp.ToolNames()))
+	fmt.Println("Run 'coppermind capabilities --json' for the full machine-readable UB-CAP-v1 manifest.")
 }
 
 func runVersion(args []string) {
@@ -310,6 +351,9 @@ func initBroker() (queue.Broker, error) {
 }
 
 func initRouter() router.ModelRouter {
+	if isOfflineMode() {
+		return router.NewOfflineRouter()
+	}
 	dataDir := os.Getenv("COPPERMIND_DATA_DIR")
 	pm := project.NewManager(dataDir)
 	cfg, _ := pm.LoadConfig()
@@ -1119,40 +1163,100 @@ func runSeed(args []string) {
 	dataDir := fs.String("data-dir", "", "Data directory for database files")
 	projectFlag := fs.String("project", "", "Target project vault")
 	category := fs.String("category", "documentation", "Default category for ingested documents")
-	parseFlagsOrExit(fs, args, "Usage: coppermind seed [--category documentation] [--project <vault>] <path>\n\nIngest markdown files or directories into semantic memory.")
+	dryRun := fs.Bool("dry-run", false, "Preview markdown files eligible for seeding without writing to the vault")
+	asJSON := fs.Bool("json", false, "Emit seeding summary as JSON")
+	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
+	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
+	parseFlagsOrExit(fs, args, "Usage: coppermind seed [--category documentation] [--project <vault>] [--dry-run] [--json] [-q] <path>\n\nIngest markdown files or directories into semantic memory.")
 
 	rest := fs.Args()
 	if len(rest) == 0 {
-		exitError(ExitUsage, "MISSING_ARGUMENT", "path to markdown file or directory is required", "Run 'coppermind seed --help' for usage.", false)
+		exitError(ExitUsage, "MISSING_ARGUMENT", "path to markdown file or directory is required", "Run 'coppermind seed --help' for usage.", *asJSON)
 	}
 	targetPath := rest[0]
 
+	ctx := context.Background()
+	info, err := os.Lstat(targetPath)
+	if err != nil {
+		exitForError(err, "", *asJSON)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		exitError(ExitPolicyBlocked, "SYMLINK_REFUSED", fmt.Sprintf("security policy violation: symlink seed path refused fail-closed (%s)", targetPath), "Provide a real file or directory path.", *asJSON)
+	}
+
+	if *dryRun {
+		vCtx, vErr := project.ResolveActiveVaultLight(*dataDir, *projectFlag, "")
+		if vErr != nil {
+			exitForError(vErr, "", *asJSON)
+		}
+		fileCount := 1
+		if info.IsDir() {
+			fileCount = 0
+			_ = filepath.WalkDir(targetPath, func(_ string, d os.DirEntry, wErr error) error {
+				if wErr != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+					return nil
+				}
+				ext := strings.ToLower(filepath.Ext(d.Name()))
+				if ext == ".md" || ext == ".markdown" || ext == ".txt" {
+					fileCount++
+				}
+				return nil
+			})
+		}
+		if *asJSON {
+			printJSON(map[string]any{
+				"project":        vCtx.VaultName,
+				"path":           targetPath,
+				"category":       *category,
+				"dry_run":        true,
+				"eligible_files": fileCount,
+				"chunks_stored":  0,
+			})
+			return
+		}
+		if !*quiet {
+			fmt.Printf("✓ [dry-run] Would seed %d file(s) from %s into vault %q (category=%s); zero rows modified.\n", fileCount, targetPath, vCtx.VaultName, *category)
+		}
+		return
+	}
+
 	mgr, activeProj, err := initManager(*dataDir, *projectFlag)
 	if err != nil {
-		exitForError(err, "", false)
+		exitForError(err, "", *asJSON)
 	}
 	defer mgr.Close()
 
-	ctx := context.Background()
-	info, err := os.Stat(targetPath)
-	if err != nil {
-		exitForError(err, "", false)
-	}
-
 	var count int
 	if info.IsDir() {
-		fmt.Printf("Seeding Coppermind vault %q from directory %s...\n", activeProj, targetPath)
+		if !*quiet && !*asJSON {
+			fmt.Printf("Seeding Coppermind vault %q from directory %s...\n", activeProj, targetPath)
+		}
 		count, err = seeder.IngestDirectory(ctx, mgr, targetPath, *category)
 	} else {
-		fmt.Printf("Seeding Coppermind vault %q from file %s...\n", activeProj, targetPath)
+		if !*quiet && !*asJSON {
+			fmt.Printf("Seeding Coppermind vault %q from file %s...\n", activeProj, targetPath)
+		}
 		count, err = seeder.IngestFile(ctx, mgr, targetPath, *category)
 	}
 	if err != nil {
-		exitForError(err, "", false)
+		exitForError(err, "", *asJSON)
 	}
 
 	total, _ := mgr.Count(ctx, "")
-	fmt.Printf("✓ Successfully ingested %d knowledge chunks into vault %q! (Total memories: %d)\n", count, activeProj, total)
+	if *asJSON {
+		printJSON(map[string]any{
+			"project":        activeProj,
+			"path":           targetPath,
+			"category":       *category,
+			"dry_run":        false,
+			"chunks_stored":  count,
+			"total_memories": total,
+		})
+		return
+	}
+	if !*quiet {
+		fmt.Printf("✓ Successfully ingested %d knowledge chunks into vault %q! (Total memories: %d)\n", count, activeProj, total)
+	}
 }
 
 func runIndex(args []string) {
@@ -1165,25 +1269,82 @@ func runIndex(args []string) {
 	scopeFromConfig := fs.Bool("scope-from-config", false, "Resolve per-file scopes from repo-confined .coppermind.yaml")
 	maxChunks := fs.Int("max-chunks", 1000, "Maximum chunks to index")
 	chunkLines := fs.Int("chunk-lines", 50, "Lines per chunk")
+	dryRun := fs.Bool("dry-run", false, "Preview repository indexing without writing chunks to vault")
+	asJSON := fs.Bool("json", false, "Emit indexing summary as JSON")
 	noProgress := fs.Bool("no-progress", false, "Disable progress meter")
 	quiet := fs.Bool("quiet", false, "Suppress progress and status output")
 	fs.BoolVar(quiet, "q", false, "Suppress progress and status output (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind index [--dir .] [--scope <scope>] [--scope-from-config] [-q]\n\nScan, AST-chunk, and incrementally index a codebase repository into semantic memory.")
+	parseFlagsOrExit(fs, args, "Usage: coppermind index [--dir .] [--scope <scope>] [--scope-from-config] [--dry-run] [--json] [-q]\n\nScan, AST-chunk, and incrementally index a codebase repository into semantic memory.")
+
+	if *dryRun {
+		rootInfo, lErr := os.Lstat(*targetDir)
+		if lErr != nil {
+			exitForError(lErr, "", *asJSON)
+		}
+		if rootInfo.Mode()&os.ModeSymlink != 0 {
+			exitError(ExitPolicyBlocked, "SYMLINK_REFUSED", fmt.Sprintf("security policy violation: symlink index root refused fail-closed (%s)", *targetDir), "Pass a real directory path to --dir.", *asJSON)
+		}
+		if !rootInfo.IsDir() {
+			exitError(ExitUsage, "NOT_A_DIRECTORY", fmt.Sprintf("index --dir path %q is not a directory", *targetDir), "Pass a directory path to --dir.", *asJSON)
+		}
+		vCtx, vErr := project.ResolveActiveVaultLight(*dataDir, *projectFlag, "")
+		if vErr != nil {
+			exitForError(vErr, "", *asJSON)
+		}
+		fileCount := 0
+		if wErr := filepath.WalkDir(*targetDir, func(walkPath string, d os.DirEntry, wErr error) error {
+			if wErr != nil {
+				if walkPath == *targetDir {
+					return wErr
+				}
+				return nil
+			}
+			if d.IsDir() {
+				switch d.Name() {
+				case ".git", "node_modules", "vendor", "dist", "build":
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.Type()&os.ModeSymlink == 0 {
+				fileCount++
+			}
+			return nil
+		}); wErr != nil {
+			exitForError(wErr, "", *asJSON)
+		}
+		if *asJSON {
+			printJSON(map[string]any{
+				"project":        vCtx.VaultName,
+				"dir":            *targetDir,
+				"category":       *category,
+				"dry_run":        true,
+				"files_scanned":  fileCount,
+				"chunks_stored":  0,
+			})
+			return
+		}
+		if !*quiet {
+			fmt.Printf("✓ [dry-run] Would scan ~%d file(s) in %q for vault %q (category=%s, max_chunks=%d); zero chunks written.\n",
+				fileCount, *targetDir, vCtx.VaultName, *category, *maxChunks)
+		}
+		return
+	}
 
 	mgr, activeProj, err := initManager(*dataDir, *projectFlag)
 	if err != nil {
-		exitForError(err, "", false)
+		exitForError(err, "", *asJSON)
 	}
 	defer mgr.Close()
 
-	if !*quiet {
+	if !*quiet && !*asJSON {
 		fmt.Printf("🔍 Indexing codebase at %q into vault %q (category: %q)...\n", *targetDir, activeProj, *category)
 	}
 
 	meter := indexer.NewProgressMeter(indexer.MeterOptions{
 		Writer:     os.Stdout,
-		DisableTTY: *noProgress,
-		Quiet:      *quiet,
+		DisableTTY: *noProgress || *asJSON,
+		Quiet:      *quiet || *asJSON,
 	})
 	defer meter.Close()
 
@@ -1197,9 +1358,23 @@ func runIndex(args []string) {
 	})
 	_ = meter.Close()
 	if err != nil {
-		exitForError(err, "", false)
+		exitForError(err, "", *asJSON)
 	}
 
+	if *asJSON {
+		printJSON(map[string]any{
+			"project":       activeProj,
+			"dir":           *targetDir,
+			"dry_run":       false,
+			"files_scanned": stats.FilesScanned,
+			"files_indexed": stats.FilesIndexed,
+			"files_skipped": stats.FilesSkipped,
+			"chunks_stored": stats.ChunksStored,
+			"redactions":    stats.Redactions,
+			"duration_ms":   stats.Duration.Milliseconds(),
+		})
+		return
+	}
 	if !*quiet {
 		fmt.Printf("✓ Codebase indexing complete in %v:\n", stats.Duration.Round(time.Millisecond))
 		fmt.Printf("• Files Scanned: %d\n", stats.FilesScanned)
@@ -1498,14 +1673,16 @@ func runVacuum(args []string) {
 }
 
 func runDaemon(args []string) {
-	const helpText = `Usage: coppermind daemon [start|status|health] [flags]
+	const helpText = `Usage: coppermind daemon [start|status|health|stop|restart] [flags]
 
 Manage the background Coppermind UDS/TCP daemon.
 
 Actions:
   start     Start the background daemon on UDS and optional authenticated TCP (default)
   status    Inspect daemon liveness via flock + JSON-RPC ping and clean stale UDS/PID files
-  health    Verify daemon health (exits 0 when healthy, 1 otherwise)`
+  health    Verify daemon health (exits 0 when healthy, 1 otherwise)
+  stop      Send SIGTERM to the running flock-backed daemon and clean UDS/PID files
+  restart   Stop any running daemon on the target socket and start a fresh instance`
 
 	if isActionHelp(args) {
 		printSubcommandHelp(helpText, nil)
@@ -1564,8 +1741,33 @@ Actions:
 		}
 		return
 
-	case "start":
-		fs := newFlagSet("daemon start")
+	case "stop":
+		fs := newFlagSet("daemon stop")
+		dataDir := fs.String("data-dir", "", "Data directory")
+		socketPath := fs.String("socket", "", "Unix Domain Socket path (default: ~/.coppermind/coppermind.sock)")
+		timeout := fs.Duration("timeout", 3*time.Second, "Graceful shutdown wait timeout")
+		asJSON := fs.Bool("json", false, "Emit daemon stop result as JSON")
+		quiet := fs.Bool("quiet", false, "Suppress output")
+		fs.BoolVar(quiet, "q", false, "Suppress output (alias)")
+		parseFlagsOrExit(fs, flagArgs, "Usage: coppermind daemon stop [--socket <path>] [--timeout 3s] [--json] [-q]")
+
+		sock := *socketPath
+		if sock == "" {
+			sock = defaultSock(*dataDir)
+		}
+		info, err := daemon.StopDaemonProcess(sock, *timeout)
+		if err != nil {
+			exitForError(err, "", *asJSON)
+		}
+		if *asJSON {
+			printJSON(info)
+		} else if !*quiet {
+			fmt.Printf("✓ %s\n", info.Message)
+		}
+		return
+
+	case "start", "restart":
+		fs := newFlagSet("daemon " + action)
 		dataDir := fs.String("data-dir", "", "Data directory")
 		projectFlag := fs.String("project", "", "Target project vault")
 		socketPath := fs.String("socket", "", "Unix Domain Socket path (default: ~/.coppermind/coppermind.sock)")
@@ -1575,6 +1777,16 @@ Actions:
 		tlsKey := fs.String("tls-key", "", "Path to TLS server private key PEM (required for non-loopback TCP)")
 		tlsClientCA := fs.String("tls-client-ca", "", "Optional mTLS client CA certificate bundle PEM")
 		parseFlagsOrExit(fs, flagArgs, helpText)
+
+		sock := *socketPath
+		if sock == "" {
+			sock = defaultSock(*dataDir)
+		}
+		if action == "restart" {
+			if _, sErr := daemon.StopDaemonProcess(sock, 3*time.Second); sErr != nil {
+				exitForError(sErr, "", hasJSONFlag(flagArgs))
+			}
+		}
 
 		tok := strings.TrimSpace(*authToken)
 		if tok == "" {
@@ -1617,11 +1829,6 @@ Actions:
 			fmt.Fprintf(os.Stderr, "Warning: worker start: %v\n", err)
 		}
 
-		sock := *socketPath
-		if sock == "" {
-			sock = defaultSock(*dataDir)
-		}
-
 		d := daemon.NewDaemon(daemon.Config{
 			SocketPath:      sock,
 			TCPAddr:         *tcpAddr,
@@ -1652,7 +1859,7 @@ Actions:
 		_ = d.Stop()
 
 	default:
-		exitError(ExitUsage, "UNKNOWN_ACTION", fmt.Sprintf("Unknown daemon action %q (expected start, status, or health)", action), "Run 'coppermind daemon --help' for usage.", hasJSONFlag(args))
+		exitError(ExitUsage, "UNKNOWN_ACTION", fmt.Sprintf("Unknown daemon action %q (expected start, status, health, stop, or restart)", action), "Run 'coppermind daemon --help' for usage.", hasJSONFlag(args))
 	}
 }
 
@@ -1665,7 +1872,7 @@ func runDoctor(args []string) {
 	asJSON := fs.Bool("json", false, "Emit structured JSON diagnostic report")
 	quiet := fs.Bool("quiet", false, "Suppress output when healthy (exit code only)")
 	fs.BoolVar(quiet, "q", false, "Suppress output when healthy (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind doctor [--project <vault>] [--fix] [--strict] [--json] [-q]\n\nExecute the 13-pillar diagnostic suite against the active Coppermind vault.")
+	parseFlagsOrExit(fs, args, "Usage: coppermind doctor [--project <vault>] [--fix] [--strict] [--json] [-q]\n\nExecute the 14-pillar diagnostic suite against the active Coppermind vault.")
 
 	rep := doctor.RunDiagnosticsWithOptions(context.Background(), doctor.DoctorOptions{
 		DataDir: *dataDir,
@@ -1770,7 +1977,10 @@ Actions:
 	session := fs.String("session", "default", "Session or repository name for taint tracking")
 	provenanceStr := fs.String("provenance", string(brain.ProvenanceSharedDoc), "Provenance taint tier for diff verification")
 	fromStdin := fs.Bool("stdin", false, "Read unified git diff content from standard input")
+	dryRun := fs.Bool("dry-run", false, "Preview hook mutation without modifying git hooks or vault")
 	jsonOut := fs.Bool("json", false, "Emit structured JSON verdict")
+	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
+	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
 	parseFlagsOrExit(fs, args[1:], helpText)
 
 	effectiveProject := strings.TrimSpace(*projectFlag)
@@ -1780,20 +1990,52 @@ Actions:
 
 	switch action {
 	case "install":
+		if *dryRun {
+			if *jsonOut {
+				printJSON(map[string]any{"action": "install", "repo": *repo, "project": effectiveProject, "dry_run": true})
+				return
+			}
+			if !*quiet {
+				fmt.Printf("✓ [dry-run] Would install Coppermind git hooks in %s (project=%q); zero files modified.\n", *repo, effectiveProject)
+			}
+			return
+		}
 		hookPath, err := hook.InstallGitHookWithOptions(*repo, hook.HookInstallOptions{Project: effectiveProject})
 		if err != nil {
 			exitForError(err, "", *jsonOut)
 		}
-		if effectiveProject != "" {
-			fmt.Printf("✓ Successfully installed automated episodic git capture & diff integrity hooks (vault=%s)!\n• Hook Path: %s\n", effectiveProject, hookPath)
-		} else {
-			fmt.Printf("✓ Successfully installed automated episodic git capture & diff integrity hooks!\n• Hook Path: %s\n", hookPath)
+		if *jsonOut {
+			printJSON(map[string]any{"action": "install", "repo": *repo, "project": effectiveProject, "hook_path": hookPath})
+			return
+		}
+		if !*quiet {
+			if effectiveProject != "" {
+				fmt.Printf("✓ Successfully installed automated episodic git capture & diff integrity hooks (vault=%s)!\n• Hook Path: %s\n", effectiveProject, hookPath)
+			} else {
+				fmt.Printf("✓ Successfully installed automated episodic git capture & diff integrity hooks!\n• Hook Path: %s\n", hookPath)
+			}
 		}
 	case "uninstall", "remove":
+		if *dryRun {
+			if *jsonOut {
+				printJSON(map[string]any{"action": "uninstall", "repo": *repo, "dry_run": true})
+				return
+			}
+			if !*quiet {
+				fmt.Printf("✓ [dry-run] Would uninstall Coppermind git hooks from %s; zero files modified.\n", *repo)
+			}
+			return
+		}
 		if err := hook.UninstallGitHook(*repo); err != nil {
 			exitForError(err, "", *jsonOut)
 		}
-		fmt.Printf("✓ Successfully uninstalled git commit & merge integrity hooks from %s\n", *repo)
+		if *jsonOut {
+			printJSON(map[string]any{"action": "uninstall", "repo": *repo})
+			return
+		}
+		if !*quiet {
+			fmt.Printf("✓ Successfully uninstalled git commit & merge integrity hooks from %s\n", *repo)
+		}
 	case "status":
 		installed, err := hook.StatusGitHook(*repo)
 		if err != nil {
@@ -1809,6 +2051,16 @@ Actions:
 			fmt.Printf("• Coppermind episodic git hook is NOT installed in %s\n", *repo)
 		}
 	case "ingest-commit":
+		if *dryRun {
+			if *jsonOut {
+				printJSON(map[string]any{"action": "ingest-commit", "repo": *repo, "project": effectiveProject, "dry_run": true})
+				return
+			}
+			if !*quiet {
+				fmt.Printf("✓ [dry-run] Would ingest HEAD commit metadata/diff from %s into vault %q; zero rows modified.\n", *repo, effectiveProject)
+			}
+			return
+		}
 		runHookIngestCommit(*repo, *dataDir, effectiveProject, *jsonOut)
 	case "verify-diff":
 		prov, provErr := brain.ParseProvenanceTier(*provenanceStr)
@@ -2232,6 +2484,9 @@ func runStatus(args []string) {
 
 	activeProj := vCtx.VaultName
 	total := 0
+	openObservations := 0
+	episodicAwaitingConsolidate := 0
+	vacuumableRecords := 0
 	walMode := false
 	journalMode := "uninitialized"
 	schemaVer := 0
@@ -2281,40 +2536,48 @@ func runStatus(args []string) {
 			_ = db.QueryRow("PRAGMA user_version").Scan(&schemaVer)
 			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes").Scan(&total)
 			_ = db.QueryRow("SELECT COUNT(*) FROM pending_lens_tickets WHERE status = 'pending'").Scan(&vCtx.PendingInbox)
+			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE derived = 1 AND status = 'open'").Scan(&openObservations)
 			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE lifecycle_status = 'PROPOSED'").Scan(&vCtx.PendingProposals)
+			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE derived = 0 AND authority_tier = 'TIER_3_EPISODIC' AND (lifecycle_status = 'ACTIVE' OR lifecycle_status = '' OR lifecycle_status IS NULL)").Scan(&episodicAwaitingConsolidate)
+			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE expires_at IS NOT NULL AND expires_at > 0 AND expires_at < ?", time.Now().UTC().UnixNano()).Scan(&vacuumableRecords)
 			_ = db.Close()
 		}
 	}
 
 	if *asJSON {
 		printJSON(map[string]any{
-			"profile":           vCtx.Profile,
-			"vault_name":        activeProj,
-			"data_dir":          vCtx.DataDir,
-			"db_path":           vCtx.DBPath,
-			"wal_mode":          walMode,
-			"journal_mode":      journalMode,
-			"schema_version":    schemaVer,
-			"db_bytes":          dbBytes,
-			"wal_bytes":         walBytes,
-			"shm_bytes":         shmBytes,
-			"scope":             vCtx.Scope,
-			"scope_source":      vCtx.ScopeSource,
-			"total_memories":    total,
-			"pending_inbox":     vCtx.PendingInbox,
-			"pending_proposals": vCtx.PendingProposals,
-			"embedding_model":   embedModel,
-			"embedding_dim":     embedDim,
-			"version":           version.Version,
+			"profile":                       vCtx.Profile,
+			"vault_name":                    activeProj,
+			"data_dir":                      vCtx.DataDir,
+			"db_path":                       vCtx.DBPath,
+			"wal_mode":                      walMode,
+			"journal_mode":                  journalMode,
+			"schema_version":                schemaVer,
+			"db_bytes":                      dbBytes,
+			"wal_bytes":                     walBytes,
+			"shm_bytes":                     shmBytes,
+			"scope":                         vCtx.Scope,
+			"scope_source":                  vCtx.ScopeSource,
+			"total_memories":                total,
+			"pending_inbox":                 vCtx.PendingInbox,
+			"open_observations":             openObservations,
+			"pending_proposals":             vCtx.PendingProposals,
+			"episodic_awaiting_consolidate": episodicAwaitingConsolidate,
+			"vacuumable_records":            vacuumableRecords,
+			"embedding_model":               embedModel,
+			"embedding_dim":                 embedDim,
+			"version":                       version.Version,
 		})
 		return
 	}
 
 	if *briefMode || *quiet {
 		if vCtx.Scope != "" {
-			fmt.Printf("%s[%s] %d wal=%t inbox=%d proposals=%d\n", activeProj, vCtx.Scope, total, walMode, vCtx.PendingInbox, vCtx.PendingProposals)
+			fmt.Printf("%s[%s] %d wal=%t inbox=%d obs=%d proposals=%d episodic=%d vacuum=%d\n",
+				activeProj, vCtx.Scope, total, walMode, vCtx.PendingInbox, openObservations, vCtx.PendingProposals, episodicAwaitingConsolidate, vacuumableRecords)
 		} else {
-			fmt.Printf("%s %d wal=%t inbox=%d proposals=%d\n", activeProj, total, walMode, vCtx.PendingInbox, vCtx.PendingProposals)
+			fmt.Printf("%s %d wal=%t inbox=%d obs=%d proposals=%d episodic=%d vacuum=%d\n",
+				activeProj, total, walMode, vCtx.PendingInbox, openObservations, vCtx.PendingProposals, episodicAwaitingConsolidate, vacuumableRecords)
 		}
 		return
 	}
@@ -2346,7 +2609,8 @@ func runStatus(args []string) {
 		fmt.Println("• Message Broker: In-Memory Topic Bus")
 	}
 	fmt.Printf("• Total Stored Memories: %s\n", strconv.Itoa(total))
-	fmt.Printf("• Pending Curation Queue: %d inbox ticket(s), %d proposed memory(s)\n", vCtx.PendingInbox, vCtx.PendingProposals)
+	fmt.Printf("• Curation Queues: %d inbox ticket(s), %d open observation(s), %d proposal(s), %d episodic awaiting consolidate (%d vacuumable)\n",
+		vCtx.PendingInbox, openObservations, vCtx.PendingProposals, episodicAwaitingConsolidate, vacuumableRecords)
 	fmt.Printf("• Embedding Engine: %s (%d-dim)\n", embedModel, embedDim)
 	fmt.Println("• Interface: Model Context Protocol (MCP) over STDIO")
 }
@@ -2676,40 +2940,62 @@ Actions:
 		dataDir := fs.String("data-dir", "", "Data directory")
 		projectFlag := fs.String("project", "", "Target project vault")
 		enableFlag := fs.Bool("enable", false, "Enable radar for this sync run")
-		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind radar sync [--enable] [--config radar.yaml]")
+		offlineFlag := fs.Bool("offline", false, "Fail closed if live network feeds are enabled")
+		asJSON := fs.Bool("json", false, "Emit JSON report")
+		quiet := fs.Bool("quiet", false, "Suppress non-essential output")
+		fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
+		parseFlagsOrExit(fs, cmdArgs, "Usage: coppermind radar sync [--enable] [--offline] [--config radar.yaml] [--json] [-q]")
 
 		cfg, err := radar.LoadConfig(*configPath)
 		if err != nil {
-			exitForError(err, "", false)
+			exitForError(err, "", *asJSON)
 		}
 
 		if *enableFlag {
 			cfg.Settings.Enabled = true
 		}
+		if cfg.Settings.Enabled && (*offlineFlag || isOfflineMode()) {
+			exitError(
+				ExitPolicyBlocked,
+				"OFFLINE_MODE_BLOCKED",
+				"blocked 'radar sync --enable' live feed fetch in --offline mode (fail-closed network denial)",
+				"Omit --enable to ingest local offline radar capsules only, or unset COPPERMIND_OFFLINE / --offline.",
+				*asJSON,
+			)
+		}
 
-		if !cfg.Settings.Enabled {
+		if !cfg.Settings.Enabled && !*quiet && !*asJSON {
 			fmt.Println("Notice: Industry radar live feeds are disabled by default. Running in offline capsule-only ingestion mode.")
 			fmt.Println("To enable live external feeds, pass --enable or set 'settings.enabled: true' in radar.yaml.")
 		}
 
 		mgr, activeProj, err := initManager(*dataDir, *projectFlag)
 		if err != nil {
-			exitForError(err, "", false)
+			exitForError(err, "", *asJSON)
 		}
 		defer mgr.Close()
 
 		ctx := context.Background()
-		if cfg.Settings.Enabled {
-			fmt.Printf("Starting radar sync across %d active feeds into vault %q...\n", len(cfg.ActiveFeeds()), activeProj)
-		} else {
-			fmt.Printf("Starting offline capsule-only sync into vault %q...\n", activeProj)
+		if !*quiet && !*asJSON {
+			if cfg.Settings.Enabled {
+				fmt.Printf("Starting radar sync across %d active feeds into vault %q...\n", len(cfg.ActiveFeeds()), activeProj)
+			} else {
+				fmt.Printf("Starting offline capsule-only sync into vault %q...\n", activeProj)
+			}
 		}
 		syncer := radar.NewSyncer(cfg, mgr)
 		res, err := syncer.SyncPass(ctx)
 		if err != nil {
-			exitForError(err, "", false)
+			exitForError(err, "", *asJSON)
 		}
 
+		if *asJSON {
+			printJSON(map[string]any{"project": activeProj, "live_enabled": cfg.Settings.Enabled, "result": res})
+			return
+		}
+		if *quiet {
+			return
+		}
 		fmt.Printf("\n✓ Radar sync completed in %dms\n", res.DurationMillis)
 		if len(res.CapsulesChecked) > 0 {
 			fmt.Printf("  • Capsules Checked: %d (Ingested Facts: %d)\n", len(res.CapsulesChecked), res.CapsuleIngestedCount)
