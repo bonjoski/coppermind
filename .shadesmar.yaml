@@ -1,0 +1,15 @@
+controls:
+  - match: authz.NewDefaultPolicyEnforcer
+    badge: auth_rbac
+  - match: AuthorizeWrite
+    badge: auth_rbac
+  - match: memguard.NewFirewall
+    badge: prompt_firewall
+  - match: Firewall.Gate
+    badge: prompt_firewall
+  - match: scope.Resolve
+    badge: input_validation
+  - match: checkNoSymlinkPath
+    badge: fs_confinement
+  - match: checkRawJSONTierEscalation
+    badge: input_validation
