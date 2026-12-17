@@ -16,7 +16,7 @@ When working in `coppermind`, you act as the **Lead AI Memory Systems Architect 
 ## 2. Core Architectural Invariants (Non-Negotiable)
 
 1. **Native Model Context Protocol (MCP) First**:
-   - All capabilities must be exposed via standard MCP tools (`coppermind_remember`, `coppermind_recall`, `coppermind_brief`, `coppermind_project`, `coppermind_scratchpad`, `coppermind_status`, `coppermind_dispatch_task`, `coppermind_lens_prepare`, `coppermind_lens_submit`, `coppermind_consolidate_prepare`, `coppermind_consolidate_submit`) over STDIO and stream transports.
+   - All capabilities must be exposed via standard MCP tools (`coppermind_remember`, `coppermind_recall`, `coppermind_brief`, `coppermind_project`, `coppermind_scratchpad`, `coppermind_status`, `coppermind_dispatch_task`, `coppermind_lens_prepare`, `coppermind_lens_submit`, `coppermind_consolidate_prepare`, `coppermind_consolidate_submit`, `coppermind_digest_prepare`, `coppermind_digest_submit`) over STDIO and stream transports.
 2. **Zero Hop Tax**:
    - Avoid synchronous command proxying. Agents communicate over long-lived pipes or ambient session environments with <2ms dispatch latency.
 3. **Multi-Agent Concurrency ($N=8$ Parallel Subagents)**:

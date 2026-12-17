@@ -1150,6 +1150,174 @@ func runIngestDebrief(args []string) {
 		activeProj, res.SessionID, res.FindingsRead, res.StoredCount, res.RedactedCount, res.QuarantinedCount, res.SkippedClean)
 }
 
+func runDigest(args []string) {
+	fs := newFlagSet("digest")
+	dataDir := fs.String("data-dir", "", "Data directory")
+	projectFlag := fs.String("project", "", "Project vault")
+	days := fs.Int("days", digest.DefaultDigestDays, "Lookback window in days (1..365)")
+	limit := fs.Int("limit", digest.DefaultMaxBlindSpots, "Max ranked blind-spot clusters")
+	scopeFlag := fs.String("scope", "", "Optional hierarchical scope filter")
+	scopeModeFlag := fs.String("scope-mode", "", "Scope matching mode (ancestors|exact|subtree|lineage|all)")
+	repoFlag := fs.String("repo", "", "Optional git_repo metadata filter")
+	ollamaURL := fs.String("ollama-url", "", "Optional local loopback Ollama URL (127.0.0.1/::1 only)")
+	model := fs.String("model", "", "Optional local Ollama model (e.g. gemma4)")
+	prepare := fs.Bool("prepare", false, "Emit <4 KiB <untrusted_artifact>-fenced prompt packet without network calls")
+	offlineFlag := fs.Bool("offline", false, "Fail closed (exit 10) if --ollama-url or --model is requested")
+	asJSON := fs.Bool("json", false, "Emit digest report as JSON")
+	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
+	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
+	parseFlagsOrExit(fs, args, "Usage: coppermind digest [--days 30] [--limit 10] [--project <vault>] [--scope <scope>] [--scope-mode ancestors|exact|subtree|lineage|all] [--repo <name>] [--prepare] [--ollama-url http://127.0.0.1:11434 --model gemma4] [--offline] [--json] [-q]\n\nAggregate recurring 14-30 day security blind spots read-only (?mode=ro) with own-repo AST reference snippets and optional strict-loopback Ollama synthesis.")
+
+	if *days < digest.MinDigestDays || *days > digest.MaxDigestDays {
+		exitError(ExitUsage, "INVALID_DAYS", fmt.Sprintf("invalid --days %d (must be between %d and %d)", *days, digest.MinDigestDays, digest.MaxDigestDays), "Specify --days between 1 and 365 (e.g. --days 30).", *asJSON)
+	}
+
+	var parsedScopeMode scope.Mode
+	if strings.TrimSpace(*scopeModeFlag) != "" {
+		sm, smErr := scope.ParseMode(*scopeModeFlag)
+		if smErr != nil {
+			exitError(ExitUsage, "INVALID_SCOPE_MODE", smErr.Error(), "Valid --scope-mode values: ancestors, exact, subtree, lineage, all.", *asJSON)
+		}
+		parsedScopeMode = sm
+	}
+	normScope, scErr := scope.Normalize(*scopeFlag)
+	if scErr != nil {
+		exitError(ExitUsage, "INVALID_SCOPE", scErr.Error(), "Scopes must be slash-delimited lowercase segments.", *asJSON)
+	}
+
+	wantsOllama := strings.TrimSpace(*ollamaURL) != "" || strings.TrimSpace(*model) != ""
+	if wantsOllama && *prepare {
+		exitError(ExitUsage, "CONFLICTING_FLAGS", "cannot combine --prepare with --ollama-url or --model", "Use --prepare for zero-key offline prompt packets, or --ollama-url for local loopback synthesis.", *asJSON)
+	}
+
+	offline := *offlineFlag || isOfflineMode(os.Args[1:]...)
+	endpoint := strings.TrimSpace(*ollamaURL)
+	if wantsOllama {
+		if offline {
+			exitError(
+				ExitPolicyBlocked,
+				"OFFLINE_MODE_BLOCKED",
+				"blocked 'digest --ollama-url/--model' in --offline mode (fail-closed network denial)",
+				"Omit --ollama-url/--model for deterministic read-only digest, or unset --offline / COPPERMIND_OFFLINE.",
+				*asJSON,
+			)
+		}
+		if endpoint == "" {
+			endpoint = strings.TrimSpace(os.Getenv("OLLAMA_HOST"))
+		}
+		if endpoint == "" {
+			endpoint = digest.DefaultOllamaURL
+		}
+		if _, pinErr := digest.ValidateAndPinLoopbackURL(endpoint); pinErr != nil {
+			exitForError(pinErr, "Use a strict loopback URL such as http://127.0.0.1:11434 or http://[::1]:11434.", *asJSON)
+		}
+	}
+
+	vCtx, vErr := project.ResolveActiveVaultLight(*dataDir, *projectFlag, "")
+	if vErr != nil {
+		exitForError(vErr, "", *asJSON)
+	}
+
+	report, err := digest.AggregateBlindSpotsFromDB(context.Background(), vCtx.DBPath, digest.AggregateOptions{
+		Days:      *days,
+		Limit:     *limit,
+		Scope:     normScope,
+		ScopeMode: parsedScopeMode,
+		RepoName:  *repoFlag,
+	})
+	if err != nil {
+		exitForError(err, "", *asJSON)
+	}
+
+	if *prepare {
+		sysPrompt, userPrompt, promptBytes := digest.BuildDigestPromptPacket(report)
+		if *asJSON {
+			printJSON(map[string]any{
+				"project":        vCtx.VaultName,
+				"days":           report.Days,
+				"total_findings": report.TotalFindings,
+				"prompt_bytes":   promptBytes,
+				"system_prompt":  sysPrompt,
+				"user_prompt":    userPrompt,
+				"output_schema":  digest.DigestOutputSchema,
+				"clusters":       report.Clusters,
+			})
+			return
+		}
+		if *quiet {
+			return
+		}
+		fmt.Printf("Coppermind Digest Prompt Packet (%d bytes < %d B, total_findings=%d)\n\n[SYSTEM]\n%s\n\n[USER]\n%s\n",
+			promptBytes, digest.MaxDigestPromptBytes, report.TotalFindings, sysPrompt, userPrompt)
+		return
+	}
+
+	if wantsOllama {
+		synthRes, sErr := digest.SynthesizeDigestWithOllama(context.Background(), report, digest.OllamaOptions{
+			Endpoint: endpoint,
+			Model:    *model,
+			Offline:  offline,
+		})
+		if sErr != nil {
+			exitForError(sErr, "Ensure Ollama/llama.cpp is listening on 127.0.0.1 or ::1, or omit --ollama-url for deterministic offline digest.", *asJSON)
+		}
+		if *asJSON {
+			printJSON(synthRes)
+			return
+		}
+		if *quiet {
+			return
+		}
+		fmt.Printf("Coppermind Sprint Blind-Spot Digest (%dd | vault=%s | total_findings=%d | ollama=%s | model=%s)\n",
+			report.Days, vCtx.VaultName, synthRes.ImmutableTotalFindings, synthRes.PinnedAddress, synthRes.Model)
+		if synthRes.Skipped {
+			fmt.Println("  No security chain findings recorded in this window.")
+			return
+		}
+		if synthRes.Synthesis != nil {
+			fmt.Printf("  Headline: %s\n", synthRes.Synthesis.Headline)
+			for _, tk := range synthRes.Synthesis.KeyTakeaways {
+				fmt.Printf("  • %s\n", tk)
+			}
+		}
+		for i, cl := range synthRes.ImmutableClusters {
+			fmt.Printf("  %d. %s (%s) — count=%d, max_severity=%s\n", i+1, cl.RuleID, cl.CWE, cl.Count, cl.MaxSeverity)
+			if cl.CoachingNote != "" {
+				fmt.Printf("     Coaching: %s\n", cl.CoachingNote)
+			}
+			if cl.RecommendedAction != "" {
+				fmt.Printf("     Action:   %s\n", cl.RecommendedAction)
+			}
+		}
+		return
+	}
+
+	if *asJSON {
+		printJSON(report)
+		return
+	}
+	if *quiet {
+		return
+	}
+	fmt.Printf("Coppermind Sprint Blind-Spot Digest (%dd | vault=%s | read_only=%v | total_findings=%d)\n",
+		report.Days, vCtx.VaultName, report.ReadOnly, report.TotalFindings)
+	if len(report.Clusters) == 0 {
+		fmt.Println("  No recurring security chain findings recorded in this window.")
+		return
+	}
+	for i, cl := range report.Clusters {
+		fmt.Printf("  %d. %s (%s) — count=%d, max_severity=%s, score=%.1f\n",
+			i+1, cl.RuleID, cl.CWE, cl.Count, cl.MaxSeverity, cl.Score)
+		if len(cl.Files) > 0 {
+			fmt.Printf("     Files: %s\n", strings.Join(cl.Files, ", "))
+		}
+		if len(cl.ReferenceSnippets) > 0 {
+			snip := cl.ReferenceSnippets[0]
+			fmt.Printf("     Own-Repo Reference: %s:%d-%d (%s)\n", snip.Path, snip.StartLine, snip.EndLine, snip.Symbol)
+		}
+	}
+}
+
 func runScope(args []string) {
 	const helpText = `Usage: coppermind scope <list | show <scope> | resolve> [flags]
 

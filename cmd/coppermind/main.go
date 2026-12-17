@@ -163,6 +163,8 @@ func main() {
 		runIngestFlightdeck(cmdArgs)
 	case "ingest-debrief":
 		runIngestDebrief(cmdArgs)
+	case "digest":
+		runDigest(cmdArgs)
 	case "status":
 		runStatus(cmdArgs)
 	case "completion":

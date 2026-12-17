@@ -8,13 +8,13 @@
 ## Agent-Safe CLI Commands
 - **Core Daily**: `remember`, `recall`, `brief`, `status`, `doctor`, `scratchpad`
 - **Vaults & Scopes**: `project`, `scope`, `config`
-- **Knowledge Flow & Ingestion**: `seed`, `index`, `ingest-tinmind`, `ingest-debrief`, `graph`, `hook`, `inbox`, `observations`, `proposals`, `consolidate`, `dispatch`, `radar`
+- **Knowledge Flow & Ingestion**: `seed`, `index`, `ingest-tinmind`, `ingest-debrief`, `digest`, `graph`, `hook`, `inbox`, `observations`, `proposals`, `consolidate`, `dispatch`, `radar`
 - **Capsules & Security**: `capsule`, `export`, `verify`, `requirements`, `distill`
 - **Daemons & Maintenance**: `mcp`, `daemon`, `models`, `reindex-vectors`, `capabilities`, `completion`, `version`
 - **Guards**: `tui`/`ui`/`watch` exit `2` non-TTY (`watch --once`, `ui --headless`); `import`/`vacuum`/`project delete`/`capsule merge`/`observations --resolve-scope` require `--yes` non-TTY (support `--dry-run`); `import` verifies signatures fail-closed (`exit 10`).
 
 ## Live MCP Tools (`coppermind mcp`)
-- `coppermind_remember`, `coppermind_recall`, `coppermind_project`, `coppermind_scratchpad`, `coppermind_status`, `coppermind_brief`, `coppermind_dispatch_task`, `coppermind_lens_prepare`, `coppermind_lens_submit`, `coppermind_consolidate_prepare`, `coppermind_consolidate_submit`
+- `coppermind_remember`, `coppermind_recall`, `coppermind_project`, `coppermind_scratchpad`, `coppermind_status`, `coppermind_brief`, `coppermind_dispatch_task`, `coppermind_lens_prepare`, `coppermind_lens_submit`, `coppermind_consolidate_prepare`, `coppermind_consolidate_submit`, `coppermind_digest_prepare`, `coppermind_digest_submit`
 - `coppermind_recall` supports `scope`, `scope_mode`, `lens` (`mentor`/`requirements`), `emit_receipt` (`BLPR-v1`), and `UB-MCP-v1` denials (`exit_code: 10`).
 
 ## Quick Recipes

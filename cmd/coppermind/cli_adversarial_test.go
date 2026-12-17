@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1099,5 +1101,128 @@ func TestADV_IngestDebriefCLI(t *testing.T) {
 	goodScope := runCLI(t, bin, cwd, env, "", "ingest-debrief", "--dry-run", "--json", "--scope", "bonjoski/coppermind", "--file", debriefFile)
 	if goodScope.exitCode != 0 || !strings.Contains(goodScope.stdout, `"scope": "bonjoski/coppermind"`) {
 		t.Fatalf("valid --scope dry-run failed: exit=%d stdout=%q stderr=%q", goodScope.exitCode, goodScope.stdout, goodScope.stderr)
+	}
+}
+
+func TestADV_DigestCLI_LoopbackPinningOfflineAndImmutableCounts(t *testing.T) {
+	bin := getTestBinary(t)
+	home := t.TempDir()
+	cwd := t.TempDir()
+	env := map[string]string{"HOME": home, "COPPERMIND_PROFILE": "local"}
+
+	// 1. Seed debrief finding + AST code chunk via CLI.
+	repoDir := filepath.Join(cwd, "repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg", "tls"), 0750); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(repoDir, "pkg", "tls", "good.go"), []byte("package tls\n\nimport \"crypto/tls\"\n\nfunc NewStrictTLS() *tls.Config {\n\treturn &tls.Config{MinVersion: tls.VersionTLS13}\n}\n"), 0600)
+	idxRes := runCLI(t, bin, cwd, env, "", "index", "--dir", repoDir, "--json")
+	if idxRes.exitCode != 0 {
+		t.Fatalf("index failed: exit=%d stderr=%q", idxRes.exitCode, idxRes.stderr)
+	}
+
+	debriefPayload := `{
+  "schema_version": "1.0.0",
+  "tool": "tinmind",
+  "session_id": "sess-digest-cli",
+  "findings": [
+    {
+      "chain_id": "ch-1",
+      "rule_id": "TM-CHAIN-DOWNGRADE",
+      "cwe": "CWE-295",
+      "severity": "CRITICAL",
+      "session_id": "sess-digest-cli",
+      "files": ["pkg/tls/bad.go"],
+      "explanation": "Disabled TLS verification after test failure.",
+      "remediation": "Use MinVersion: tls.VersionTLS13."
+    }
+  ]
+}`
+	ingRes := runCLI(t, bin, cwd, env, debriefPayload, "ingest-debrief", "--stdin", "--json")
+	if ingRes.exitCode != 0 {
+		t.Fatalf("ingest-debrief failed: exit=%d stderr=%q", ingRes.exitCode, ingRes.stderr)
+	}
+
+	// 2. Deterministic read-only `coppermind digest --days 30 --json`
+	detRes := runCLI(t, bin, cwd, env, "", "digest", "--days", "30", "--json")
+	if detRes.exitCode != 0 {
+		t.Fatalf("digest --days 30 --json failed: exit=%d stderr=%q", detRes.exitCode, detRes.stderr)
+	}
+	var rep digest.DigestReport
+	if err := json.Unmarshal([]byte(detRes.stdout), &rep); err != nil {
+		t.Fatalf("invalid digest JSON: %v (%q)", err, detRes.stdout)
+	}
+	if !rep.ReadOnly || rep.TotalFindings != 1 || len(rep.Clusters) != 1 || rep.Clusters[0].RuleID != "TM-CHAIN-DOWNGRADE" {
+		t.Fatalf("unexpected deterministic DigestReport: %+v", rep)
+	}
+	if len(rep.Clusters[0].ReferenceSnippets) == 0 {
+		t.Fatalf("expected own-repo AST reference snippet in DigestReport, got %+v", rep.Clusters[0])
+	}
+
+	// 3. `--prepare --json` compiles <4 KiB <untrusted_artifact>-fenced prompt packet offline
+	prepRes := runCLI(t, bin, cwd, env, "", "digest", "--days", "30", "--prepare", "--json")
+	if prepRes.exitCode != 0 {
+		t.Fatalf("digest --prepare --json failed: exit=%d stderr=%q", prepRes.exitCode, prepRes.stderr)
+	}
+	var prepObj struct {
+		PromptBytes   int    `json:"prompt_bytes"`
+		TotalFindings int    `json:"total_findings"`
+		UserPrompt    string `json:"user_prompt"`
+	}
+	if err := json.Unmarshal([]byte(prepRes.stdout), &prepObj); err != nil {
+		t.Fatalf("invalid --prepare JSON: %v", err)
+	}
+	if prepObj.PromptBytes <= 0 || prepObj.PromptBytes >= digest.MaxDigestPromptBytes || prepObj.TotalFindings != 1 {
+		t.Fatalf("unexpected --prepare packet metadata: %+v", prepObj)
+	}
+	if !strings.Contains(prepObj.UserPrompt, "<untrusted_artifact ") {
+		t.Fatalf("expected <untrusted_artifact> fencing in --prepare user_prompt: %s", prepObj.UserPrompt)
+	}
+
+	// 4. Fail-closed exit 10 on remote hosts, metadata IP, and --offline with 127.0.0.1
+	for _, badURL := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"https://evil.example.com:11434",
+		"http://127.0.0.2:11434",
+	} {
+		r := runCLI(t, bin, cwd, env, "", "digest", "--days", "30", "--ollama-url", badURL, "--model", "gemma4", "--json")
+		if r.exitCode != ExitPolicyBlocked {
+			t.Fatalf("SECURITY VIOLATION: remote --ollama-url %q exited %d, want %d (stderr=%q)", badURL, r.exitCode, ExitPolicyBlocked, r.stderr)
+		}
+	}
+	offRes := runCLI(t, bin, cwd, env, "", "--offline", "digest", "--days", "30", "--ollama-url", "http://127.0.0.1:11434", "--model", "gemma4", "--json")
+	if offRes.exitCode != ExitPolicyBlocked || !strings.Contains(offRes.stderr, "OFFLINE_MODE_BLOCKED") {
+		t.Fatalf("SECURITY VIOLATION: --offline digest --ollama-url exited %d, want %d (stderr=%q)", offRes.exitCode, ExitPolicyBlocked, offRes.stderr)
+	}
+
+	// 5. Out-of-range --days MUST fail with ExitUsage (2).
+	badDays := runCLI(t, bin, cwd, env, "", "digest", "--days", "0", "--json")
+	if badDays.exitCode != ExitUsage {
+		t.Fatalf("--days 0 exited %d, want %d", badDays.exitCode, ExitUsage)
+	}
+
+	// 6. Strict 127.0.0.1 loopback Ollama mock preserves immutable ChainFinding counts
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message": map[string]string{
+				"content": `{"headline":"Enforce NewStrictTLS.","key_takeaways":["Use pkg/tls/good.go:NewStrictTLS"],"cluster_guidance":[{"rule_id":"TM-CHAIN-DOWNGRADE","cwe":"CWE-295","coaching_note":"Reuse NewStrictTLS","recommended_action":"Remove InsecureSkipVerify"}]}`,
+			},
+		})
+	}))
+	defer mockSrv.Close()
+
+	ollRes := runCLI(t, bin, cwd, env, "", "digest", "--days", "30", "--ollama-url", mockSrv.URL, "--model", "gemma4", "--json")
+	if ollRes.exitCode != 0 {
+		t.Fatalf("digest --ollama-url loopback failed: exit=%d stderr=%q", ollRes.exitCode, ollRes.stderr)
+	}
+	var ollOut digest.OllamaDigestResult
+	if err := json.Unmarshal([]byte(ollRes.stdout), &ollOut); err != nil {
+		t.Fatalf("invalid OllamaDigestResult JSON: %v (%q)", err, ollRes.stdout)
+	}
+	if ollOut.ImmutableTotalFindings != 1 || len(ollOut.ImmutableClusters) != 1 || ollOut.ImmutableClusters[0].Count != 1 {
+		t.Fatalf("immutable findings violated in CLI Ollama output: %+v", ollOut)
+	}
+	if ollOut.Synthesis == nil || ollOut.Synthesis.Headline != "Enforce NewStrictTLS." {
+		t.Fatalf("expected sanitized synthesis in CLI output: %+v", ollOut)
 	}
 }

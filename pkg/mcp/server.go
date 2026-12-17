@@ -17,6 +17,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/brief"
 	"github.com/bonjoski/coppermind/pkg/capsule"
+	"github.com/bonjoski/coppermind/pkg/digest"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/gitscope"
 	"github.com/bonjoski/coppermind/pkg/graph"
@@ -41,6 +42,7 @@ type Server struct {
 	requirementsLens *lenses.SQLiteRequirementsLens
 	lensConfig       *lenses.LensesConfig
 	hostEval         *lenses.DefaultHostEvaluator
+	digestEval       *digest.HostDigestEvaluator
 	broker           queue.Broker
 	worker           *worker.CognitiveWorker
 	inMu             sync.Mutex
@@ -67,6 +69,7 @@ func NewServer(manager *brain.Manager, out io.Writer) *Server {
 	}
 	lensCfg := lenses.DefaultConfig()
 	hostEv, _ := lenses.NewDefaultHostEvaluator(manager, "default", lensCfg)
+	digestEv, _ := digest.NewHostDigestEvaluator("default")
 	return &Server{
 		manager:          manager,
 		projectMgr:       project.NewManager(""),
@@ -74,6 +77,7 @@ func NewServer(manager *brain.Manager, out io.Writer) *Server {
 		requirementsLens: rl,
 		lensConfig:       lensCfg,
 		hostEval:         hostEv,
+		digestEval:       digestEv,
 		writer:           out,
 		startTime:        time.Now(),
 	}
@@ -94,6 +98,9 @@ func (s *Server) SetDefaultProject(projectName string) {
 	s.defaultProject = trimmed
 	if s.hostEval != nil && trimmed != "" {
 		s.hostEval.SetDefaultProject(trimmed)
+	}
+	if s.digestEval != nil && trimmed != "" {
+		s.digestEval.SetDefaultProject(trimmed)
 	}
 }
 
@@ -418,6 +425,37 @@ func registeredToolDefs() []ToolDef {
 				"required": ["eval_token", "consolidation_json"]
 			}`),
 		},
+		{
+			Name:        "coppermind_digest_prepare",
+			Description: "Prepare a zero-API-key sprint blind-spot digest prompt packet (<4 KiB) from aggregated 14-30 day security_chain_finding clusters and own-repo AST reference snippets, fenced inside <untrusted_artifact> tags with a single-use HMAC-SHA512 eval_token.",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"project": { "type": "string", "description": "Optional isolated project vault name." },
+					"scope": { "type": "string", "description": "Optional hierarchical scope filter." },
+					"scope_mode": { "type": "string", "enum": ["ancestors", "exact", "subtree", "lineage", "all"], "description": "Scope matching mode (default: ancestors)." },
+					"repo_name": { "type": "string", "description": "Optional git_repo metadata filter." },
+					"days": { "type": "integer", "description": "Lookback window in days (1..365, default 30)." },
+					"limit": { "type": "integer", "description": "Max ranked blind-spot clusters (default 10)." },
+					"session_id": { "type": "string", "description": "Optional session/worktree identifier bound into eval_token." }
+				}
+			}`),
+		},
+		{
+			Name:        "coppermind_digest_submit",
+			Description: "Validate a single-use HMAC-SHA512 digest eval_token, enforce immutable deterministic ChainFinding cluster counts, sanitize host-synthesized coaching guidance, and optionally persist a PROPOSED TIER_3_DERIVED security_digest summary.",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"eval_token": { "type": "string", "description": "Single-use HMAC-SHA512 eval_token from coppermind_digest_prepare." },
+					"digest_json": { "description": "Strict JSON object matching {\"headline\":\"...\",\"key_takeaways\":[...],\"cluster_guidance\":[...]}." },
+					"project": { "type": "string", "description": "Optional isolated project vault name." },
+					"session_id": { "type": "string", "description": "Optional session identifier." },
+					"persist": { "type": "boolean", "description": "Persist sanitized summary as PROPOSED TIER_3_DERIVED security_digest memory (default true)." }
+				},
+				"required": ["eval_token", "digest_json"]
+			}`),
+		},
 	}
 }
 
@@ -453,6 +491,10 @@ func (s *Server) handleToolsCall(ctx context.Context, msg *JSONRPCMessage) *JSON
 		result, err = s.callConsolidatePrepare(ctx, params.Arguments, params.Meta)
 	case "coppermind_consolidate_submit":
 		result, err = s.callConsolidateSubmit(ctx, params.Arguments, params.Meta)
+	case "coppermind_digest_prepare":
+		result, err = s.callDigestPrepare(ctx, params.Arguments, params.Meta)
+	case "coppermind_digest_submit":
+		result, err = s.callDigestSubmit(ctx, params.Arguments, params.Meta)
 	default:
 		return NewErrorResponse(msg.ID, ErrCodeMethodNotFound, fmt.Sprintf("Tool %q not found", params.Name))
 	}
@@ -524,6 +566,29 @@ func classifyCoppermindError(toolName string, err error) *ToolCallResult {
 			Summary:        fmt.Sprintf("Paused %s: %s", SanitizeSingleLine(toolName), errMsg),
 			RemediationCmd: "coppermind_lens_prepare",
 			Why:            "Host-evaluated lens submissions require a fresh, unexpired, single-use HMAC-SHA256 eval_token bound to the active session.",
+		})
+
+	case errors.Is(err, digest.ErrDigestTokenInvalid),
+		errors.Is(err, digest.ErrDigestTokenExpired),
+		errors.Is(err, digest.ErrDigestTokenReplayed),
+		errors.Is(err, digest.ErrDigestTokenSessionMismatch):
+		return NewUBMCPv1ErrorResult(FixForwardError{
+			Code:           "COPPERMIND_DIGEST_TOKEN_DENY",
+			ExitCode:       ExitCodePolicyDeny,
+			Retryable:      false,
+			Summary:        fmt.Sprintf("Paused %s: %s", SanitizeSingleLine(toolName), errMsg),
+			RemediationCmd: "coppermind_digest_prepare",
+			Why:            "Host-evaluated digest submissions require a fresh, unexpired, single-use HMAC-SHA512 eval_token bound to deterministic findings.",
+		})
+
+	case errors.Is(err, digest.ErrInvalidDigestJSON), errors.Is(err, digest.ErrInvalidWindowDays):
+		return NewUBMCPv1ErrorResult(FixForwardError{
+			Code:           "COPPERMIND_DIGEST_VALIDATION_DENY",
+			ExitCode:       ExitCodePolicyDeny,
+			Retryable:      true,
+			Summary:        fmt.Sprintf("Paused %s: %s", SanitizeSingleLine(toolName), errMsg),
+			RemediationCmd: "coppermind_digest_prepare",
+			Why:            "Digest requests require valid window bounds (1..365 days) and strict JSON matching DigestOutputSchema.",
 		})
 
 	case errors.Is(err, lenses.ErrInvalidFindingsJSON):
@@ -1994,6 +2059,135 @@ func (s *Server) callConsolidateSubmit(ctx context.Context, args json.RawMessage
 	proj := s.effectiveProjectName(input.Project)
 
 	res, err := s.hostEval.SubmitConsolidation(ctx, mgr, proj, input.EvalToken, rawJSON, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	raw, _ := json.Marshal(res)
+	return &ToolCallResult{
+		Content:           []TextContent{{Type: "text", Text: string(raw)}},
+		StructuredContent: res,
+	}, nil
+}
+
+func (s *Server) callDigestPrepare(ctx context.Context, args json.RawMessage, meta *ToolCallMeta) (*ToolCallResult, error) {
+	if s.digestEval == nil {
+		return nil, fmt.Errorf("digest evaluator is not initialized")
+	}
+	var input struct {
+		Project   string `json:"project"`
+		Scope     string `json:"scope"`
+		ScopeMode string `json:"scope_mode"`
+		RepoName  string `json:"repo_name"`
+		Days      int    `json:"days"`
+		Limit     int    `json:"limit"`
+		SessionID string `json:"session_id"`
+	}
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &input); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+	var scMode scope.Mode
+	if strings.TrimSpace(input.ScopeMode) != "" {
+		parsed, err := scope.ParseMode(input.ScopeMode)
+		if err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+		scMode = parsed
+	}
+	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	sessionID := strings.TrimSpace(input.SessionID)
+	if sessionID == "" && meta != nil {
+		if meta.FabrialSessionID != "" {
+			sessionID = strings.TrimSpace(meta.FabrialSessionID)
+		} else if meta.SessionID != "" {
+			sessionID = strings.TrimSpace(meta.SessionID)
+		}
+	}
+	proj := s.effectiveProjectName(input.Project)
+
+	bundle, err := s.digestEval.PrepareDigest(ctx, mgr, digest.PrepareDigestOptions{
+		Project:   proj,
+		Scope:     input.Scope,
+		ScopeMode: scMode,
+		RepoName:  input.RepoName,
+		SessionID: sessionID,
+		Days:      input.Days,
+		Limit:     input.Limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	raw, _ := json.Marshal(bundle)
+	return &ToolCallResult{
+		Content:           []TextContent{{Type: "text", Text: string(raw)}},
+		StructuredContent: bundle,
+	}, nil
+}
+
+func (s *Server) callDigestSubmit(ctx context.Context, args json.RawMessage, meta *ToolCallMeta) (*ToolCallResult, error) {
+	if s.digestEval == nil {
+		return nil, fmt.Errorf("digest evaluator is not initialized")
+	}
+	var input struct {
+		EvalToken  string          `json:"eval_token"`
+		DigestJSON json.RawMessage `json:"digest_json"`
+		Project    string          `json:"project"`
+		SessionID  string          `json:"session_id"`
+		Persist    *bool           `json:"persist"`
+	}
+	if err := json.Unmarshal(args, &input); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	rawJSON, err := decodeFindingsJSONArg(input.DigestJSON)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", digest.ErrInvalidDigestJSON, err)
+	}
+
+	persist := true
+	if input.Persist != nil {
+		persist = *input.Persist
+	}
+
+	sessionID := strings.TrimSpace(input.SessionID)
+	if sessionID == "" && meta != nil {
+		if meta.FabrialSessionID != "" {
+			sessionID = strings.TrimSpace(meta.FabrialSessionID)
+		} else if meta.SessionID != "" {
+			sessionID = strings.TrimSpace(meta.SessionID)
+		}
+	}
+
+	// Verify token claims up front (without consuming replay) to resolve isolated project vault cleanly.
+	claims, err := s.digestEval.VerifyTokenClaims(input.EvalToken)
+	if err != nil {
+		return nil, err
+	}
+	targetProject := strings.TrimSpace(input.Project)
+	if targetProject != "" && claims.Project != "" && targetProject != claims.Project {
+		return nil, fmt.Errorf("%w: project mismatch", digest.ErrDigestTokenInvalid)
+	}
+	projectForMgr := targetProject
+	if projectForMgr == "" && claims.Project != "" {
+		if s.defaultProject != "" || claims.Project != "default" {
+			projectForMgr = claims.Project
+		}
+	}
+
+	mgr, cleanup, err := s.getManagerForProject(projectForMgr)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	proj := s.effectiveProjectName(projectForMgr)
+
+	res, err := s.digestEval.SubmitDigest(ctx, mgr, proj, input.EvalToken, rawJSON, sessionID, persist)
 	if err != nil {
 		return nil, err
 	}

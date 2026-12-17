@@ -277,7 +277,10 @@ func isPolicyError(err error) bool {
 		errors.Is(err, digest.ErrSymlinkRefused) ||
 		errors.Is(err, digest.ErrDebriefTooLarge) ||
 		errors.Is(err, digest.ErrNonRegularFile) ||
-		errors.Is(err, digest.ErrUnsafePermissions) {
+		errors.Is(err, digest.ErrUnsafePermissions) ||
+		errors.Is(err, digest.ErrNonLoopbackURL) ||
+		errors.Is(err, digest.ErrOfflineBlocked) ||
+		errors.Is(err, digest.ErrRedirectBlocked) {
 		return true
 	}
 	low := strings.ToLower(err.Error())
