@@ -16,6 +16,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/capsule"
 	"github.com/bonjoski/coppermind/pkg/daemon"
+	"github.com/bonjoski/coppermind/pkg/digest"
 	"github.com/bonjoski/coppermind/pkg/doctor"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/flightdeck"
@@ -994,5 +995,109 @@ func TestADV_CapabilitiesOfflineStatus4QueuesAndDryRun(t *testing.T) {
 	stopRes := runCLI(t, bin, cwd, env, "", "daemon", "stop", "--socket", staleSock, "--json")
 	if stopRes.exitCode != 0 || !strings.Contains(stopRes.stdout, `"stale_cleaned": true`) {
 		t.Errorf("daemon stop stale failed: exit=%d stdout=%q stderr=%q", stopRes.exitCode, stopRes.stdout, stopRes.stderr)
+	}
+}
+
+func TestADV_IngestDebriefCLI(t *testing.T) {
+	bin := getTestBinary(t)
+	home := t.TempDir()
+	cwd := t.TempDir()
+	env := map[string]string{"HOME": home, "COPPERMIND_PROFILE": "local"}
+
+	debriefPayload := `{
+  "schema_version": "1.0.0",
+  "tool": "tinmind",
+  "session_id": "sess-cli-01",
+  "event_count": 8,
+  "window_seconds": 900,
+  "clean": false,
+  "findings": [
+    {
+      "chain_id": "ch-cli-1",
+      "rule_id": "TM-CHAIN-DOWNGRADE",
+      "cwe": "CWE-295",
+      "severity": "HIGH",
+      "session_id": "sess-cli-01",
+      "evidence_seq": [1, 3],
+      "files": ["pkg/client/tls.go"],
+      "explanation": "Disabled TLS verification after test error.",
+      "remediation": "Set MinVersion: tls.VersionTLS13."
+    }
+  ]
+}`
+	debriefFile := filepath.Join(cwd, "debrief.json")
+	if err := os.WriteFile(debriefFile, []byte(debriefPayload), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --dry-run on --file and --stdin must succeed without mutating vault DB.
+	dryFile := runCLI(t, bin, cwd, env, "", "ingest-debrief", "--dry-run", "--json", "--file", debriefFile)
+	if dryFile.exitCode != 0 || !strings.Contains(dryFile.stdout, `"dry_run": true`) {
+		t.Fatalf("ingest-debrief --dry-run --file failed: exit=%d stdout=%q stderr=%q", dryFile.exitCode, dryFile.stdout, dryFile.stderr)
+	}
+	dryStdin := runCLI(t, bin, cwd, env, debriefPayload, "ingest-debrief", "--dry-run", "--json", "--stdin")
+	if dryStdin.exitCode != 0 || !strings.Contains(dryStdin.stdout, `"dry_run": true`) {
+		t.Fatalf("ingest-debrief --dry-run --stdin failed: exit=%d stdout=%q stderr=%q", dryStdin.exitCode, dryStdin.stdout, dryStdin.stderr)
+	}
+
+	// 2. Real --file ingestion
+	resFile := runCLI(t, bin, cwd, env, "", "ingest-debrief", "--json", "--repo", "cli-repo", "--file", debriefFile)
+	if resFile.exitCode != 0 {
+		t.Fatalf("ingest-debrief --file failed: exit=%d stdout=%q stderr=%q", resFile.exitCode, resFile.stdout, resFile.stderr)
+	}
+	var outFile digest.IngestResult
+	if err := json.Unmarshal([]byte(resFile.stdout), &outFile); err != nil {
+		t.Fatalf("invalid ingest-debrief JSON: %v (%q)", err, resFile.stdout)
+	}
+	if outFile.StoredCount != 1 {
+		t.Fatalf("expected StoredCount=1, got %+v", outFile)
+	}
+
+	// 3. Real --stdin ingestion
+	resStdin := runCLI(t, bin, cwd, env, debriefPayload, "ingest-debrief", "--json", "--repo", "cli-repo", "--stdin")
+	if resStdin.exitCode != 0 {
+		t.Fatalf("ingest-debrief --stdin failed: exit=%d stdout=%q stderr=%q", resStdin.exitCode, resStdin.stdout, resStdin.stderr)
+	}
+
+	// 4. Symlink and unsafe-mode files MUST fail closed with ExitPolicyBlocked (10).
+	symFile := filepath.Join(cwd, "sym.json")
+	if err := os.Symlink(debriefFile, symFile); err != nil {
+		t.Fatal(err)
+	}
+	symRes := runCLI(t, bin, cwd, env, "", "ingest-debrief", "--json", "--file", symFile)
+	if symRes.exitCode != ExitPolicyBlocked {
+		t.Fatalf("SECURITY VIOLATION: symlink debrief exited %d, want %d (stderr=%q)", symRes.exitCode, ExitPolicyBlocked, symRes.stderr)
+	}
+
+	unsafeFile := filepath.Join(cwd, "unsafe.json")
+	if err := os.WriteFile(unsafeFile, []byte(debriefPayload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unsafeFile, 0666); err != nil {
+		t.Fatal(err)
+	}
+	unsafeRes := runCLI(t, bin, cwd, env, "", "ingest-debrief", "--json", "--file", unsafeFile)
+	if unsafeRes.exitCode != ExitPolicyBlocked {
+		t.Fatalf("SECURITY VIOLATION: world-writable debrief exited %d, want %d (stderr=%q)", unsafeRes.exitCode, ExitPolicyBlocked, unsafeRes.stderr)
+	}
+
+	// 5. Missing input / conflicting flags MUST exit ExitUsage (2).
+	missingRes := runCLI(t, bin, cwd, env, "", "ingest-debrief", "--json")
+	if missingRes.exitCode != ExitUsage {
+		t.Fatalf("missing input exited %d, want %d", missingRes.exitCode, ExitUsage)
+	}
+	conflictRes := runCLI(t, bin, cwd, env, "", "ingest-debrief", "--json", "--file", debriefFile, "--stdin")
+	if conflictRes.exitCode != ExitUsage {
+		t.Fatalf("conflicting flags exited %d, want %d", conflictRes.exitCode, ExitUsage)
+	}
+
+	// 6. --dry-run with invalid --scope MUST fail closed with ExitUsage (2), and valid --scope must echo cleanly.
+	badScope := runCLI(t, bin, cwd, env, "", "ingest-debrief", "--dry-run", "--json", "--scope", "../invalid", "--file", debriefFile)
+	if badScope.exitCode != ExitUsage {
+		t.Fatalf("invalid --scope exited %d, want %d (stderr=%q)", badScope.exitCode, ExitUsage, badScope.stderr)
+	}
+	goodScope := runCLI(t, bin, cwd, env, "", "ingest-debrief", "--dry-run", "--json", "--scope", "bonjoski/coppermind", "--file", debriefFile)
+	if goodScope.exitCode != 0 || !strings.Contains(goodScope.stdout, `"scope": "bonjoski/coppermind"`) {
+		t.Fatalf("valid --scope dry-run failed: exit=%d stdout=%q stderr=%q", goodScope.exitCode, goodScope.stdout, goodScope.stderr)
 	}
 }

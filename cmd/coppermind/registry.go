@@ -51,6 +51,7 @@ var cliCommands = []CommandSpec{
 	{Name: "index", Tier: "Knowledge Flow & Ingestion", Summary: "Incrementally AST-chunk and index a codebase into semantic memory", Core: true, AgentSafe: true},
 	{Name: "watch", Tier: "Knowledge Flow & Ingestion", Summary: "Read-only hash-incremental Markdown/Obsidian watcher (--once for CI)", Badge: "[interactive]", AgentSafe: false},
 	{Name: "ingest-tinmind", Aliases: []string{"ingest-flightdeck"}, Tier: "Knowledge Flow & Ingestion", Summary: "Ingest Tinmind .jsonl/.jsonl.zst traces (64 MiB cap, TAINT_EXTERNAL_USER)", AgentSafe: true},
+	{Name: "ingest-debrief", Tier: "Knowledge Flow & Ingestion", Summary: "Ingest Tinmind debrief --json findings (16 MiB cap, TIER_3_EPISODIC)", AgentSafe: true},
 	{Name: "graph", Tier: "Knowledge Flow & Ingestion", Summary: "Inspect 1-2 hop knowledge graph edges and file impact (neighbors, impact)", AgentSafe: true, SubActions: []string{"neighbors", "impact"}},
 	{Name: "hook", Tier: "Knowledge Flow & Ingestion", Summary: "Manage Git episodic capture & pkg/memguard diff hooks", AgentSafe: true, SubActions: []string{"install", "uninstall", "status", "check", "verify-diff", "ingest-commit"}},
 	{Name: "inbox", Tier: "Knowledge Flow & Ingestion", Summary: "Inspect, dismiss, or prune zero-API-key pending commit lens review tickets", AgentSafe: true, SubActions: []string{"list", "dismiss", "prune"}},

@@ -161,6 +161,8 @@ func main() {
 		runWatch(cmdArgs)
 	case "ingest-tinmind", "ingest-flightdeck":
 		runIngestFlightdeck(cmdArgs)
+	case "ingest-debrief":
+		runIngestDebrief(cmdArgs)
 	case "status":
 		runStatus(cmdArgs)
 	case "completion":

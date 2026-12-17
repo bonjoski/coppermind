@@ -11,6 +11,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/capsule"
 	"github.com/bonjoski/coppermind/pkg/daemon"
+	"github.com/bonjoski/coppermind/pkg/digest"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/flightdeck"
 	"github.com/bonjoski/coppermind/pkg/scope"
@@ -272,7 +273,11 @@ func isPolicyError(err error) bool {
 		errors.Is(err, capsule.ErrDistillVerifyCmdBad) ||
 		errors.Is(err, daemon.ErrUnsafeTCPBind) ||
 		errors.Is(err, flightdeck.ErrTraceSymlinkRefused) ||
-		errors.Is(err, flightdeck.ErrTraceTooLarge) {
+		errors.Is(err, flightdeck.ErrTraceTooLarge) ||
+		errors.Is(err, digest.ErrSymlinkRefused) ||
+		errors.Is(err, digest.ErrDebriefTooLarge) ||
+		errors.Is(err, digest.ErrNonRegularFile) ||
+		errors.Is(err, digest.ErrUnsafePermissions) {
 		return true
 	}
 	low := strings.ToLower(err.Error())

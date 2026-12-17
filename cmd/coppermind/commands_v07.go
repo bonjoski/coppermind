@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -13,9 +14,11 @@ import (
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/brief"
 	"github.com/bonjoski/coppermind/pkg/capsule"
+	"github.com/bonjoski/coppermind/pkg/digest"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/explorer"
 	"github.com/bonjoski/coppermind/pkg/flightdeck"
+	"github.com/bonjoski/coppermind/pkg/gitscope"
 	"github.com/bonjoski/coppermind/pkg/hook"
 	"github.com/bonjoski/coppermind/pkg/lenses"
 	"github.com/bonjoski/coppermind/pkg/pqc"
@@ -1006,6 +1009,145 @@ func runIngestFlightdeck(args []string) {
 	}
 	fmt.Printf("✓ Ingested Tinmind trace into vault %q\n  • Events: %d | Failures: %d | Failure→Fix Pairs Linked: %d | Dead Ends: %d | Quarantined: %d\n",
 		activeProj, res.EventsRead, res.FailuresFound, res.PairsLinked, len(res.DeadEndIDs), res.QuarantinedCount)
+}
+
+func runIngestDebrief(args []string) {
+	fs := newFlagSet("ingest-debrief")
+	dataDir := fs.String("data-dir", "", "Data directory")
+	projectFlag := fs.String("project", "", "Project vault")
+	fileFlag := fs.String("file", "", "Path to tinmind debrief --json file (confined via os.OpenRoot + O_NOFOLLOW, 16 MiB cap)")
+	useStdin := fs.Bool("stdin", false, "Read tinmind debrief --json from bounded stdin (16 MiB cap)")
+	session := fs.String("session", "", "Optional fallback session ID override")
+	repo := fs.String("repo", "", "Optional git_repo metadata override")
+	scopeFlag := fs.String("scope", "", "Optional hierarchical scope override")
+	dedup := fs.Bool("deduplicate", false, "Enable semantic near-duplicate deduplication")
+	dryRun := fs.Bool("dry-run", false, "Validate debrief input and inspect metadata without writing to the vault")
+	asJSON := fs.Bool("json", false, "Emit ingestion report as JSON")
+	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
+	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
+	parseFlagsOrExit(fs, args, "Usage: coppermind ingest-debrief [--file <path> | --stdin] [--project <vault>] [--session <id>] [--repo <name>] [--scope <scope>] [--deduplicate] [--dry-run] [--json] [-q]\n\nIngest Tinmind debrief --json compound chain findings as TIER_3_EPISODIC memories (category: security_chain_finding, 16 MiB cap).")
+
+	targetFile := strings.TrimSpace(*fileFlag)
+	stdinMode := *useStdin
+	if fs.NArg() > 1 {
+		exitError(ExitUsage, "TOO_MANY_ARGUMENTS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(1)), "Run 'coppermind ingest-debrief --help' for usage.", *asJSON)
+	}
+	if fs.NArg() == 1 {
+		arg := strings.TrimSpace(fs.Arg(0))
+		if targetFile != "" || stdinMode {
+			exitError(ExitUsage, "CONFLICTING_ARGUMENTS", "cannot combine positional argument with --file or --stdin", "Run 'coppermind ingest-debrief --help' for usage.", *asJSON)
+		}
+		if arg == "-" {
+			stdinMode = true
+		} else {
+			targetFile = arg
+		}
+	}
+
+	if targetFile != "" && stdinMode {
+		exitError(ExitUsage, "CONFLICTING_FLAGS", "cannot combine --file and --stdin", "Pass either --file <path> or --stdin.", *asJSON)
+	}
+	if targetFile == "" && !stdinMode {
+		exitError(ExitUsage, "MISSING_INPUT", "either --file <path> or --stdin is required", "Run 'coppermind ingest-debrief --help' for usage.", *asJSON)
+	}
+
+	gitCtx := gitscope.Detect("")
+	resolvedScope, scErr := scope.Resolve(*scopeFlag, "", gitCtx.RepoPath)
+	if scErr != nil {
+		exitError(ExitUsage, "INVALID_SCOPE", scErr.Error(), "Scopes must be slash-delimited lowercase segments (e.g. 'platform/payments').", *asJSON)
+	}
+
+	if *dryRun {
+		vCtx, vErr := project.ResolveActiveVaultLight(*dataDir, *projectFlag, "")
+		if vErr != nil {
+			exitForError(vErr, "", *asJSON)
+		}
+		if stdinMode {
+			raw, rErr := io.ReadAll(io.LimitReader(os.Stdin, digest.MaxDebriefBytes+1))
+			if rErr != nil {
+				exitForError(rErr, "", *asJSON)
+			}
+			if int64(len(raw)) > digest.MaxDebriefBytes {
+				exitForError(digest.ErrDebriefTooLarge, "", *asJSON)
+			}
+			report, pErr := digest.ParseDebriefReport(raw)
+			if pErr != nil {
+				exitForError(pErr, "", *asJSON)
+			}
+			if *asJSON {
+				printJSON(map[string]any{
+					"project":        vCtx.VaultName,
+					"scope":          resolvedScope,
+					"source":         "stdin",
+					"schema_version": report.SchemaVersion,
+					"session_id":     report.SessionID,
+					"findings":       len(report.Findings),
+					"size_bytes":     len(raw),
+					"dry_run":        true,
+				})
+				return
+			}
+			if !*quiet {
+				fmt.Printf("✓ [dry-run] Validated debrief stream (%d bytes, findings=%d) for vault %q; zero rows modified.\n",
+					len(raw), len(report.Findings), vCtx.VaultName)
+			}
+			return
+		}
+
+		resolvedPath, sizeBytes, vFileErr := digest.ValidateDebriefFile(targetFile, digest.MaxDebriefBytes)
+		if vFileErr != nil {
+			exitForError(vFileErr, "", *asJSON)
+		}
+		if *asJSON {
+			printJSON(map[string]any{
+				"project":    vCtx.VaultName,
+				"scope":      resolvedScope,
+				"file":       resolvedPath,
+				"size_bytes": sizeBytes,
+				"dry_run":    true,
+			})
+			return
+		}
+		if !*quiet {
+			fmt.Printf("✓ [dry-run] Would ingest Tinmind debrief %q (%d bytes) into vault %q; zero rows modified.\n",
+				resolvedPath, sizeBytes, vCtx.VaultName)
+		}
+		return
+	}
+
+	mgr, activeProj, err := initManager(*dataDir, *projectFlag)
+	if err != nil {
+		exitForError(err, "", *asJSON)
+	}
+	defer mgr.Close()
+
+	opts := digest.IngestOptions{
+		SessionID:   *session,
+		RepoName:    *repo,
+		Scope:       resolvedScope,
+		MaxBytes:    digest.MaxDebriefBytes,
+		Deduplicate: *dedup,
+	}
+
+	var res *digest.IngestResult
+	if stdinMode {
+		res, err = digest.IngestDebriefReader(context.Background(), mgr, os.Stdin, opts)
+	} else {
+		res, err = digest.IngestDebriefFile(context.Background(), mgr, targetFile, opts)
+	}
+	if err != nil {
+		exitForError(err, "", *asJSON)
+	}
+
+	if *asJSON {
+		printJSON(res)
+		return
+	}
+	if *quiet {
+		return
+	}
+	fmt.Printf("✓ Ingested Tinmind debrief into vault %q (session=%s)\n  • Findings Read: %d | Stored (TIER_3_EPISODIC): %d | Redacted: %d | Quarantined: %d | Clean Skipped: %v\n",
+		activeProj, res.SessionID, res.FindingsRead, res.StoredCount, res.RedactedCount, res.QuarantinedCount, res.SkippedClean)
 }
 
 func runScope(args []string) {

@@ -8,7 +8,7 @@
 ## Agent-Safe CLI Commands
 - **Core Daily**: `remember`, `recall`, `brief`, `status`, `doctor`, `scratchpad`
 - **Vaults & Scopes**: `project`, `scope`, `config`
-- **Knowledge Flow & Ingestion**: `seed`, `index`, `ingest-tinmind`, `graph`, `hook`, `inbox`, `observations`, `proposals`, `consolidate`, `dispatch`, `radar`
+- **Knowledge Flow & Ingestion**: `seed`, `index`, `ingest-tinmind`, `ingest-debrief`, `graph`, `hook`, `inbox`, `observations`, `proposals`, `consolidate`, `dispatch`, `radar`
 - **Capsules & Security**: `capsule`, `export`, `verify`, `requirements`, `distill`
 - **Daemons & Maintenance**: `mcp`, `daemon`, `models`, `reindex-vectors`, `capabilities`, `completion`, `version`
 - **Guards**: `tui`/`ui`/`watch` exit `2` non-TTY (`watch --once`, `ui --headless`); `import`/`vacuum`/`project delete`/`capsule merge`/`observations --resolve-scope` require `--yes` non-TTY (support `--dry-run`); `import` verifies signatures fail-closed (`exit 10`).
