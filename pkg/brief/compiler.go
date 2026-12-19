@@ -99,6 +99,17 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 		effectiveScopeMode = parsedMode
 	}
 
+	if mgr != nil {
+		if pol, ok := mgr.Policy(); ok {
+			if !pol.ScopeAllowed(activeScope) {
+				return nil, fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", brain.ErrPolicyDenied, activeScope)
+			}
+			if effectiveScopeMode == scope.ModeAll && !pol.ScopeAllowed("") {
+				return nil, fmt.Errorf("%w: scope_mode=all is denied under restricted allowed_vault_scopes", brain.ErrPolicyDenied)
+			}
+		}
+	}
+
 	touched := req.TouchedFiles
 	if len(touched) == 0 && gitCtx.IsGit {
 		touched = detectDirtyFiles(ctx, repoDir)
@@ -143,6 +154,11 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 				}
 				if activeScope != "" && !scope.Matches(n.Scope, activeScope, effectiveScopeMode) {
 					continue
+				}
+				if mgr != nil {
+					if pol, ok := mgr.Policy(); ok && !pol.ScopeAllowed(n.Scope) {
+						continue
+					}
 				}
 				seen[n.ID] = true
 				whyTag := ""
@@ -211,8 +227,12 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 	var slot2Lines []string
 	if mgr != nil {
 		obs, _ := mgr.ListObservations(ctx, "", "", "open", "high", 4)
-		res.OpenAlertsCount = len(obs)
+		pol, hasPol := mgr.Policy()
 		for _, o := range obs {
+			if hasPol && !pol.ScopeAllowed(o.Scope) {
+				continue
+			}
+			res.OpenAlertsCount++
 			slot2Lines = append(slot2Lines, fmt.Sprintf("- [%s/%s] %s", strings.ToUpper(o.Severity), o.SourceLens, compactLine(o.Content, 140)))
 		}
 	}

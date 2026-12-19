@@ -67,6 +67,7 @@ var cliCommands = []CommandSpec{
 	{Name: "export", Tier: "Capsules & Security", Summary: "Export full SQLite vault snapshot archive (see 'capsule export' for v2)", AgentSafe: true},
 	{Name: "import", Tier: "Capsules & Security", Summary: "Restore full SQLite vault snapshot (signed fail-closed; --dry-run, --yes)", Badge: "[destructive]", Core: true, AgentSafe: false},
 	{Name: "verify", Tier: "Capsules & Security", Summary: "Audit cryptographic Merkle v3 (SHA-512 / ML-DSA-87) chain integrity for a session", Core: true, AgentSafe: true},
+	{Name: "policy", Tier: "Capsules & Security", Summary: "Emit PPMS v1 policy manifest or validate EPVP 1.0 envelopes (--stdin)", AgentSafe: true, SubActions: []string{"manifest", "validate"}},
 	{Name: "requirements", Tier: "Capsules & Security", Summary: "Generate <=3 sprint-ready Given/When/Then abuse-case criteria (ephemeral)", AgentSafe: true},
 	{Name: "distill", Tier: "Capsules & Security", Summary: "Distill sanitized post-mortem lesson into capsule JSON (supports '-' stdin)", AgentSafe: true},
 

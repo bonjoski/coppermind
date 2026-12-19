@@ -695,6 +695,7 @@ func runCapsuleCartridgeMerge(args []string) {
 		exitError(ExitUsage, "MISSING_ARGUMENT", "cartridge file path is required", "Run 'coppermind capsule merge --help' for usage.", *asJSON)
 	}
 	inPath := fs.Arg(0)
+	enforceSignedCapsulesPolicy(*allowUnsigned, *asJSON)
 
 	var pub pqc.VerifyingKey
 	if strings.TrimSpace(*pubKeySpec) != "" {

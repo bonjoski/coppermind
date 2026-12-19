@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/capsule"
 	"github.com/bonjoski/coppermind/pkg/daemon"
 	"github.com/bonjoski/coppermind/pkg/digest"
@@ -260,7 +261,8 @@ func isPolicyError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, security.ErrSecretRejected) ||
+	if errors.Is(err, brain.ErrPolicyDenied) ||
+		errors.Is(err, security.ErrSecretRejected) ||
 		errors.Is(err, scope.ErrCrossScopeSupersession) ||
 		errors.Is(err, scope.ErrConfigSymlinkRefused) ||
 		errors.Is(err, scope.ErrConfigTooLarge) ||

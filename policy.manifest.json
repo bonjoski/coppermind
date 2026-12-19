@@ -1,0 +1,111 @@
+{
+  "$schema": "https://bonjoski.dev/schemas/ppms-v1.json",
+  "manifest_version": "1.0",
+  "epvp_version": "1.0",
+  "tool": "coppermind",
+  "display_name": "Coppermind Local-First AI Memory System",
+  "version": "0.14.2",
+  "description": "Local-first AI memory engine with cognitive firewall quarantine, hierarchical scope isolation, and ML-DSA-87 signed capsules.",
+  "category": "prompt_and_memory_firewall",
+  "documentation_url": "https://github.com/bonjoski/coppermind/blob/main/README.md",
+  "schema": {
+    "type": "object",
+    "required": [
+      "require_memguard_prewrite",
+      "block_raw_secrets"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "require_memguard_prewrite": {
+        "type": "boolean",
+        "default": true,
+        "description": "Require in-process memguard cognitive firewall normalization and taint gating prior to storage",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Require Memguard Prewrite"
+        }
+      },
+      "block_raw_secrets": {
+        "type": "boolean",
+        "default": true,
+        "description": "Reject or redact raw credentials, private keys, and high-entropy tokens fail-closed before persistence",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Block Raw Secrets"
+        }
+      },
+      "allow_cross_scope_supersession": {
+        "type": "boolean",
+        "default": false,
+        "description": "Allow memory supersession across distinct hierarchical scopes (false enforces strict scope boundary)",
+        "merge_strategy": "fail_closed_and",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Allow Cross-Scope Supersession"
+        }
+      },
+      "allowed_vault_scopes": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^(?:\\*|[a-z0-9._-]+(?:/[a-z0-9._-]+)*(?:/\\*)?)$"
+        },
+        "default": [
+          "bonjoski/*"
+        ],
+        "description": "Permitted hierarchical scope patterns for scoped memory reads and writes (prefix/* matches child scopes beneath prefix/)",
+        "merge_strategy": "intersection",
+        "ui": {
+          "widget": "tag_list",
+          "label": "Allowed Vault Scopes"
+        }
+      },
+      "max_recall_limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 20,
+        "description": "Maximum number of results returned by a single recall query",
+        "merge_strategy": "min",
+        "ui": {
+          "widget": "number",
+          "label": "Max Recall Limit"
+        }
+      },
+      "require_signed_capsules": {
+        "type": "boolean",
+        "default": true,
+        "description": "Require verified ML-DSA-87 or Ed25519 capsule signatures on pack, import, merge, and verify (disables --allow-unsigned)",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Require Signed Capsules"
+        }
+      }
+    }
+  },
+  "defaults": {
+    "baseline": {
+      "require_memguard_prewrite": true,
+      "block_raw_secrets": true,
+      "allow_cross_scope_supersession": false,
+      "allowed_vault_scopes": [
+        "bonjoski/*"
+      ],
+      "max_recall_limit": 20,
+      "require_signed_capsules": true
+    },
+    "hardened": {
+      "require_memguard_prewrite": true,
+      "block_raw_secrets": true,
+      "allow_cross_scope_supersession": false,
+      "allowed_vault_scopes": [
+        "bonjoski/*"
+      ],
+      "max_recall_limit": 10,
+      "require_signed_capsules": true
+    }
+  }
+}

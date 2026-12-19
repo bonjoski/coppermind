@@ -5,13 +5,16 @@ import (
 	"crypto/rand"
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
 	"github.com/bonjoski/coppermind/pkg/authz"
+	"github.com/bonjoski/coppermind/pkg/epvp"
 	"github.com/bonjoski/coppermind/pkg/gitscope"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"golang.org/x/text/unicode/norm"
@@ -101,6 +104,9 @@ type namedEmbedder interface {
 	ModelName() string
 }
 
+// ErrPolicyDenied is returned when an operation violates active BONJOSKI_POLICY_COPPERMIND rules.
+var ErrPolicyDenied = errors.New("policy: operation denied by BONJOSKI_POLICY_COPPERMIND")
+
 // Manager orchestrates the cognitive memory store, embedder, and scratchpad.
 type Manager struct {
 	store      MemoryStore
@@ -108,6 +114,7 @@ type Manager struct {
 	scratchpad Scratchpad
 	validator  *MemoryValidator
 	eventHook  EventHook
+	policy     atomic.Pointer[epvp.Policy]
 
 	accessCh   chan accessEvent
 	accessStop chan struct{}
@@ -256,6 +263,22 @@ func (m *Manager) SetEventHook(hook EventHook) {
 	m.eventHook = hook
 }
 
+// SetPolicy attaches an active EPVP runtime policy enforced on Remember/Recall.
+func (m *Manager) SetPolicy(p epvp.Policy) {
+	cp := p
+	cp.AllowedVaultScopes = append([]string(nil), p.AllowedVaultScopes...)
+	m.policy.Store(&cp)
+}
+
+// Policy returns the active EPVP runtime policy, if configured.
+func (m *Manager) Policy() (epvp.Policy, bool) {
+	p := m.policy.Load()
+	if p == nil {
+		return epvp.Policy{}, false
+	}
+	return *p, true
+}
+
 // Store returns the underlying memory store.
 func (m *Manager) Store() MemoryStore {
 	return m.store
@@ -271,6 +294,9 @@ func (m *Manager) Remember(ctx context.Context, req RememberRequest) (*MemoryNod
 	normScope, err := scope.Normalize(req.Scope)
 	if err != nil {
 		return nil, err
+	}
+	if pol, ok := m.Policy(); ok && !pol.ScopeAllowed(normScope) {
+		return nil, fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", ErrPolicyDenied, normScope)
 	}
 
 	if req.Provenance == "" {
@@ -470,6 +496,10 @@ func (m *Manager) Recall(ctx context.Context, req RecallRequest) ([]*SearchResul
 	if err != nil {
 		return nil, err
 	}
+	activePol, hasPol := m.Policy()
+	if hasPol && !activePol.ScopeAllowed(normScope) {
+		return nil, fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", ErrPolicyDenied, normScope)
+	}
 	normActiveScope, err := scope.Normalize(req.ActiveScope)
 	if err != nil {
 		return nil, err
@@ -483,6 +513,9 @@ func (m *Manager) Recall(ctx context.Context, req RecallRequest) ([]*SearchResul
 	} else if normScope != "" {
 		scopeMode = scope.ModeAncestors
 	}
+	if hasPol && scopeMode == scope.ModeAll && !activePol.ScopeAllowed("") {
+		return nil, fmt.Errorf("%w: scope_mode=all is denied under restricted allowed_vault_scopes", ErrPolicyDenied)
+	}
 
 	normalizedQuery := sanitizeText(req.Query)
 	queryVec, err := m.embedder.Embed(ctx, normalizedQuery)
@@ -493,6 +526,9 @@ func (m *Manager) Recall(ctx context.Context, req RecallRequest) ([]*SearchResul
 	targetLimit := req.Limit
 	if targetLimit <= 0 {
 		targetLimit = 10
+	}
+	if hasPol && activePol.MaxRecallLimit > 0 && targetLimit > activePol.MaxRecallLimit {
+		targetLimit = activePol.MaxRecallLimit
 	}
 	candidateLimit := targetLimit * 4
 	if candidateLimit < 24 {
@@ -563,6 +599,9 @@ func (m *Manager) Recall(ctx context.Context, req RecallRequest) ([]*SearchResul
 					if n == nil || n.Node == nil {
 						continue
 					}
+					if hasPol && !activePol.ScopeAllowed(n.Node.Scope) {
+						continue
+					}
 					if existing, exists := seen[n.Node.ID]; exists {
 						existing.GraphLinks = append(existing.GraphLinks, n.GraphLinks...)
 					} else {
@@ -572,6 +611,16 @@ func (m *Manager) Recall(ctx context.Context, req RecallRequest) ([]*SearchResul
 				}
 			}
 		}
+	}
+
+	if hasPol {
+		scoped := make([]*SearchResult, 0, len(results))
+		for _, r := range results {
+			if r != nil && r.Node != nil && activePol.ScopeAllowed(r.Node.Scope) {
+				scoped = append(scoped, r)
+			}
+		}
+		results = scoped
 	}
 
 	activeRepo := req.ActiveRepo
@@ -617,6 +666,9 @@ func (m *Manager) Recall(ctx context.Context, req RecallRequest) ([]*SearchResul
 		if err == nil && len(observations) > 0 {
 			obsByParent := make(map[string][]*MemoryNode)
 			for _, obs := range observations {
+				if hasPol && !activePol.ScopeAllowed(obs.Scope) {
+					continue
+				}
 				for _, pID := range obs.ParentIDs {
 					obsByParent[pID] = append(obsByParent[pID], obs)
 				}

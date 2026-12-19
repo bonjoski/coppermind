@@ -24,6 +24,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/daemon"
 	"github.com/bonjoski/coppermind/pkg/doctor"
 	"github.com/bonjoski/coppermind/pkg/embedding"
+	"github.com/bonjoski/coppermind/pkg/epvp"
 	"github.com/bonjoski/coppermind/pkg/gitscope"
 	"github.com/bonjoski/coppermind/pkg/hook"
 	"github.com/bonjoski/coppermind/pkg/indexer"
@@ -96,6 +97,9 @@ func main() {
 
 	command := args[0]
 	cmdArgs := args[1:]
+	if command != "policy" && command != "help" && command != "--help" && command != "-h" && command != "--help-all" && command != "-help-all" {
+		loadActivePolicyOrExit(hasJSONFlag(cmdArgs))
+	}
 	switch command {
 	case "mcp":
 		runMCP(cmdArgs)
@@ -125,6 +129,8 @@ func main() {
 		runDistill(cmdArgs)
 	case "verify":
 		runVerify(cmdArgs)
+	case "policy":
+		runPolicy(cmdArgs)
 	case "vacuum", "gc":
 		runVacuum(cmdArgs)
 	case "project", "projects":
@@ -333,7 +339,11 @@ func initManager(dataDir, explicitProject string) (*brain.Manager, string, error
 			redisAddr = "127.0.0.1:6379"
 		}
 		sp := scratchpad.NewRedisScratchpad(redisAddr)
-		return brain.NewManager(store, embedder, sp), projectName, nil
+		mgr := brain.NewManager(store, embedder, sp)
+		if activeEPVPSet {
+			mgr.SetPolicy(activeEPVPPolicy)
+		}
+		return mgr, projectName, nil
 	}
 
 	store, err := sqlite.NewSQLiteStore(vCtx.DBPath)
@@ -342,7 +352,43 @@ func initManager(dataDir, explicitProject string) (*brain.Manager, string, error
 	}
 
 	sp := scratchpad.NewMemoryScratchpad()
-	return brain.NewManager(store, embedder, sp), projectName, nil
+	mgr := brain.NewManager(store, embedder, sp)
+	if activeEPVPSet {
+		mgr.SetPolicy(activeEPVPPolicy)
+	}
+	return mgr, projectName, nil
+}
+
+var (
+	activeEPVPPolicy epvp.Policy
+	activeEPVPSet    bool
+)
+
+func loadActivePolicyOrExit(explicitJSON bool) {
+	pol, active, err := epvp.LoadFromEnv()
+	if err != nil {
+		exitError(
+			ExitPolicyBlocked,
+			"POLICY_BLOCKED",
+			err.Error(),
+			"Validate policy with 'coppermind policy validate --stdin' or unset BONJOSKI_POLICY_COPPERMIND.",
+			explicitJSON,
+		)
+	}
+	activeEPVPPolicy = pol
+	activeEPVPSet = active
+}
+
+func enforceSignedCapsulesPolicy(allowUnsigned, explicitJSON bool) {
+	if activeEPVPSet && activeEPVPPolicy.RequireSignedCapsules && allowUnsigned {
+		exitError(
+			ExitPolicyBlocked,
+			"POLICY_BLOCKED",
+			"unsigned capsule operations are denied by BONJOSKI_POLICY_COPPERMIND (require_signed_capsules=true)",
+			"Provide a signed ML-DSA-87 capsule or update BONJOSKI_POLICY_COPPERMIND.",
+			explicitJSON,
+		)
+	}
 }
 
 func initBroker() (queue.Broker, error) {
@@ -706,6 +752,10 @@ func runRecall(args []string) {
 		exitForError(err, "", *asJSON)
 	}
 	defer mgr.Close()
+
+	if activeEPVPSet && activeEPVPPolicy.MaxRecallLimit > 0 && *limit > activeEPVPPolicy.MaxRecallLimit {
+		*limit = activeEPVPPolicy.MaxRecallLimit
+	}
 
 	// Fast-path: Mentor Cognitive Lens
 	if strings.EqualFold(strings.TrimSpace(*lensName), "mentor") {
@@ -1321,12 +1371,12 @@ func runIndex(args []string) {
 		}
 		if *asJSON {
 			printJSON(map[string]any{
-				"project":        vCtx.VaultName,
-				"dir":            *targetDir,
-				"category":       *category,
-				"dry_run":        true,
-				"files_scanned":  fileCount,
-				"chunks_stored":  0,
+				"project":       vCtx.VaultName,
+				"dir":           *targetDir,
+				"category":      *category,
+				"dry_run":       true,
+				"files_scanned": fileCount,
+				"chunks_stored": 0,
 			})
 			return
 		}
@@ -1457,6 +1507,7 @@ func runImport(args []string) {
 		exitError(ExitUsage, "MISSING_ARGUMENT", "snapshot archive path is required", "Run 'coppermind import --help' for usage.", *asJSON)
 	}
 	capsulePath := rest[0]
+	enforceSignedCapsulesPolicy(*allowUnsigned, *asJSON)
 	targetDB := getDBPath(*dataDir, *projectFlag)
 
 	var reqPub pqc.VerifyingKey
@@ -3127,6 +3178,7 @@ Actions:
 		if strings.TrimSpace(*inPath) == "" {
 			exitError(ExitUsage, "MISSING_FLAGS", "--in is required", "Usage: coppermind capsule pack --in <manifest.json> [--key <mldsa87.key>]", false)
 		}
+		enforceSignedCapsulesPolicy(*allowUnsigned, false)
 		res, err := capsule.PackCapsuleFile(*inPath, *keyPath, *outPath, *allowUnsigned)
 		if err != nil {
 			exitForError(err, "", false)
@@ -3150,6 +3202,7 @@ Actions:
 			exitError(ExitUsage, "MISSING_ARGUMENT", "capsule file path is required", "Usage: coppermind capsule import [--allow-unsigned] <file>", false)
 		}
 		capsulePath := rest[0]
+		enforceSignedCapsulesPolicy(*allowUnsigned, false)
 
 		var reqPub pqc.VerifyingKey
 		if strings.TrimSpace(*pubKeySpec) != "" {
@@ -3250,6 +3303,7 @@ Actions:
 		if len(rest) == 0 {
 			exitError(ExitUsage, "MISSING_ARGUMENT", "capsule file path is required", "Usage: coppermind capsule verify <file>", false)
 		}
+		enforceSignedCapsulesPolicy(*allowUnsigned, false)
 
 		var reqPub pqc.VerifyingKey
 		if strings.TrimSpace(*pubKeySpec) != "" {

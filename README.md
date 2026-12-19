@@ -86,6 +86,7 @@ flowchart TD
 6. **Asynchronous AMQP / RabbitMQ Task Engine**: Dispatches background memory workflows (`deep_reflect`, `summarize_session`, `defrag_memory`) onto an embedded topic bus or external RabbitMQ cluster (`COPPERMIND_RABBITMQ_URL`).
 7. **LiteLLM Model Router**: Optional upstream reflection and synthesis router with outbound API key scrubbing on upstream HTTP error frames.
 8. **Memory Lenses**: Event-driven and zero-API-key host-evaluated analytical personas (`red-team`, `security-architect`, `systems-architect`, `drift-auditor`, `synthesizer`, `devils-advocate`) that evaluate stored memories and code diffs and persist structured observations back into project vaults without recursive loops.
+9. **PPMS v1 Policy Manifest & EPVP 1.0 Validation**: Emit Coppermind's canonical [`policy.manifest.json`](policy.manifest.json) (`coppermind policy manifest`), validate opaque policy envelopes fail-closed over stdin (`coppermind policy validate --stdin`), and enforce ambient `BONJOSKI_POLICY_COPPERMIND` constraints at startup (`0.00ms` hot-path hop tax).
 
 ---
 

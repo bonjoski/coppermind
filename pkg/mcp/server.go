@@ -683,6 +683,11 @@ func (s *Server) getManagerForProject(projectName string) (*brain.Manager, func(
 	embedder := embedding.NewEmbedderFromEnv()
 	sp := scratchpad.NewMemoryScratchpad()
 	mgr := brain.NewManager(store, embedder, sp)
+	if s.manager != nil {
+		if pol, ok := s.manager.Policy(); ok {
+			mgr.SetPolicy(pol)
+		}
+	}
 
 	cleanup := func() {
 		_ = mgr.Close()
