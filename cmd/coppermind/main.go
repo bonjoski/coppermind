@@ -2126,7 +2126,7 @@ Actions:
 		}
 
 		var diffText string
-		signed := prov == brain.ProvenanceLocalWorkspace
+		signed := false
 		if *fromStdin {
 			limit := maxVerifyDiffBytes
 			data, err := io.ReadAll(io.LimitReader(os.Stdin, limit+1))
@@ -2138,11 +2138,18 @@ Actions:
 			}
 			diffText = string(data)
 		} else {
-			out, err := readVerifyDiffFromGit(context.Background(), *repo, *ref)
+			spec, err := resolveVerifyDiffSpec(context.Background(), *repo, *ref)
+			if err != nil {
+				exitForError(fmt.Errorf("failed to resolve git ref %q in %s: %w", *ref, *repo, err), "", *jsonOut)
+			}
+			out, err := readVerifyDiffFromGit(context.Background(), spec.absRepo, spec.resolvedRef)
 			if err != nil {
 				exitForError(fmt.Errorf("failed to read git diff for %q in %s: %w", *ref, *repo, err), "", *jsonOut)
 			}
 			diffText = out
+			if prov == brain.ProvenanceLocalWorkspace {
+				signed = verifyResolvedDiffAllSigned(context.Background(), spec)
+			}
 		}
 
 		repoName := filepath.Base(*repo)

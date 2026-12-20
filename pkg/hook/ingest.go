@@ -139,7 +139,7 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 	commitMsg, _ := runGit(ctx, repoRoot, "log", "-1", "--pretty=%s", commitSHA)
 	commitTrailers, _ := runGit(ctx, repoRoot, "log", "-1", "--pretty=%(trailers:key=Coppermind-Lenses,valueonly)", commitSHA)
 	commitAuthor, _ := runGit(ctx, repoRoot, "log", "-1", "--pretty=%an", commitSHA)
-	sigValid := verifyCommitSignatureSafe(ctx, repoRoot, commitSHA)
+	sigValid := VerifyCommitSignatureSafe(ctx, repoRoot, commitSHA)
 	branchName, _ := runGit(ctx, repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
 	diffFiles, err := runGit(ctx, repoRoot, "diff-tree", "--no-commit-id", "--name-status", "-r", commitSHA)
 	if err != nil {
@@ -378,11 +378,11 @@ func parseZeroFindingLenses(trailerText string) map[string]bool {
 	return out
 }
 
-// verifyCommitSignatureSafe verifies HEAD commit signature status (%G?) ONLY after confirming
+// VerifyCommitSignatureSafe verifies commitSHA signature status (%G?) ONLY after confirming
 // no untrusted repo-local or worktree git config overrides gpg.*.program or allowedSignersFile.
 // Fails closed ("") on any repo-local/worktree override or config scan error so malicious
 // .git/config files can neither execute arbitrary gpg.program binaries nor forge GOODSIG status.
-func verifyCommitSignatureSafe(ctx context.Context, repoRoot, commitSHA string) string {
+func VerifyCommitSignatureSafe(ctx context.Context, repoRoot, commitSHA string) string {
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 

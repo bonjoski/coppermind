@@ -86,6 +86,16 @@ func ComputeIntegrityDigest(effectiveTaint, cleanedContent string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func isGitDiffRequest(req *RememberRequest) bool {
+	if req == nil {
+		return false
+	}
+	if strings.EqualFold(req.Category, "git_diff") {
+		return true
+	}
+	return req.Metadata != nil && strings.EqualFold(req.Metadata["source"], "git_diff")
+}
+
 func resolveEffectiveTaint(req *RememberRequest) memguard.TaintLevel {
 	base := req.Provenance.ToTaintLevel()
 	if req.Provenance == "" {
@@ -93,16 +103,21 @@ func resolveEffectiveTaint(req *RememberRequest) memguard.TaintLevel {
 	}
 
 	// Prevent provenance spoofing on third-party/unsigned git diffs and shared history
-	isDiffOrUnsigned := strings.EqualFold(req.Category, "git_diff")
+	isDiffOrUnsigned := isGitDiffRequest(req)
 	if req.Metadata != nil {
-		if strings.EqualFold(req.Metadata["source"], "git_diff") ||
-			strings.EqualFold(req.Metadata["git_third_party"], "true") ||
+		if strings.EqualFold(req.Metadata["git_third_party"], "true") ||
 			strings.EqualFold(req.Metadata["git_signed"], "false") {
 			isDiffOrUnsigned = true
 		}
 	}
 	if isDiffOrUnsigned {
-		base = memguard.MergeTaints(base, memguard.TAINT_SHARED_DOC)
+		isVerifiedSignedLocal := req.Metadata != nil &&
+			strings.EqualFold(req.Metadata["git_signed"], "true") &&
+			strings.EqualFold(req.Metadata["git_third_party"], "false") &&
+			base == memguard.TRUST_LOCAL_WORKSPACE
+		if !isVerifiedSignedLocal {
+			base = memguard.MergeTaints(base, memguard.TAINT_SHARED_DOC)
+		}
 	}
 	return base
 }
@@ -257,8 +272,9 @@ func (v *MemoryValidator) Validate(_ context.Context, req *RememberRequest) (*Va
 
 	isCritical := threatRes.IsCritical || guardVerdict.Status == memguard.DecisionQuarantined
 
-	// Fail-closed invariant: critical prompt injection or firewall quarantine from any non-local provenance is rejected immediately
-	if isCritical && effectiveTaint != memguard.TRUST_LOCAL_WORKSPACE {
+	// Fail-closed invariant: reject critical prompt injection or firewall quarantine from any
+	// non-local provenance or any git diff request (including signed local commits).
+	if isCritical && (effectiveTaint != memguard.TRUST_LOCAL_WORKSPACE || isGitDiffRequest(req)) {
 		return nil, fmt.Errorf(
 			"untrusted input rejected (taint=%s memguard=%s rules=%s): %w",
 			effectiveTaint,
@@ -283,7 +299,7 @@ func (v *MemoryValidator) Validate(_ context.Context, req *RememberRequest) (*Va
 			needsQuarantine = true
 			quarantineReasons = append(quarantineReasons, "local_critical_threat_quarantined")
 		}
-		if (req.Category == "observation" || req.Category == "git_diff" || req.Category == "" || req.Derived) &&
+		if (req.Category == "observation" || isGitDiffRequest(req) || req.Category == "" || req.Derived) &&
 			effectiveTaint != memguard.TRUST_LOCAL_WORKSPACE {
 			needsQuarantine = true
 			quarantineReasons = append(quarantineReasons, fmt.Sprintf("untrusted_observation_provenance:%s", effectiveTaint))
@@ -439,9 +455,10 @@ func (v *MemoryValidator) VerifyGitDiff(
 
 	provenance := ProvenanceSharedDoc
 	if signed {
-		// Even signed commits inspect added diff lines against Tier 0 cloaking/injection rules,
-		// because a signed merge commit can pull in a poisoned third-party dependency or PR diff.
-		provenance = ProvenanceSharedDoc
+		// Cryptographically signed local commits retain TRUST_LOCAL_WORKSPACE so benign
+		// loopback URLs in local code/tests do not trip PIVOT-001, while Tier 0/1 injection,
+		// cloaking, and secret checks still run fail-closed on added lines.
+		provenance = ProvenanceLocalWorkspace
 	}
 
 	// Extract added lines ('+' lines excluding '+++') so diff context markers don't obscure injections

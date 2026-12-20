@@ -68,7 +68,7 @@ if command -v coppermind >/dev/null 2>&1; then
             --repo "$REPO_ROOT" \
             --ref "ORIG_HEAD..HEAD" \
             --session "$REPO_NAME" \
-            --provenance "TAINT_SHARED_DOC" || true
+            --provenance "TRUST_LOCAL_WORKSPACE" || true
     fi
 fi
 # <<< coppermind episodic diff integrity hook <<<

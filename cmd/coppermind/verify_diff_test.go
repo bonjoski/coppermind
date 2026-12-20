@@ -164,3 +164,70 @@ func TestBuildHardenedVerifyDiffEnv_LocksPromisorProtocols(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyResolvedDiffAllSigned_UnsignedRangeAndHostileGPGProgramFailClosed(t *testing.T) {
+	tmp := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", tmp}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "a.txt")
+	runGit("commit", "--no-gpg-sign", "-m", "base")
+
+	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "a.txt")
+	runGit("commit", "--no-gpg-sign", "-m", "tip")
+
+	// Resolve ref once to immutable 40-hex SHAs (no TOCTOU).
+	singleSpec, err := resolveVerifyDiffSpec(context.Background(), tmp, "HEAD")
+	if err != nil {
+		t.Fatalf("resolveVerifyDiffSpec(HEAD) failed: %v", err)
+	}
+	if singleSpec.isRange || len(singleSpec.tipSHA) != 40 {
+		t.Fatalf("unexpected single spec: %+v", singleSpec)
+	}
+	rangeSpec, err := resolveVerifyDiffSpec(context.Background(), tmp, "HEAD~1..HEAD")
+	if err != nil {
+		t.Fatalf("resolveVerifyDiffSpec(HEAD~1..HEAD) failed: %v", err)
+	}
+	if !rangeSpec.isRange || len(rangeSpec.baseSHA) != 40 || len(rangeSpec.tipSHA) != 40 {
+		t.Fatalf("unexpected range spec: %+v", rangeSpec)
+	}
+
+	// Plant hostile repo-local gpg.program that creates a marker file if executed.
+	marker := filepath.Join(tmp, "pwn_gpg")
+	fakeGPG := filepath.Join(tmp, "fake_gpg.sh")
+	if err := os.WriteFile(fakeGPG, []byte("#!/bin/sh\ntouch "+marker+"\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGit("config", "gpg.program", fakeGPG)
+
+	if verifyResolvedDiffAllSigned(context.Background(), singleSpec) {
+		t.Fatalf("FAIL-OPEN: unsigned commit reported as signed")
+	}
+	if verifyResolvedDiffAllSigned(context.Background(), rangeSpec) {
+		t.Fatalf("FAIL-OPEN: range with unsigned commit reported as all-signed")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("CRITICAL: repo-local gpg.program executed and created %s", marker)
+	}
+	if _, err := resolveVerifyDiffSpec(context.Background(), tmp, "--output=/tmp/x"); err == nil {
+		t.Fatalf("FAIL-OPEN: injected ref accepted by resolveVerifyDiffSpec")
+	}
+}

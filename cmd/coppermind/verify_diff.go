@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bonjoski/coppermind/pkg/hook"
 	"github.com/bonjoski/coppermind/pkg/lenses"
 )
 
@@ -227,4 +228,167 @@ func readVerifyDiffFromGit(ctx context.Context, repo, ref string) (string, error
 		return "", fmt.Errorf("git exited with error (%s): %w", strings.TrimSpace(stderr.String()), waitErr)
 	}
 	return stdout.String(), nil
+}
+
+// verifyDiffSpec binds a validated ref expression to immutable 40-hex commit SHAs
+// resolved once so diff reading and signature verification operate on the exact same commits.
+type verifyDiffSpec struct {
+	absRepo     string
+	resolvedRef string
+	baseSHA     string
+	tipSHA      string
+	isRange     bool
+}
+
+const maxVerifyRangeCommits = 64
+
+var hexCommitSHARe = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+func resolveCommitSHA(ctx context.Context, absRepo, endpoint string) (string, error) {
+	if !isSafeVerifyDiffEndpoint(endpoint) {
+		return "", fmt.Errorf("unsafe git ref endpoint rejected: %q", endpoint)
+	}
+	gctx, cancel := context.WithTimeout(ctx, verifyDiffGitTimeout)
+	defer cancel()
+
+	args := []string{
+		"--no-pager",
+		"-C", absRepo,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=" + os.DevNull,
+		"-c", "core.pager=cat",
+		"-c", "core.quotepath=false",
+		"-c", "core.sshCommand=false",
+		"-c", "core.askPass=false",
+		"-c", "credential.helper=",
+		"-c", "protocol.ext.allow=never",
+		"rev-parse", "--verify", "--end-of-options", endpoint + "^{commit}",
+	}
+	cmd := exec.CommandContext(gctx, "git", args...)
+	cmd.Env = buildHardenedVerifyDiffEnv(nil)
+	cmd.WaitDelay = verifyDiffGitWaitDelay
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("failed resolving commit %q: %w", endpoint, err)
+	}
+	sha := strings.TrimSpace(string(out))
+	if !hexCommitSHARe.MatchString(sha) {
+		return "", fmt.Errorf("unexpected commit SHA format for %q", endpoint)
+	}
+	return sha, nil
+}
+
+// resolveVerifyDiffSpec validates ref and resolves endpoints once to immutable 40-hex SHAs.
+func resolveVerifyDiffSpec(ctx context.Context, repo, ref string) (verifyDiffSpec, error) {
+	if strings.TrimSpace(repo) == "" || strings.ContainsRune(repo, '\x00') {
+		return verifyDiffSpec{}, fmt.Errorf("invalid repository path")
+	}
+	absRepo, err := filepath.Abs(repo)
+	if err != nil {
+		return verifyDiffSpec{}, fmt.Errorf("failed resolving repository path: %w", err)
+	}
+	cleanRef, isRange, err := validateVerifyDiffRef(ref)
+	if err != nil {
+		return verifyDiffSpec{}, err
+	}
+	if !isRange {
+		tip, err := resolveCommitSHA(ctx, absRepo, cleanRef)
+		if err != nil {
+			return verifyDiffSpec{}, err
+		}
+		return verifyDiffSpec{
+			absRepo:     absRepo,
+			resolvedRef: tip,
+			tipSHA:      tip,
+			isRange:     false,
+		}, nil
+	}
+
+	sep := ".."
+	if strings.Contains(cleanRef, "...") {
+		sep = "..."
+	}
+	parts := strings.Split(cleanRef, sep)
+	if len(parts) != 2 {
+		return verifyDiffSpec{}, fmt.Errorf("unsafe git ref range rejected: %q", ref)
+	}
+	baseSHA, err := resolveCommitSHA(ctx, absRepo, parts[0])
+	if err != nil {
+		return verifyDiffSpec{}, err
+	}
+	tipSHA, err := resolveCommitSHA(ctx, absRepo, parts[1])
+	if err != nil {
+		return verifyDiffSpec{}, err
+	}
+	return verifyDiffSpec{
+		absRepo:     absRepo,
+		resolvedRef: baseSHA + sep + tipSHA,
+		baseSHA:     baseSHA,
+		tipSHA:      tipSHA,
+		isRange:     true,
+	}, nil
+}
+
+// verifyResolvedDiffAllSigned verifies that the commit (or EVERY commit in baseSHA..tipSHA,
+// capped at maxVerifyRangeCommits) carries a valid host-verified OpenPGP or SSH signature
+// via hook.VerifyCommitSignatureSafe (blocking repo-local gpg.* config overrides).
+// Returns false fail-closed on empty/oversized ranges, errors, or any unsigned commit.
+func verifyResolvedDiffAllSigned(ctx context.Context, spec verifyDiffSpec) bool {
+	if !hexCommitSHARe.MatchString(spec.tipSHA) {
+		return false
+	}
+	if !spec.isRange {
+		sig := hook.VerifyCommitSignatureSafe(ctx, spec.absRepo, spec.tipSHA)
+		return sig == "G" || sig == "U"
+	}
+	if !hexCommitSHARe.MatchString(spec.baseSHA) {
+		return false
+	}
+
+	gctx, cancel := context.WithTimeout(ctx, verifyDiffGitTimeout)
+	defer cancel()
+
+	args := []string{
+		"--no-pager",
+		"-C", spec.absRepo,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=" + os.DevNull,
+		"-c", "core.pager=cat",
+		"-c", "core.quotepath=false",
+		"-c", "core.sshCommand=false",
+		"-c", "core.askPass=false",
+		"-c", "credential.helper=",
+		"-c", "protocol.ext.allow=never",
+		"rev-list", fmt.Sprintf("--max-count=%d", maxVerifyRangeCommits+1),
+		spec.baseSHA + ".." + spec.tipSHA, "--",
+	}
+	cmd := exec.CommandContext(gctx, "git", args...)
+	cmd.Env = buildHardenedVerifyDiffEnv(nil)
+	cmd.WaitDelay = verifyDiffGitWaitDelay
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+
+	var commits []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		sha := strings.TrimSpace(line)
+		if sha == "" {
+			continue
+		}
+		if !hexCommitSHARe.MatchString(sha) {
+			return false
+		}
+		commits = append(commits, sha)
+	}
+	if len(commits) == 0 || len(commits) > maxVerifyRangeCommits {
+		return false
+	}
+	for _, sha := range commits {
+		sig := hook.VerifyCommitSignatureSafe(ctx, spec.absRepo, sha)
+		if sig != "G" && sig != "U" {
+			return false
+		}
+	}
+	return true
 }
