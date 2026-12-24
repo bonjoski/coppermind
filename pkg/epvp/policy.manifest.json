@@ -4,7 +4,7 @@
   "epvp_version": "1.0",
   "tool": "coppermind",
   "display_name": "Coppermind Local-First AI Memory System",
-  "version": "0.14.3",
+  "version": "0.14.4",
   "description": "Local-first AI memory engine with cognitive firewall quarantine, hierarchical scope isolation, and ML-DSA-87 signed capsules.",
   "category": "prompt_and_memory_firewall",
   "documentation_url": "https://github.com/bonjoski/coppermind/blob/main/README.md",

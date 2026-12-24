@@ -14,7 +14,6 @@ import (
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/lenses"
 	"github.com/bonjoski/coppermind/pkg/scope"
-	"github.com/bonjoski/coppermind/pkg/security"
 	"github.com/bonjoski/coppermind/pkg/storage"
 )
 
@@ -175,8 +174,10 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 	}
 
 	// 1. Embedded memguard episodic diff integrity gate (v0.6.0 RFC-2026-11-24-54 invariant)
+	sanitizedDiff := ""
 	if diffPatch != "" {
-		if _, valErr := mgr.Validator().VerifyGitDiff(ctx, repoName, diffPatch, commitAuthor, isSigned, repoName, commitSHA); valErr != nil {
+		verdict, valErr := mgr.Validator().VerifyGitDiff(ctx, repoName, diffPatch, commitAuthor, isSigned, repoName, commitSHA)
+		if valErr != nil {
 			return &IngestCommitResult{
 				CommitSHA:      commitSHA,
 				RepoName:       repoName,
@@ -185,13 +186,10 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 				DiffQuarantine: true,
 			}, valErr
 		}
-	}
-
-	// Sanitize bounded diff excerpt before persistence/pre-filtering
-	sanitizedDiff := ""
-	if diffPatch != "" {
-		if secRes, sErr := security.SanitizeMemory(diffPatch); sErr == nil {
-			sanitizedDiff = secRes.SanitizedText
+		// Persist the validated, fixture-summarized diff content so signed security test fixtures
+		// do not re-trigger quarantine inside mgr.Remember().
+		if verdict != nil {
+			sanitizedDiff = verdict.CleanedContent
 		}
 	}
 

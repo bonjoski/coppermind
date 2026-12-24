@@ -106,6 +106,17 @@ type SanitizationResult struct {
 	RejectedReason string
 }
 
+// CheckPrivateKeyBlock rejects any private key block (case-insensitive, NFKC- and
+// zero-width/Plane-14-tag-normalized) regardless of total payload length.
+func CheckPrivateKeyBlock(input string) error {
+	cleaned := stripZeroWidthRunes(norm.NFKC.String(input))
+	upper := strings.ToUpper(cleaned)
+	if strings.Contains(upper, "-----BEGIN") && strings.Contains(upper, "PRIVATE KEY") {
+		return fmt.Errorf("%w: private key block detected", ErrSecretRejected)
+	}
+	return nil
+}
+
 // SanitizeMemory evaluates input text for secrets, stripping or rejecting credentials.
 func SanitizeMemory(input string) (*SanitizationResult, error) {
 	// Step 0: De-obfuscate zero-width runes and decompose Unicode (NFKC) FIRST.
@@ -122,10 +133,8 @@ func SanitizeMemory(input string) (*SanitizationResult, error) {
 	}
 
 	// 1. Check for standalone private key blocks (all variants including PGP/OpenSSH) (ADV-03)
-	if strings.Contains(cleanedInput, "-----BEGIN") && strings.Contains(cleanedInput, "PRIVATE KEY") {
-		if len(trimmed) < 8192 {
-			return nil, fmt.Errorf("%w: private key block detected", ErrSecretRejected)
-		}
+	if err := CheckPrivateKeyBlock(cleanedInput); err != nil {
+		return nil, err
 	}
 
 	// 2. Check for standalone high-entropy token (exempting benign code symbols/file:symbol refs)

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/bonjoski/coppermind/pkg/authz"
@@ -432,6 +433,56 @@ func (v *MemoryValidator) ValidateScratchpadWrite(
 	}, nil
 }
 
+var (
+	signedVectorFixtureRe = regexp.MustCompile(`^(?:.*/)?spec/vectors/[^/]+\.json$`)
+	signedKotlinTestRe    = regexp.MustCompile(`^(?:.*/)?src/(?:android)?[Tt]est/.*Test\.kt$`)
+	signedSwiftTestRe     = regexp.MustCompile(`^(?:.*/)?Tests/.*Tests\.swift$`)
+)
+
+func parseDiffGitDestPath(line string) string {
+	const prefix = "diff --git "
+	if !strings.HasPrefix(line, prefix) {
+		return ""
+	}
+	rest := strings.TrimPrefix(line, prefix)
+	if !strings.HasPrefix(rest, "a/") {
+		return ""
+	}
+	if strings.Count(rest, " b/") != 1 {
+		return ""
+	}
+	idx := strings.Index(rest, " b/")
+	if idx <= 2 {
+		return ""
+	}
+	return rest[idx+3:]
+}
+
+func isSignedSecurityTestFixturePath(p string) bool {
+	if p == "" || len(p) > 512 || strings.HasPrefix(p, "/") {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		isSafe := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '/' || c == '-'
+		if !isSafe {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return signedVectorFixtureRe.MatchString(p) ||
+		strings.HasSuffix(p, "_test.go") ||
+		signedKotlinTestRe.MatchString(p) ||
+		signedSwiftTestRe.MatchString(p)
+}
+
 // VerifyGitDiff inspects an incoming git diff (e.g., from post-commit, post-merge, or a third-party PR)
 // using the built-in memguard engine to catch poisoned comments, invisible Unicode tag smuggling,
 // Base64/Hex encoded prompt injections, XML tool reflection, and imperative drift before the diff
@@ -448,8 +499,8 @@ func (v *MemoryValidator) VerifyGitDiff(
 		return &ValidationVerdict{
 			CleanedContent:  "",
 			GuardDecision:   string(memguard.DecisionAllowed),
-			EffectiveTaint:    string(memguard.TRUST_LOCAL_WORKSPACE),
-			IntegrityDigest:   ComputeIntegrityDigest(string(memguard.TRUST_LOCAL_WORKSPACE), ""),
+			EffectiveTaint:  string(memguard.TRUST_LOCAL_WORKSPACE),
+			IntegrityDigest: ComputeIntegrityDigest(string(memguard.TRUST_LOCAL_WORKSPACE), ""),
 		}, nil
 	}
 
@@ -461,14 +512,90 @@ func (v *MemoryValidator) VerifyGitDiff(
 		provenance = ProvenanceLocalWorkspace
 	}
 
-	// Extract added lines ('+' lines excluding '+++') so diff context markers don't obscure injections
+	// Extract added lines ('+' lines outside file headers) so diff context markers don't obscure
+	// injections or drop real added lines starting with '++' (encoded as '+++...').
+	// Track currentFile strictly from unprefixed 'diff --' headers and confirm '+++ b/<path>'
+	// before enabling signed fixture summarization, so '+' lines or 'diff --cc' headers can never
+	// spoof or stick a test-fixture exemption. Signed security test fixtures are still bounded by
+	// memguard.MaxContentLength and checked by security.CheckPrivateKeyBlock (all lengths, case-
+	// insensitive, NFKC/zero-width/Plane-14-tag normalized).
 	var addedLines strings.Builder
-	for _, line := range strings.Split(diffContent, "\n") {
-		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
-			addedLines.WriteString(strings.TrimPrefix(line, "+"))
-			addedLines.WriteByte('\n')
+	var fixtureLines strings.Builder
+	currentFile := ""
+	pendingFixture := false
+	currentIsSignedFixture := false
+	fixtureSummaryEmitted := false
+	inHunk := false
+	flushFixture := func() error {
+		if fixtureLines.Len() == 0 {
+			return nil
+		}
+		raw := fixtureLines.String()
+		if len(raw) > memguard.MaxContentLength {
+			return fmt.Errorf("memory content rejected by size policy: fixture exceeds %d bytes", memguard.MaxContentLength)
+		}
+		if err := security.CheckPrivateKeyBlock(raw); err != nil {
+			return fmt.Errorf("memory content rejected by secret policy: %w", err)
+		}
+		fixtureLines.Reset()
+		return nil
+	}
+
+	for _, rawLine := range strings.Split(diffContent, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if strings.HasPrefix(line, "diff --") {
+			if err := flushFixture(); err != nil {
+				return nil, err
+			}
+			currentFile = ""
+			pendingFixture = false
+			currentIsSignedFixture = false
+			fixtureSummaryEmitted = false
+			inHunk = false
+			if strings.HasPrefix(line, "diff --git ") {
+				currentFile = parseDiffGitDestPath(line)
+				pendingFixture = signed && isSignedSecurityTestFixturePath(currentFile)
+			}
+			continue
+		}
+		if !inHunk {
+			if strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "@@@ ") {
+				inHunk = true
+				continue
+			}
+			if pendingFixture && line == "+++ b/"+currentFile {
+				currentIsSignedFixture = true
+				pendingFixture = false
+				continue
+			}
+			if strings.HasPrefix(line, "+++ ") {
+				pendingFixture = false
+				currentIsSignedFixture = false
+				continue
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "+") {
+			added := strings.TrimPrefix(line, "+")
+			if currentIsSignedFixture {
+				if !fixtureSummaryEmitted {
+					addedLines.WriteString("[signed test fixture verified: ")
+					addedLines.WriteString(currentFile)
+					addedLines.WriteString("]\n")
+					fixtureSummaryEmitted = true
+				}
+				fixtureLines.WriteString(added)
+				fixtureLines.WriteByte('\n')
+			} else {
+				addedLines.WriteString(added)
+				addedLines.WriteByte('\n')
+			}
 		}
 	}
+	if err := flushFixture(); err != nil {
+		return nil, err
+	}
+
 	inspectPayload := addedLines.String()
 	if strings.TrimSpace(inspectPayload) == "" {
 		inspectPayload = diffContent
