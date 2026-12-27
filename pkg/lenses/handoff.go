@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/security"
@@ -36,7 +37,7 @@ const (
 	SkipReasonDerivedCandidate = "derived_candidate"
 
 	// HostFindingsOutputSchema documents the strict JSON schema expected by coppermind_lens_submit.
-	HostFindingsOutputSchema = `{"findings":[{"severity":"info|low|medium|high|critical","category":"differential_auth|unintended_side_effect|sink_injection|boundary_leak|layer_inversion|circular_dependency|adr_violation|concurrency_race|cross_os_bug|hygiene|synthesis|exploit|counterargument","entry_point":"string","sibling_inconsistency":"string","summary":"string","evidence":"string","poc":"executable reproduction command, test invocation, or file:line trigger trace"}],"checked_surfaces":["file:function or security/concurrency invariant verified"]}`
+	HostFindingsOutputSchema = `{"findings":[{"severity":"info|low|medium|high|critical","category":"differential_auth|unintended_side_effect|sink_injection|boundary_leak|layer_inversion|circular_dependency|adr_violation|concurrency_race|cross_os_bug|hygiene|synthesis|exploit|counterargument","entry_point":"string","sibling_inconsistency":"string","summary":"string","evidence":"string","poc":"executable reproduction command, test invocation, or file:line trigger trace","recommended_test":{"target_file":"string","test_name":"string","kind":"unit|table_negative|fuzz|race|integration","adversarial_input":"string","negative_assertion":"string"}}],"checked_surfaces":["file:function or security/concurrency invariant verified"]}`
 
 	evalTokenVersion = "cmlens1"
 	evalReplayShards = 16
@@ -99,9 +100,10 @@ type EvalTokenClaims struct {
 	DiffBytes      int       `json:"diff_bytes,omitempty"`
 	IsPartialDiff  bool      `json:"partial,omitempty"`
 	TruncatedCount int       `json:"trunc_cnt,omitempty"`
-	AuditedFiles   []string  `json:"files,omitempty"`
-	VerifyFixIDs   []string  `json:"vfix_ids,omitempty"`
-	RoundNumber    int       `json:"rnd,omitempty"`
+	AuditedFiles     []string  `json:"files,omitempty"`
+	VerifyFixIDs     []string  `json:"vfix_ids,omitempty"`
+	RequireTestProof bool      `json:"req_test_proof,omitempty"`
+	RoundNumber      int       `json:"rnd,omitempty"`
 	IssuedAt       time.Time `json:"iat"`
 	ExpiresAt      time.Time `json:"exp"`
 }
@@ -148,6 +150,8 @@ type HostEvalSubmissionResult struct {
 	PerLensCounts        map[string]SeverityCounts `json:"per_lens_counts,omitempty"`
 	TrailerLine          string                    `json:"trailer_line,omitempty"`
 	ResolvedPriorCount   int64                     `json:"resolved_prior_count,omitempty"`
+	TestProofStatus      string                    `json:"test_proof_status,omitempty"`
+	TestProofs           []RegressionTestProof     `json:"test_proofs,omitempty"`
 	Warnings             []string                  `json:"warnings,omitempty"`
 	Observations         []*brain.MemoryNode       `json:"observations,omitempty"`
 	ReceiptID            string                    `json:"receipt_id,omitempty"`
@@ -200,6 +204,61 @@ type DefaultHostEvaluator struct {
 	nowFn         func() time.Time
 	replayShards  [evalReplayShards]evalReplayShard
 	snapshotCache *WorkingDiffSnapshotCache
+	testDiffsMu   sync.Mutex
+	testDiffs     map[string]cachedTestDiff
+	testDiffOrder []string
+}
+
+// RecordTestDiff retains a bounded test-file-only diff slice keyed by eval tokenID for Round-2 proof verification.
+func (e *DefaultHostEvaluator) RecordTestDiff(tokenID, testDiff string, now time.Time) {
+	if e == nil || strings.TrimSpace(tokenID) == "" || strings.TrimSpace(testDiff) == "" {
+		return
+	}
+	if len(testDiff) > MaxCachedTestDiffBytes {
+		cut := MaxCachedTestDiffBytes
+		for cut > 0 && !utf8.RuneStart(testDiff[cut]) {
+			cut--
+		}
+		testDiff = testDiff[:cut]
+	}
+	e.testDiffsMu.Lock()
+	defer e.testDiffsMu.Unlock()
+	if e.testDiffs == nil {
+		e.testDiffs = make(map[string]cachedTestDiff, MaxSnapshotCacheEntries)
+	}
+	// Prune expired entries and remove any prior entry for tokenID to avoid duplicates.
+	kept := e.testDiffOrder[:0]
+	for _, id := range e.testDiffOrder {
+		entry, ok := e.testDiffs[id]
+		if !ok || id == tokenID || now.Sub(entry.createdAt) > DefaultDeltaLineageTTL {
+			delete(e.testDiffs, id)
+			continue
+		}
+		kept = append(kept, id)
+	}
+	e.testDiffOrder = kept
+	// Evict oldest while at capacity.
+	for len(e.testDiffOrder) >= MaxSnapshotCacheEntries {
+		oldest := e.testDiffOrder[0]
+		e.testDiffOrder = e.testDiffOrder[1:]
+		delete(e.testDiffs, oldest)
+	}
+	e.testDiffs[tokenID] = cachedTestDiff{diff: testDiff, createdAt: now}
+	e.testDiffOrder = append(e.testDiffOrder, tokenID)
+}
+
+func (e *DefaultHostEvaluator) consumeTestDiff(tokenID string) string {
+	if e == nil || strings.TrimSpace(tokenID) == "" {
+		return ""
+	}
+	e.testDiffsMu.Lock()
+	defer e.testDiffsMu.Unlock()
+	entry, ok := e.testDiffs[tokenID]
+	if !ok {
+		return ""
+	}
+	delete(e.testDiffs, tokenID)
+	return entry.diff
 }
 
 var _ HostEvaluator = (*DefaultHostEvaluator)(nil)
@@ -344,7 +403,13 @@ func (e *DefaultHostEvaluator) PrepareWithOptions(ctx context.Context, mgr *brai
 			roundNum = delta.RoundNumber
 		}
 	}
-	sysPrompt, userPrompt := BuildEvaluationPromptWithRound(lens, sanitizedCandidate, contextMemories, siblings, verifyFixes, roundNum)
+	testCovCtx := ""
+	if sanitizedCandidate.Metadata != nil && strings.TrimSpace(sanitizedCandidate.Metadata["input_kind"]) == "git_diff" {
+		rp := strings.TrimSpace(sanitizedCandidate.Metadata["repo_path"])
+		cfList := extractCandidateFileList(sanitizedCandidate.Metadata, "changed_files_json", "changed_files")
+		testCovCtx = BuildTestCoverageContext(rp, cfList, sanitizedCandidate.Content)
+	}
+	sysPrompt, userPrompt := BuildEvaluationPromptWithContext(lens, sanitizedCandidate, contextMemories, siblings, verifyFixes, roundNum, testCovCtx)
 
 	// 5. Compute SHA-512 digest of candidate content and mint signed eval_token.
 	digest := sha512.Sum512([]byte(sanitizedCandidate.Content))
@@ -378,30 +443,36 @@ func (e *DefaultHostEvaluator) PrepareWithOptions(ctx context.Context, mgr *brai
 		}
 	}
 
+	requireTestProof := sanitizedCandidate.Metadata != nil && strings.EqualFold(strings.TrimSpace(sanitizedCandidate.Metadata["require_test_proof"]), "true")
 	claims := EvalTokenClaims{
-		TokenID:        tokenID,
-		Project:        projectName,
-		Scope:          strings.TrimSpace(candidate.Scope),
-		RepoRootSHA256: repoRootSHA,
-		SessionID:      strings.TrimSpace(candidate.SessionID),
-		LensName:       normLensName,
-		TargetID:       strings.TrimSpace(candidate.ID),
-		TargetSHA256:   targetSHA,
-		BaseDiffSHA256: baseDiffSHA,
-		InputKind:      inputKind,
-		DiffMode:       diffMode,
-		DiffBytes:      len(sanitizedCandidate.Content),
-		IsPartialDiff:  isPartial,
-		TruncatedCount: len(truncatedFiles),
-		AuditedFiles:   auditedFiles,
-		VerifyFixIDs:   verifyFixIDs,
-		RoundNumber:    roundNum,
-		IssuedAt:       now,
-		ExpiresAt:      expiresAt,
+		TokenID:          tokenID,
+		Project:          projectName,
+		Scope:            strings.TrimSpace(candidate.Scope),
+		RepoRootSHA256:   repoRootSHA,
+		SessionID:        strings.TrimSpace(candidate.SessionID),
+		LensName:         normLensName,
+		TargetID:         strings.TrimSpace(candidate.ID),
+		TargetSHA256:     targetSHA,
+		BaseDiffSHA256:   baseDiffSHA,
+		InputKind:        inputKind,
+		DiffMode:         diffMode,
+		DiffBytes:        len(sanitizedCandidate.Content),
+		IsPartialDiff:    isPartial,
+		TruncatedCount:   len(truncatedFiles),
+		AuditedFiles:     auditedFiles,
+		VerifyFixIDs:     verifyFixIDs,
+		RequireTestProof: requireTestProof,
+		RoundNumber:      roundNum,
+		IssuedAt:         now,
+		ExpiresAt:        expiresAt,
 	}
 	token, err := e.signToken(claims)
 	if err != nil {
 		return nil, err
+	}
+
+	if inputKind == "git_diff" {
+		e.RecordTestDiff(tokenID, ExtractTestFileDiff(sanitizedCandidate.Content, MaxCachedTestDiffBytes), now)
 	}
 
 	if sanitizedCandidate.Metadata != nil && diffMode == "working" {
@@ -566,7 +637,12 @@ func (e *DefaultHostEvaluator) SubmitWithOptions(ctx context.Context, mgr *brain
 
 	if len(modelResp.Findings) == 0 {
 		result.TrailerLine = formatLensTrailer(activeLenses, perLensCounts, claims.Scope)
-		if resolved, rErr := tryAutoResolveWorkingObservations(ctx, mgr, claims, obsSessionID, result, opts); rErr != nil {
+		cachedDiff := e.consumeTestDiff(claims.TokenID)
+		resolved, rErr := tryAutoResolveWorkingObservationsWithDiff(ctx, mgr, claims, obsSessionID, result, opts, cachedDiff)
+		if rErr != nil {
+			if errors.Is(rErr, ErrTestProofRequired) {
+				return result, rErr
+			}
 			result.Warnings = append(result.Warnings, fmt.Sprintf("auto_resolve_prior_failed: %v", rErr))
 		} else {
 			result.ResolvedPriorCount = resolved
@@ -643,7 +719,12 @@ func (e *DefaultHostEvaluator) SubmitWithOptions(ctx context.Context, mgr *brain
 
 	result.PerLensCounts = perLensCounts
 	result.TrailerLine = formatLensTrailer(activeLenses, perLensCounts, claims.Scope)
-	if resolved, rErr := tryAutoResolveWorkingObservations(ctx, mgr, claims, obsSessionID, result, opts); rErr != nil {
+	cachedDiff := e.consumeTestDiff(claims.TokenID)
+	resolved, rErr := tryAutoResolveWorkingObservationsWithDiff(ctx, mgr, claims, obsSessionID, result, opts, cachedDiff)
+	if rErr != nil {
+		if errors.Is(rErr, ErrTestProofRequired) {
+			return result, rErr
+		}
 		result.Warnings = append(result.Warnings, fmt.Sprintf("auto_resolve_prior_failed: %v", rErr))
 	} else {
 		result.ResolvedPriorCount = resolved
@@ -973,6 +1054,14 @@ func buildObservationMetadata(claims *EvalTokenClaims, findingLens string, findi
 	}
 	if finding.UnverifiedPoC {
 		meta["unverified_poc"] = "true"
+	}
+	if finding.RecommendedTest != nil {
+		if rawRT, err := json.Marshal(finding.RecommendedTest); err == nil {
+			meta["recommended_test_json"] = string(rawRT)
+		}
+		if finding.RecommendedTest.TargetFile != "" {
+			meta["recommended_test_target"] = finding.RecommendedTest.TargetFile
+		}
 	}
 	return meta
 }

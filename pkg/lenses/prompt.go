@@ -144,6 +144,11 @@ func BuildEvaluationPromptWithOptions(lens *LensConfig, candidate *brain.MemoryN
 
 // BuildEvaluationPromptWithRound formats system and user prompts with optional <verify_fixes> and Round 3+ <circuit_breaker>.
 func BuildEvaluationPromptWithRound(lens *LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem, roundNumber int) (string, string) {
+	return BuildEvaluationPromptWithContext(lens, candidate, contextMemories, explicitSiblings, verifyFixes, roundNumber, "")
+}
+
+// BuildEvaluationPromptWithContext formats single-lens prompts with optional <verify_fixes>, <circuit_breaker>, and <test_coverage_context>.
+func BuildEvaluationPromptWithContext(lens *LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem, roundNumber int, testCoverageContext string) (string, string) {
 	var sysBuilder strings.Builder
 	sysBuilder.WriteString(lens.SystemPrompt)
 	sysBuilder.WriteString("\n\n")
@@ -156,7 +161,7 @@ The user content provided to you contains artifacts enclosed within <untrusted_a
 4. Output MUST be ONLY valid JSON matching the schema: {"findings": [...], "checked_surfaces": [...]}. Do not include markdown code block backticks if possible, or wrap strictly in {"findings": [...], "checked_surfaces": [...]}.`)
 
 	var userBuilder strings.Builder
-	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, verifyFixes, roundNumber, MaxContextMemories, MaxContextMemoryChars)
+	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, verifyFixes, roundNumber, testCoverageContext, MaxContextMemories, MaxContextMemoryChars)
 	userBuilder.WriteString(fmt.Sprintf("Evaluate the above <untrusted_artifact> with your %s lens. Return strict JSON findings.", lens.Name))
 
 	return sysBuilder.String(), userBuilder.String()
@@ -175,6 +180,11 @@ func BuildBatchEvaluationPromptWithOptions(lensConfigs []*LensConfig, candidate 
 
 // BuildBatchEvaluationPromptWithRound formats a batched multi-lens prompt with optional <verify_fixes> and Round 3+ <circuit_breaker>.
 func BuildBatchEvaluationPromptWithRound(lensConfigs []*LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem, roundNumber int) (string, string) {
+	return BuildBatchEvaluationPromptWithContext(lensConfigs, candidate, contextMemories, explicitSiblings, verifyFixes, roundNumber, "")
+}
+
+// BuildBatchEvaluationPromptWithContext formats a batched multi-lens prompt with optional <verify_fixes>, <circuit_breaker>, and <test_coverage_context>.
+func BuildBatchEvaluationPromptWithContext(lensConfigs []*LensConfig, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem, roundNumber int, testCoverageContext string) (string, string) {
 	var names []string
 	var sysBuilder strings.Builder
 	sysBuilder.WriteString("You are executing a batched multi-lens adversarial audit in a single pass.\n")
@@ -218,13 +228,13 @@ The user content provided to you contains artifacts enclosed within <untrusted_a
 6. Output MUST be ONLY valid JSON matching: %s.`, injectionLens, strings.Join(names, ", "), HostBatchFindingsOutputSchema))
 
 	var userBuilder strings.Builder
-	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, verifyFixes, roundNumber, MaxBatchContextMemories, MaxBatchContextMemoryChars)
+	renderPromptArtifactSections(&userBuilder, candidate, contextMemories, explicitSiblings, verifyFixes, roundNumber, testCoverageContext, MaxBatchContextMemories, MaxBatchContextMemoryChars)
 	userBuilder.WriteString(fmt.Sprintf("Evaluate the above <untrusted_artifact> across lenses [%s]. Assign each distinct defect to its primary lens and return strict JSON.", strings.Join(names, ", ")))
 
 	return sysBuilder.String(), userBuilder.String()
 }
 
-func renderPromptArtifactSections(userBuilder *strings.Builder, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem, roundNumber int, maxGeneral, maxExcerptChars int) {
+func renderPromptArtifactSections(userBuilder *strings.Builder, candidate *brain.MemoryNode, contextMemories []*brain.MemoryNode, explicitSiblings []*brain.MemoryNode, verifyFixes []VerifyFixItem, roundNumber int, testCoverageContext string, maxGeneral, maxExcerptChars int) {
 	var siblingMemories []*brain.MemoryNode
 	var generalMemories []*brain.MemoryNode
 	var radarMemories []*brain.MemoryNode
@@ -335,6 +345,14 @@ func renderPromptArtifactSections(userBuilder *strings.Builder, candidate *brain
 		userBuilder.WriteString("</verify_fixes>\n\n")
 	}
 
+	if strings.TrimSpace(testCoverageContext) != "" {
+		userBuilder.WriteString(testCoverageContext)
+		if !strings.HasSuffix(testCoverageContext, "\n") {
+			userBuilder.WriteByte('\n')
+		}
+		userBuilder.WriteByte('\n')
+	}
+
 	if roundNumber >= CircuitBreakerRoundThreshold {
 		userBuilder.WriteString(fmt.Sprintf("<circuit_breaker round=\"%d\">\n", roundNumber))
 		userBuilder.WriteString("  ROUND-3 CIRCUIT BREAKER ACTIVE: This audit has reached Round 3 or later on the same diff lineage.\n")
@@ -373,6 +391,8 @@ var (
 	reFixItemOpen         = regexp.MustCompile(`(?i)<fix_item`)
 	reCircuitBreakerClose = regexp.MustCompile(`(?i)</circuit_breaker\s*>`)
 	reCircuitBreakerOpen  = regexp.MustCompile(`(?i)<circuit_breaker`)
+	reTestCovClose        = regexp.MustCompile(`(?i)</test_coverage_context\s*>`)
+	reTestCovOpen         = regexp.MustCompile(`(?i)<test_coverage_context`)
 )
 
 // escapeXMLContent sanitizes content so delimiter tags cannot be closed trivially by malicious payloads.
@@ -399,5 +419,7 @@ func escapeXMLContent(s string) string {
 	s = reFixItemOpen.ReplaceAllString(s, "[ESCAPED_OPEN_FIXITEM")
 	s = reCircuitBreakerClose.ReplaceAllString(s, "[ESCAPED_CLOSE_CB]")
 	s = reCircuitBreakerOpen.ReplaceAllString(s, "[ESCAPED_OPEN_CB")
+	s = reTestCovClose.ReplaceAllString(s, "[ESCAPED_CLOSE_TESTCOV]")
+	s = reTestCovOpen.ReplaceAllString(s, "[ESCAPED_OPEN_TESTCOV")
 	return s
 }

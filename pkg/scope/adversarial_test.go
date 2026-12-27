@@ -225,4 +225,24 @@ paths:
 	if sc, err := Resolve("platform/explicit", subDir, repoRoot); err != nil || sc != "platform/explicit" {
 		t.Fatalf("expected explicit override platform/explicit, got %q %v", sc, err)
 	}
+
+	// 8. Opt-in require_test_proof defaults to false and parses cleanly when true
+	cfgDefault, err := LoadConfigFromDir(repoRoot, repoRoot)
+	if err != nil || cfgDefault == nil || cfgDefault.RequireTestProof {
+		t.Fatalf("expected default require_test_proof=false, got cfg=%+v err=%v", cfgDefault, err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, ConfigFileName), []byte("scope: platform\nrequire_test_proof: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfgStrict, err := LoadConfigFromDir(repoRoot, repoRoot)
+	if err != nil || cfgStrict == nil || !cfgStrict.RequireTestProof {
+		t.Fatalf("expected require_test_proof=true, got cfg=%+v err=%v", cfgStrict, err)
+	}
+	// Non-boolean value must fail closed
+	if err := os.WriteFile(filepath.Join(repoRoot, ConfigFileName), []byte("scope: platform\nrequire_test_proof: \"yes\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFromDir(repoRoot, repoRoot); err == nil {
+		t.Fatal("expected non-boolean require_test_proof to fail closed")
+	}
 }

@@ -2,6 +2,7 @@ package lenses
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,12 @@ type SubmitOptions struct {
 	// ResolvedObservationIDs lists explicit prior-round observation IDs verified fixed in a
 	// partial/delta round. Fail-closed: only IDs also bound inside HMAC claims.VerifyFixIDs are honored.
 	ResolvedObservationIDs []string
+	// RegressionTests maps observation IDs to repo-relative "test_file:TestFunc" proofs verified against the diff.
+	RegressionTests map[string]string
+	// RegressionWaivers maps observation IDs to explicit >=16-char waiver reasons for non-code/doc/config fixes.
+	RegressionWaivers map[string]string
+	// TestDiffOverride optionally overrides the cached test-file diff slice (primarily for unit tests).
+	TestDiffOverride string
 }
 
 func auditStageForDiffMode(inputKind, diffMode string) string {
@@ -73,6 +80,20 @@ func tryAutoResolveWorkingObservations(
 	result *HostEvalSubmissionResult,
 	opts *SubmitOptions,
 ) (int64, error) {
+	return tryAutoResolveWorkingObservationsWithDiff(ctx, mgr, claims, obsSessionID, result, opts, "")
+}
+
+// tryAutoResolveWorkingObservationsWithDiff executes fail-closed auto-resolution of superseded prior-round
+// pre-commit observations and deterministically verifies regression-test proofs for CRIT/HIGH closures.
+func tryAutoResolveWorkingObservationsWithDiff(
+	ctx context.Context,
+	mgr *brain.Manager,
+	claims *EvalTokenClaims,
+	obsSessionID string,
+	result *HostEvalSubmissionResult,
+	opts *SubmitOptions,
+	cachedTestDiff string,
+) (int64, error) {
 	if opts != nil && opts.ResolvePriorRound != nil && !*opts.ResolvePriorRound {
 		return 0, nil
 	}
@@ -110,11 +131,12 @@ func tryAutoResolveWorkingObservations(
 		ExcludeDiffSHA: strings.TrimSpace(claims.TargetSHA256),
 	}
 
-	// 3. On partial/delta diffs, restrict resolution strictly to observations whose entry_point
-	//    maps cleanly to claims.AuditedFiles OR whose ID is in BOTH opts.ResolvedObservationIDs
-	//    AND HMAC-signed claims.VerifyFixIDs (never wiping untouched files' findings).
+	// Inspect candidate prior observations to verify regression-test proofs for CRIT/HIGH closures.
+	var eligibleIDs []string
+	var critHighNodes []*brain.MemoryNode
 	if claims.IsPartialDiff {
-		eligibleIDs, err := selectPartialDiffEligibleIDs(ctx, resolver, filter, claims, opts)
+		var err error
+		eligibleIDs, critHighNodes, err = selectPartialDiffEligibleNodes(ctx, resolver, filter, claims, opts)
 		if err != nil {
 			return 0, err
 		}
@@ -123,24 +145,101 @@ func tryAutoResolveWorkingObservations(
 		if len(eligibleIDs) == 0 {
 			return 0, nil
 		}
+	} else if len(claims.VerifyFixIDs) > 0 || claims.RequireTestProof || (opts != nil && (len(opts.RegressionTests) > 0 || len(opts.RegressionWaivers) > 0)) {
+		nodes, nErr := resolver.ListWorkingObservations(ctx, filter)
+		if nErr != nil {
+			return 0, nErr
+		}
+		for _, n := range nodes {
+			if isCritHighOpenNode(n) {
+				critHighNodes = append(critHighNodes, n)
+			}
+		}
+	}
+
+	if len(critHighNodes) > 0 {
+		testDiff := cachedTestDiff
+		if opts != nil && opts.TestDiffOverride != "" {
+			testDiff = opts.TestDiffOverride
+		}
+		reqs := make([]RegressionTestProof, 0, len(critHighNodes))
+		for _, n := range critHighNodes {
+			var testRef, waiver string
+			if opts != nil {
+				testRef = opts.RegressionTests[n.ID]
+				waiver = opts.RegressionWaivers[n.ID]
+			}
+			reqs = append(reqs, RegressionTestProof{
+				ObservationID: n.ID,
+				TestRef:       testRef,
+				WaiverReason:  waiver,
+			})
+		}
+		verified, _ := VerifyRegressionTestProof(testDiff, reqs)
+		result.TestProofs = verified
+		status, missingIDs := summarizeTestProofs(verified)
+		result.TestProofStatus = status
+		if len(missingIDs) > 0 {
+			if claims.RequireTestProof {
+				return 0, fmt.Errorf("%w: missing or invalid regression test proof for %s", ErrTestProofRequired, strings.Join(missingIDs, ", "))
+			}
+			result.Warnings = append(result.Warnings, fmt.Sprintf("regression_test_proof_%s: %d CRIT/HIGH finding(s) resolved without verified test proof or >=16-char waiver (%s)", status, len(missingIDs), strings.Join(missingIDs, ", ")))
+		}
 	}
 
 	return resolver.ResolveWorkingObservations(ctx, filter)
 }
 
-func selectPartialDiffEligibleIDs(
+func isCritHighOpenNode(n *brain.MemoryNode) bool {
+	if n == nil || !n.Derived || n.Status != "open" {
+		return false
+	}
+	sev := strings.ToLower(strings.TrimSpace(n.Severity))
+	return sev == "critical" || sev == "high"
+}
+
+func summarizeTestProofs(proofs []RegressionTestProof) (status string, missingIDs []string) {
+	if len(proofs) == 0 {
+		return "", nil
+	}
+	verifiedCount := 0
+	waivedCount := 0
+	for _, p := range proofs {
+		switch p.Status {
+		case TestProofStatusVerified:
+			verifiedCount++
+		case TestProofStatusWaived:
+			waivedCount++
+		default:
+			missingIDs = append(missingIDs, p.ObservationID)
+		}
+	}
+	covered := verifiedCount + waivedCount
+	switch {
+	case covered == len(proofs) && waivedCount == 0:
+		return TestProofStatusVerified, nil
+	case covered == len(proofs):
+		return TestProofStatusWaived, nil
+	case covered > 0:
+		return TestProofStatusPartial, missingIDs
+	default:
+		return TestProofStatusMissing, missingIDs
+	}
+}
+
+func selectPartialDiffEligibleNodes(
 	ctx context.Context,
 	resolver storage.WorkingObservationResolver,
 	baseFilter storage.WorkingResolveFilter,
 	claims *EvalTokenClaims,
 	opts *SubmitOptions,
-) ([]string, error) {
+) ([]string, []*brain.MemoryNode, error) {
 	nodes, err := resolver.ListWorkingObservations(ctx, baseFilter)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(nodes) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	auditedSet := make(map[string]bool, len(claims.AuditedFiles))
@@ -168,15 +267,19 @@ func selectPartialDiffEligibleIDs(
 	}
 
 	var eligible []string
+	var critHigh []*brain.MemoryNode
 	for _, n := range nodes {
 		if n == nil || !n.Derived || n.Status != "open" || n.Metadata == nil {
 			continue
 		}
 		if explicitVerified[n.ID] || entryPointMatchesAuditedFiles(n.Metadata["entry_point"], auditedSet) {
 			eligible = append(eligible, n.ID)
+			if isCritHighOpenNode(n) {
+				critHigh = append(critHigh, n)
+			}
 		}
 	}
-	return eligible, nil
+	return eligible, critHigh, nil
 }
 
 func normalizeRelPathForMatch(p string) string {

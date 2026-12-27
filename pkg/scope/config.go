@@ -29,11 +29,31 @@ var (
 	ErrConfigTooLarge = errors.New("scope config security violation: .coppermind.yaml exceeds 16 KiB limit")
 )
 
+// strictBool accepts only unquoted YAML literal booleans (true / false),
+// rejecting YAML 1.1 coerced strings like "yes", "no", "1", or "0" fail-closed.
+type strictBool bool
+
+func (b *strictBool) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.ScalarNode || value.Tag != "!!bool" {
+		return fmt.Errorf("expected boolean literal (true or false), got %q", value.Value)
+	}
+	switch value.Value {
+	case "true":
+		*b = true
+	case "false":
+		*b = false
+	default:
+		return fmt.Errorf("expected boolean literal (true or false), got %q", value.Value)
+	}
+	return nil
+}
+
 // WorkspaceConfig models the strictly allowlisted fields of .coppermind.yaml.
 // Unknown fields (e.g. project, hooks, db_path) fail closed via KnownFields(true).
 type WorkspaceConfig struct {
-	Scope string            `yaml:"scope"`
-	Paths map[string]string `yaml:"paths"`
+	Scope            string            `yaml:"scope"`
+	Paths            map[string]string `yaml:"paths"`
+	RequireTestProof strictBool        `yaml:"require_test_proof"`
 }
 
 // LoadConfigFile reads and strictly validates relPath inside an os.OpenRoot boundary.
@@ -146,20 +166,20 @@ func (c *WorkspaceConfig) MatchPath(relFromConfig string) string {
 	return c.Scope
 }
 
-// ResolveFromDir walks upward from cwd up to repoRoot (strictly confined via os.OpenRoot)
+// loadNearestConfig walks upward from cwd up to repoRoot (strictly confined via os.OpenRoot)
 // looking for the nearest .coppermind.yaml manifest. If repoRoot is empty, only cwd itself
 // is inspected (never traverses upward into untrusted parent directories).
-func ResolveFromDir(cwd, repoRoot string) (string, error) {
+func loadNearestConfig(cwd, repoRoot string) (*WorkspaceConfig, string, error) {
 	if strings.TrimSpace(cwd) == "" {
 		var err error
 		cwd, err = os.Getwd()
 		if err != nil {
-			return "", nil
+			return nil, "", nil
 		}
 	}
 	absCwd, err := filepath.Abs(cwd)
 	if err != nil {
-		return "", nil
+		return nil, "", nil
 	}
 	if resolved, rErr := filepath.EvalSymlinks(absCwd); rErr == nil {
 		absCwd = resolved
@@ -186,7 +206,7 @@ func ResolveFromDir(cwd, repoRoot string) (string, error) {
 
 	rootFS, err := os.OpenRoot(absRoot)
 	if err != nil {
-		return "", nil
+		return nil, "", nil
 	}
 	defer rootFS.Close()
 
@@ -204,7 +224,7 @@ func ResolveFromDir(cwd, repoRoot string) (string, error) {
 		if statErr == nil {
 			cfg, loadErr := LoadConfigFile(rootFS, cfgRel)
 			if loadErr != nil {
-				return "", loadErr
+				return nil, "", loadErr
 			}
 			relFromCfg := relSlash
 			if cur != "." {
@@ -214,10 +234,10 @@ func ResolveFromDir(cwd, repoRoot string) (string, error) {
 					relFromCfg = strings.TrimPrefix(relSlash, cur+"/")
 				}
 			}
-			return cfg.MatchPath(relFromCfg), nil
+			return cfg, relFromCfg, nil
 		}
 		if !os.IsNotExist(statErr) {
-			return "", statErr
+			return nil, "", statErr
 		}
 		if cur == "." {
 			break
@@ -229,7 +249,25 @@ func ResolveFromDir(cwd, repoRoot string) (string, error) {
 		cur = parent
 	}
 
-	return "", nil
+	return nil, "", nil
+}
+
+// LoadConfigFromDir walks upward from cwd up to repoRoot (strictly confined via os.OpenRoot)
+// and returns the nearest parsed .coppermind.yaml manifest, or nil if none exists.
+func LoadConfigFromDir(cwd, repoRoot string) (*WorkspaceConfig, error) {
+	cfg, _, err := loadNearestConfig(cwd, repoRoot)
+	return cfg, err
+}
+
+// ResolveFromDir walks upward from cwd up to repoRoot (strictly confined via os.OpenRoot)
+// looking for the nearest .coppermind.yaml manifest. If repoRoot is empty, only cwd itself
+// is inspected (never traverses upward into untrusted parent directories).
+func ResolveFromDir(cwd, repoRoot string) (string, error) {
+	cfg, relFromCfg, err := loadNearestConfig(cwd, repoRoot)
+	if err != nil || cfg == nil {
+		return "", err
+	}
+	return cfg.MatchPath(relFromCfg), nil
 }
 
 // Resolve applies the canonical 4-tier scope resolution precedence:

@@ -31,7 +31,7 @@ const (
 	MinCheckedSurfaceAlnum = 4
 
 	// HostBatchFindingsOutputSchema documents the strict JSON schema expected for batched submits.
-	HostBatchFindingsOutputSchema = `{"findings":[{"lens":"<one of requested lenses>","severity":"info|low|medium|high|critical","category":"differential_auth|unintended_side_effect|sink_injection|boundary_leak|layer_inversion|circular_dependency|adr_violation|concurrency_race|cross_os_bug|hygiene|synthesis|exploit|counterargument","entry_point":"string","sibling_inconsistency":"string","summary":"string","evidence":"string","poc":"executable reproduction command, test invocation, or file:line trigger trace"}],"checked_surfaces":["file:function or security/concurrency invariant verified (at least 1 concrete >=8-char entry per lens)"]}`
+	HostBatchFindingsOutputSchema = `{"findings":[{"lens":"<one of requested lenses>","severity":"info|low|medium|high|critical","category":"differential_auth|unintended_side_effect|sink_injection|boundary_leak|layer_inversion|circular_dependency|adr_violation|concurrency_race|cross_os_bug|hygiene|synthesis|exploit|counterargument","entry_point":"string","sibling_inconsistency":"string","summary":"string","evidence":"string","poc":"executable reproduction command, test invocation, or file:line trigger trace","recommended_test":{"target_file":"string","test_name":"string","kind":"unit|table_negative|fuzz|race|integration","adversarial_input":"string","negative_assertion":"string"}}],"checked_surfaces":["file:function or security/concurrency invariant verified (at least 1 concrete >=8-char entry per lens)"]}`
 )
 
 // ErrInvalidBatchArgs indicates invalid or conflicting batched lens parameters.
@@ -213,7 +213,13 @@ func (e *DefaultHostEvaluator) PrepareBatchWithOptions(ctx context.Context, mgr 
 			roundNum = delta.RoundNumber
 		}
 	}
-	sysPrompt, userPrompt := BuildBatchEvaluationPromptWithRound(sortedConfigs, sanitizedCandidate, contextMemories, siblings, verifyFixes, roundNum)
+	testCovCtx := ""
+	if sanitizedCandidate.Metadata != nil && strings.TrimSpace(sanitizedCandidate.Metadata["input_kind"]) == "git_diff" {
+		rp := strings.TrimSpace(sanitizedCandidate.Metadata["repo_path"])
+		cfList := extractCandidateFileList(sanitizedCandidate.Metadata, "changed_files_json", "changed_files")
+		testCovCtx = BuildTestCoverageContext(rp, cfList, sanitizedCandidate.Content)
+	}
+	sysPrompt, userPrompt := BuildBatchEvaluationPromptWithContext(sortedConfigs, sanitizedCandidate, contextMemories, siblings, verifyFixes, roundNum, testCovCtx)
 
 	// 4. Compute SHA-512 digest and mint batch HMAC eval_token (strict XOR: LensName="", Lenses=[...]).
 	digest := sha512.Sum512([]byte(sanitizedCandidate.Content))
@@ -245,30 +251,36 @@ func (e *DefaultHostEvaluator) PrepareBatchWithOptions(ctx context.Context, mgr 
 		}
 	}
 
+	requireTestProof := sanitizedCandidate.Metadata != nil && strings.EqualFold(strings.TrimSpace(sanitizedCandidate.Metadata["require_test_proof"]), "true")
 	claims := EvalTokenClaims{
-		TokenID:        tokenID,
-		Project:        projectName,
-		Scope:          strings.TrimSpace(candidate.Scope),
-		RepoRootSHA256: repoRootSHA,
-		SessionID:      strings.TrimSpace(candidate.SessionID),
-		Lenses:         lensNames,
-		TargetID:       strings.TrimSpace(candidate.ID),
-		TargetSHA256:   targetSHA,
-		BaseDiffSHA256: baseDiffSHA,
-		InputKind:      inputKind,
-		DiffMode:       diffMode,
-		DiffBytes:      len(sanitizedCandidate.Content),
-		IsPartialDiff:  isPartial,
-		TruncatedCount: len(truncatedFiles),
-		AuditedFiles:   auditedFiles,
-		VerifyFixIDs:   verifyFixIDs,
-		RoundNumber:    roundNum,
-		IssuedAt:       now,
-		ExpiresAt:      expiresAt,
+		TokenID:          tokenID,
+		Project:          projectName,
+		Scope:            strings.TrimSpace(candidate.Scope),
+		RepoRootSHA256:   repoRootSHA,
+		SessionID:        strings.TrimSpace(candidate.SessionID),
+		Lenses:           lensNames,
+		TargetID:         strings.TrimSpace(candidate.ID),
+		TargetSHA256:     targetSHA,
+		BaseDiffSHA256:   baseDiffSHA,
+		InputKind:        inputKind,
+		DiffMode:         diffMode,
+		DiffBytes:        len(sanitizedCandidate.Content),
+		IsPartialDiff:    isPartial,
+		TruncatedCount:   len(truncatedFiles),
+		AuditedFiles:     auditedFiles,
+		VerifyFixIDs:     verifyFixIDs,
+		RequireTestProof: requireTestProof,
+		RoundNumber:      roundNum,
+		IssuedAt:         now,
+		ExpiresAt:        expiresAt,
 	}
 	token, err := e.signToken(claims)
 	if err != nil {
 		return nil, err
+	}
+
+	if inputKind == "git_diff" {
+		e.RecordTestDiff(tokenID, ExtractTestFileDiff(sanitizedCandidate.Content, MaxCachedTestDiffBytes), now)
 	}
 
 	if sanitizedCandidate.Metadata != nil && diffMode == "working" {
@@ -382,9 +394,32 @@ func sanitizeAuxiliaryField(raw string) string {
 	return secRes.SanitizedText
 }
 
+func clampRunes(s string, max int) string {
+	if max <= 0 || utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	return string([]rune(s)[:max])
+}
+
 func sanitizeFindingAuxiliaryFields(f *Finding) {
 	f.EntryPoint = sanitizeAuxiliaryField(f.EntryPoint)
 	f.SiblingInconsistency = sanitizeAuxiliaryField(f.SiblingInconsistency)
+	if f.RecommendedTest != nil {
+		rt := f.RecommendedTest
+		rt.TargetFile = canonicalizeTestProofPath(sanitizeAuxiliaryField(clampRunes(strings.TrimSpace(sanitizeRunes(rt.TargetFile)), MaxVerifyFixChars)))
+		rt.TestName = sanitizeAuxiliaryField(clampRunes(strings.TrimSpace(sanitizeRunes(rt.TestName)), MaxTestFuncNameLen))
+		rt.AdversarialInput = sanitizeAuxiliaryField(clampRunes(strings.TrimSpace(sanitizeRunes(rt.AdversarialInput)), MaxVerifyFixChars))
+		rt.NegativeAssertion = sanitizeAuxiliaryField(clampRunes(strings.TrimSpace(sanitizeRunes(rt.NegativeAssertion)), MaxVerifyFixChars))
+		switch strings.ToLower(strings.TrimSpace(sanitizeRunes(rt.Kind))) {
+		case "unit", "table_negative", "fuzz", "race", "integration":
+			rt.Kind = strings.ToLower(strings.TrimSpace(sanitizeRunes(rt.Kind)))
+		default:
+			rt.Kind = "unit"
+		}
+		if rt.TargetFile == "" && rt.TestName == "" && rt.AdversarialInput == "" && rt.NegativeAssertion == "" {
+			f.RecommendedTest = nil
+		}
+	}
 }
 
 // countValidCheckedSurfaces normalizes, deduplicates, and counts substantive checked_surfaces entries.

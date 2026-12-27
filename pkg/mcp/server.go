@@ -395,7 +395,9 @@ func registeredToolDefs() []ToolDef {
 					"session_id": { "type": "string", "description": "Session/worktree identifier (must match eval_token session_id when token is session-bound)." },
 					"emit_receipt": { "type": "boolean", "description": "When true and FABRIAL_RECEIPT_DIR is set, atomically emit a BLPR-v1 receipt (signed via LOCKSMITH_SOCKET when reachable)." },
 					"resolve_prior_round": { "type": "boolean", "description": "Automatically resolve superseded prior-round pre-commit working observations for the same worktree/session when clean (default true)." },
-					"resolved_observation_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional prior-round observation IDs verified fixed in a partial/delta round (honored only when also HMAC-bound in claims.VerifyFixIDs)." }
+					"resolved_observation_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional prior-round observation IDs verified fixed in a partial/delta round (honored only when also HMAC-bound in claims.VerifyFixIDs)." },
+					"regression_tests": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional map of observation_id -> repo-relative test_file:TestFunc verifying a substantive regression test hunk was added." },
+					"regression_waivers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional map of observation_id -> explicit >=16-char waiver reason for non-code/doc/config fixes." }
 				},
 				"required": ["eval_token", "findings_json"]
 			}`),
@@ -609,6 +611,16 @@ func classifyCoppermindError(toolName string, err error) *ToolCallResult {
 			Summary:        fmt.Sprintf("Paused %s: %s", SanitizeSingleLine(toolName), errMsg),
 			RemediationCmd: "coppermind_digest_prepare",
 			Why:            "Digest requests require valid window bounds (1..365 days) and strict JSON matching DigestOutputSchema.",
+		})
+
+	case errors.Is(err, lenses.ErrTestProofRequired):
+		return NewUBMCPv1ErrorResult(FixForwardError{
+			Code:           "COPPERMIND_TEST_PROOF_REQUIRED",
+			ExitCode:       ExitCodePolicyDeny,
+			Retryable:      true,
+			Summary:        fmt.Sprintf("Paused %s: %s", SanitizeSingleLine(toolName), errMsg),
+			RemediationCmd: "coppermind_lens_prepare",
+			Why:            "Repository .coppermind.yaml enables require_test_proof: true; resolving CRITICAL/HIGH findings requires a verified substantive test hunk (regression_tests) or an explicit >=16-char waiver (regression_waivers).",
 		})
 
 	case errors.Is(err, lenses.ErrInvalidFindingsJSON):
@@ -1795,12 +1807,14 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 		}
 
 		isPartial := len(input.FilePaths) > 0
+		priorRequireTestProof := false
 		if sinceToken != "" {
 			repoRootSHA := lenses.ComputeRepoRootSHA256(diffRes.RepoRoot)
 			priorClaims, vErr := s.hostEval.VerifyDeltaLineageToken(sinceToken, projName, resolvedScope, repoRootSHA, effectiveSessionID, lenses.DefaultDeltaLineageTTL)
 			if vErr != nil {
 				return nil, vErr
 			}
+			priorRequireTestProof = priorClaims.RequireTestProof
 			if priorClaims.DiffMode != diffRes.DiffMode {
 				return nil, fmt.Errorf("%w: since_eval_token diff_mode %q does not match %q", lenses.ErrInvalidBatchArgs, priorClaims.DiffMode, diffRes.DiffMode)
 			}
@@ -1890,6 +1904,23 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 				nodeMeta["truncated_files_json"] = string(rawTF)
 			}
 		}
+		requireTestProof := priorRequireTestProof
+		if autoScopeRepoRoot != "" {
+			cfgDir := autoScopeRepoRoot
+			if absIn, aErr := filepath.Abs(input.RepoPath); aErr == nil {
+				cfgDir = absIn
+			}
+			wsCfg, cfgErr := scope.LoadConfigFromDir(cfgDir, autoScopeRepoRoot)
+			if cfgErr != nil {
+				return nil, fmt.Errorf("validation failed: %w", cfgErr)
+			}
+			if wsCfg != nil && wsCfg.RequireTestProof {
+				requireTestProof = true
+			}
+		}
+		if requireTestProof {
+			nodeMeta["require_test_proof"] = "true"
+		}
 		if fp := strings.TrimSpace(input.FilePath); fp != "" {
 			nodeMeta["file_path"] = fp
 		}
@@ -1967,8 +1998,10 @@ func (s *Server) callLensSubmit(ctx context.Context, args json.RawMessage, meta 
 		Project                string          `json:"project"`
 		SessionID              string          `json:"session_id"`
 		EmitReceipt            bool            `json:"emit_receipt"`
-		ResolvePriorRound      *bool           `json:"resolve_prior_round"`
-		ResolvedObservationIDs []string        `json:"resolved_observation_ids"`
+		ResolvePriorRound      *bool             `json:"resolve_prior_round"`
+		ResolvedObservationIDs []string          `json:"resolved_observation_ids"`
+		RegressionTests        map[string]string `json:"regression_tests"`
+		RegressionWaivers      map[string]string `json:"regression_waivers"`
 	}
 	if err := json.Unmarshal(args, &input); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
@@ -2022,6 +2055,8 @@ func (s *Server) callLensSubmit(ctx context.Context, args json.RawMessage, meta 
 	subRes, err := s.hostEval.SubmitWithOptions(ctx, mgr, input.EvalToken, rawFindings, effectiveSessionID, &lenses.SubmitOptions{
 		ResolvePriorRound:      input.ResolvePriorRound,
 		ResolvedObservationIDs: input.ResolvedObservationIDs,
+		RegressionTests:        input.RegressionTests,
+		RegressionWaivers:      input.RegressionWaivers,
 	})
 	if err != nil {
 		return nil, err
