@@ -674,6 +674,9 @@ func parseZeroFindingLenses(trailerText string) map[string]bool {
 // Fails closed ("") on any repo-local/worktree override or config scan error so malicious
 // .git/config files can neither execute arbitrary gpg.program binaries nor forge GOODSIG status.
 func VerifyCommitSignatureSafe(ctx context.Context, repoRoot, commitSHA string) string {
+	if !hexCommitSHARe.MatchString(strings.TrimSpace(commitSHA)) {
+		return ""
+	}
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -716,12 +719,13 @@ func VerifyCommitSignatureSafe(ctx context.Context, repoRoot, commitSHA string) 
 
 	verifyCmd := exec.CommandContext(tctx, "git",
 		"--no-pager",
+		"--no-replace-objects",
 		"-C", scanDir,
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath="+os.DevNull,
 		"-c", "core.quotepath=false",
 		"-c", "protocol.ext.allow=never",
-		"log", "-1", "--pretty=%G?", commitSHA,
+		"log", "-1", "--pretty=%G?", commitSHA, "--",
 	)
 	sigOut, sErr := verifyCmd.Output()
 	if sErr != nil {
@@ -730,11 +734,79 @@ func VerifyCommitSignatureSafe(ctx context.Context, repoRoot, commitSHA string) 
 	return strings.TrimSpace(string(sigOut))
 }
 
+var hexCommitSHARe = regexp.MustCompile(`^[0-9a-fA-F]{40,64}$`)
+
+// CommitTrailerStatus summarizes safe local commit existence, cryptographic signature
+// verification, commit author/subject metadata, and non-degraded Gate 2 Coppermind-Lenses
+// trailer coverage.
+type CommitTrailerStatus struct {
+	CommitExists      bool
+	Signed            bool
+	SigStatus         string
+	Author            string
+	Subject           string
+	PreAudited4Lenses bool
+	Gate2ZeroFindings bool
+	PreAuditedLenses  map[string]bool
+}
+
+// DetectGitRootSafe resolves the git repository top-level directory for dir using hardened
+// git invocation flags (disabling fsmonitor, hooks, and replace-objects).
+func DetectGitRootSafe(ctx context.Context, dir string) string {
+	out, err := runGit(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// InspectSignedCommitTrailer verifies commitSHA exists inside repoRoot, checks its
+// cryptographic signature via VerifyCommitSignatureSafe, reads its author/subject, and
+// strictly parses any non-degraded Coppermind-Lenses trailers. Fails closed on missing
+// commits, bad SHAs, repo-local GPG overrides, or unsigned commits.
+func InspectSignedCommitTrailer(ctx context.Context, repoRoot, commitSHA string) CommitTrailerStatus {
+	sha := strings.TrimSpace(commitSHA)
+	if !hexCommitSHARe.MatchString(sha) || strings.TrimSpace(repoRoot) == "" {
+		return CommitTrailerStatus{}
+	}
+	if _, err := runGit(ctx, repoRoot, "cat-file", "-e", sha+"^{commit}"); err != nil {
+		return CommitTrailerStatus{}
+	}
+	st := CommitTrailerStatus{CommitExists: true}
+	sig := strings.TrimSpace(VerifyCommitSignatureSafe(ctx, repoRoot, sha))
+	st.SigStatus = sig
+	if sig != "G" && sig != "U" {
+		return st
+	}
+	st.Signed = true
+
+	rawMeta, err := runGit(ctx, repoRoot, "log", "-1", "--pretty=%an%x00%s%x00%(trailers:key=Coppermind-Lenses,valueonly)", sha, "--")
+	if err != nil {
+		return st
+	}
+	parts := strings.SplitN(rawMeta, "\x00", 3)
+	if len(parts) >= 2 {
+		st.Author = strings.TrimSpace(parts[0])
+		st.Subject = strings.TrimSpace(parts[1])
+	}
+	trailers := ""
+	if len(parts) == 3 {
+		trailers = parts[2]
+	}
+	preAudited := parsePreAuditedLenses(trailers)
+	zeroFindings := parseZeroFindingLenses(trailers)
+	st.PreAuditedLenses = preAudited
+	st.PreAudited4Lenses = allGate2LensesPassed(preAudited)
+	st.Gate2ZeroFindings = allGate2LensesPassed(zeroFindings)
+	return st
+}
+
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	hardened := []string{
 		"--no-pager",
+		"--no-replace-objects",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=" + os.DevNull,
 		"-c", "core.quotepath=false",

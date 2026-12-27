@@ -76,6 +76,7 @@ var cliCommands = []CommandSpec{
 	{Name: "daemon", Tier: "Daemons & Maintenance", Summary: "Manage background UDS/TCP daemon (start, status, health, stop, restart)", Core: true, AgentSafe: true, SubActions: []string{"start", "status", "health", "stop", "restart"}},
 	{Name: "models", Tier: "Daemons & Maintenance", Summary: "Manage offline CMVEC1 static neural embedding packs (list, pull)", Badge: "[network]", AgentSafe: true, SubActions: []string{"list", "pull"}},
 	{Name: "reindex-vectors", Tier: "Daemons & Maintenance", Summary: "Re-embed stored memories in micro-batches using the active embedder", AgentSafe: true},
+	{Name: "maintain", Tier: "Daemons & Maintenance", Summary: "Run safe vault maintenance (backfill scopes, prune inbox, consolidate commits, unquarantine; --dry-run, --yes)", Badge: "[destructive]", AgentSafe: false},
 	{Name: "vacuum", Aliases: []string{"gc"}, Tier: "Daemons & Maintenance", Summary: "Purge expired TTL memories and compact SQLite WAL (--dry-run, --yes)", Badge: "[destructive]", AgentSafe: false},
 	{Name: "capabilities", Tier: "Daemons & Maintenance", Summary: "Emit static UB-CAP-v1 CLI/MCP capability descriptor (--json)", Core: true, AgentSafe: true},
 	{Name: "completion", Tier: "Daemons & Maintenance", Summary: "Generate shell completion script (zsh, bash, fish)", AgentSafe: true, SubActions: []string{"zsh", "bash", "fish"}},
@@ -157,7 +158,7 @@ func GenerateLLMsTxt() string {
 			sb.WriteString(fmt.Sprintf("- **%s**: %s\n", tier, strings.Join(cmds, ", ")))
 		}
 	}
-	sb.WriteString("- **Guards**: `tui`/`ui`/`watch` exit `2` non-TTY (`watch --once`, `ui --headless`); `import`/`vacuum`/`project delete`/`capsule merge`/`observations --resolve-scope` require `--yes` non-TTY (support `--dry-run`); `import` verifies signatures fail-closed (`exit 10`).\n\n")
+	sb.WriteString("- **Guards**: `tui`/`ui`/`watch` exit `2` non-TTY (`watch --once`, `ui --headless`); `import`/`vacuum`/`maintain`/`project delete`/`capsule merge`/`observations --resolve-scope` require `--yes` non-TTY (support `--dry-run`); `import` verifies signatures fail-closed (`exit 10`).\n\n")
 
 	sb.WriteString("## Live MCP Tools (`coppermind mcp`)\n")
 	tools := mcp.ToolNames()

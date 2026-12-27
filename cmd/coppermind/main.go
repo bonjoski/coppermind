@@ -30,6 +30,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/indexer"
 	"github.com/bonjoski/coppermind/pkg/keystore"
 	"github.com/bonjoski/coppermind/pkg/lenses"
+	"github.com/bonjoski/coppermind/pkg/maintain"
 	"github.com/bonjoski/coppermind/pkg/mcp"
 	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/project"
@@ -133,6 +134,8 @@ func main() {
 		runPolicy(cmdArgs)
 	case "vacuum", "gc":
 		runVacuum(cmdArgs)
+	case "maintain":
+		runMaintain(cmdArgs)
 	case "project", "projects":
 		runProject(cmdArgs)
 	case "scope", "scopes":
@@ -1727,6 +1730,142 @@ func runVacuum(args []string) {
 		fmt.Printf("• Purged %d expired memory nodes\n", purged)
 	}
 	fmt.Println("✓ Database compaction and passive WAL checkpoint complete!")
+}
+
+func parseMaintainAgeDuration(raw string, now time.Time) (time.Duration, error) {
+	parsed, err := brain.ParseTemporalBound(raw, now)
+	if err != nil {
+		return 0, err
+	}
+	d := now.Sub(parsed)
+	if d <= 0 {
+		return 0, fmt.Errorf("age bound %q must resolve to a positive duration in the past", raw)
+	}
+	return d, nil
+}
+
+func runMaintain(args []string) {
+	fs := newFlagSet("maintain")
+	dataDir := fs.String("data-dir", "", "Data directory")
+	projectFlag := fs.String("project", "", "Target project vault")
+	dryRun := fs.Bool("dry-run", false, "Preview maintenance plan without mutating the vault (default unless --yes is passed)")
+	yes := fs.Bool("yes", false, "Apply maintenance mutations (required in non-TTY mode unless --dry-run)")
+	fs.BoolVar(yes, "y", false, "Apply maintenance mutations (alias)")
+	backfillScopes := fs.Bool("backfill-scopes", false, "Infer canonical scopes for scope='' memories (never overwrites non-empty scopes)")
+	pruneInbox := fs.Bool("prune-inbox", false, "Dismiss pending inbox tickets older than --inbox-older-than or on signed 4-lens pre-audited commits")
+	inboxOlderThan := fs.String("inbox-older-than", "14d", "Age cutoff for --prune-inbox (e.g. 14d, 7d, 24h)")
+	consolidateCommits := fs.Bool("consolidate-commits", false, "Consolidate aged untouched (access_count == 0) git_commit nodes into TIER_3_DERIVED learnings")
+	commitTTL := fs.String("commit-ttl", "30d", "Age cutoff for --consolidate-commits (e.g. 30d, 14d)")
+	unquarantineSigned := fs.Bool("unquarantine-signed", false, "Re-verify quarantined_observations via VerifyCommitSignatureSafe + clean provenance + zero injection markers")
+	allTasks := fs.Bool("all", false, "Run all four maintenance tasks")
+	orgScope := fs.String("org-scope", "", "Optional top-level org scope prefix for --backfill-scopes")
+	repoDir := fs.String("repo", "", "Optional local git repository directory hint for commit verification")
+	asJSON := fs.Bool("json", false, "Emit maintenance report as JSON")
+	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
+	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
+
+	parseFlagsOrExit(fs, args, "Usage: coppermind maintain [--dry-run] [--yes] [--backfill-scopes] [--prune-inbox] [--inbox-older-than 14d] [--consolidate-commits] [--commit-ttl 30d] [--unquarantine-signed] [--all] [--org-scope <org>] [--repo <dir>] [--project <vault>] [--json] [-q]\n\n[destructive] Safe-by-default vault maintenance (--dry-run default unless --yes is passed; preserves TIER_0/1/2 immutability and Merkle v3 integrity).")
+
+	requireNonTTYConfirm("maintain", *yes, *dryRun, *asJSON)
+
+	if getProfile() == "cluster" {
+		exitError(ExitRuntime, "UNSUPPORTED_BACKEND", "coppermind maintain requires local SQLite WAL profile", "Set --profile local (or unset COPPERMIND_PROFILE=cluster).", *asJSON)
+	}
+
+	now := time.Now().UTC()
+	inboxAge, err := parseMaintainAgeDuration(*inboxOlderThan, now)
+	if err != nil {
+		exitError(ExitUsage, "INVALID_TIME_BOUND", fmt.Sprintf("invalid --inbox-older-than %q: %v", *inboxOlderThan, err), "Use relative durations like 14d, 7d, 24h.", *asJSON)
+	}
+	commitAge, err := parseMaintainAgeDuration(*commitTTL, now)
+	if err != nil {
+		exitError(ExitUsage, "INVALID_TIME_BOUND", fmt.Sprintf("invalid --commit-ttl %q: %v", *commitTTL, err), "Use relative durations like 30d, 14d, 24h.", *asJSON)
+	}
+
+	vCtx, err := project.ResolveActiveVaultLight(*dataDir, *projectFlag, "")
+	if err != nil {
+		exitForError(err, "", *asJSON)
+	}
+
+	effectiveDryRun := *dryRun || !*yes
+	runBackfill := *backfillScopes || *allTasks
+	runPrune := *pruneInbox || *allTasks
+	runConsolidate := *consolidateCommits || *allTasks
+	runUnquarantine := *unquarantineSigned || *allTasks
+	if !runBackfill && !runPrune && !runConsolidate && !runUnquarantine {
+		runBackfill = true
+		runPrune = true
+		runConsolidate = true
+		runUnquarantine = true
+	}
+
+	rep, err := maintain.RunFromDBPath(context.Background(), vCtx.DBPath, embedding.NewEmbedderFromEnv(), maintain.Options{
+		Project:            vCtx.VaultName,
+		VaultDir:           filepath.Dir(vCtx.DBPath),
+		RepoDir:            *repoDir,
+		OrgScope:           *orgScope,
+		DryRun:             effectiveDryRun,
+		BackfillScopes:     runBackfill,
+		PruneInbox:         runPrune,
+		InboxOlderThan:     inboxAge,
+		ConsolidateCommits: runConsolidate,
+		CommitTTL:          commitAge,
+		UnquarantineSigned: runUnquarantine,
+		Now:                now,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "invalid --org-scope") {
+			exitError(ExitUsage, "INVALID_SCOPE", err.Error(), "Pass a single lowercase org segment such as --org-scope bonjoski.", *asJSON)
+		}
+		if strings.Contains(err.Error(), maintain.ErrLockContention.Error()) {
+			exitError(ExitRuntime, "MAINTAIN_LOCK_CONTENTION", err.Error(), "Wait for the active maintenance process to finish and release .maintain.lock.", *asJSON)
+		}
+		if strings.Contains(err.Error(), maintain.ErrUnsafeLockFile.Error()) {
+			exitError(ExitPolicyBlocked, "UNSAFE_LOCK_FILE", err.Error(), "Remove the symlinked or non-regular .maintain.lock file.", *asJSON)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "merkle") {
+			exitError(ExitPolicyBlocked, "MERKLE_TAMPER_DETECTED", err.Error(), "Inspect tampered record or restore from a signed vault snapshot.", *asJSON)
+		}
+		exitForError(err, "", *asJSON)
+	}
+
+	if *asJSON {
+		printJSON(rep)
+		return
+	}
+	if *quiet {
+		return
+	}
+
+	modeTag := "applied"
+	if rep.DryRun {
+		modeTag = "dry-run"
+	}
+	fmt.Printf("🛠️  Coppermind Maintenance (%s | vault=%s)\n", modeTag, rep.Project)
+	if runBackfill {
+		fmt.Printf("• Scope Backfill      : evaluated=%d updated=%d ambiguous=%d\n", rep.ScopesEvaluated, rep.ScopesUpdated, rep.AmbiguousCount)
+		for i, a := range rep.AmbiguousScopes {
+			if i >= 10 {
+				fmt.Printf("    ... (+%d more ambiguous records; use --json for full list)\n", len(rep.AmbiguousScopes)-10)
+				break
+			}
+			fmt.Printf("    - ambiguous %s [%s/%s]: %s\n", a.ID, a.SessionID, a.Category, a.Reason)
+		}
+	}
+	if runPrune {
+		fmt.Printf("• Inbox Prune         : evaluated=%d pruned=%d (age=%d, pre_audited=%d)\n", rep.InboxEvaluated, rep.InboxPruned, rep.InboxPrunedByAge, rep.InboxPrunedByPreAudit)
+	}
+	if runConsolidate {
+		fmt.Printf("• Commit Consolidate  : evaluated=%d consolidated=%d clusters=%d supersessions=%d\n", rep.CommitsEvaluated, rep.CommitsConsolidated, len(rep.ConsolidationClusters), rep.SupersessionsRecorded)
+	}
+	if runUnquarantine {
+		fmt.Printf("• Unquarantine Signed : evaluated=%d restored=%d skipped=%d\n", rep.QuarantinedEvaluated, rep.UnquarantinedCount, len(rep.UnquarantineSkipped))
+	}
+	if rep.DryRun {
+		fmt.Println("✓ [dry-run] Zero database writes performed. Re-run with --yes to apply.")
+	} else {
+		fmt.Printf("✓ Maintenance complete; Merkle chain intact across %d session(s).\n", rep.MerkleSessionsChecked)
+	}
 }
 
 func runDaemon(args []string) {
