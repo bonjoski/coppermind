@@ -115,11 +115,42 @@ func (s *SQLiteStore) getOrCreateEpochKey() (*mldsa.PrivateKey, error) {
 	return priv, nil
 }
 
+func isFileBackedDBPath(dbPath string) bool {
+	return dbPath != "" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:")
+}
+
+// loadExistingDiskEpochKeyAt validates permissions and loads an existing on-disk ML-DSA-87 epoch
+// key without ever creating a new key file. Returns (nil, "", nil) ONLY when dbPath is non-file-backed
+// or the key file does not exist on disk.
+func loadExistingDiskEpochKeyAt(dbPath string) (*mldsa.PrivateKey, string, error) {
+	if !isFileBackedDBPath(dbPath) {
+		return nil, "", nil
+	}
+	keyPath := filepath.Join(filepath.Dir(dbPath), merkleEpochKeyFilename)
+	fi, err := os.Lstat(keyPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, "", nil
+		}
+		return nil, "", fmt.Errorf("stat merkle epoch disk key: %w", err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, "", fmt.Errorf("merkle epoch disk key %s is a symlink (refused fail-closed)", keyPath)
+	}
+	// Re-validate permissions and integrity on disk rather than relying solely on a cached key,
+	// so runtime chmod/tampering of .merkle_epoch_mldsa87.key is caught fail-closed.
+	priv, err := pqc.LoadOrCreateMLDSA87SeedKey(filepath.Dir(dbPath), merkleEpochKeyFilename)
+	if err != nil {
+		return nil, "", fmt.Errorf("merkle epoch disk key verification failed: %w", err)
+	}
+	return priv, hex.EncodeToString(priv.PublicKey().Bytes()), nil
+}
+
 // loadExistingDiskEpochPubHex returns the on-disk vault ML-DSA-87 epoch public key hex if the key file exists.
 // Returns ("", nil) ONLY when no key file exists on disk (or for :memory: DBs).
 // Fails closed on any permission violation (e.g., 0644), symlink swap, or unreadable/corrupt key file.
 func (s *SQLiteStore) loadExistingDiskEpochPubHex() (string, error) {
-	if s.dbPath == "" || s.dbPath == ":memory:" || strings.HasPrefix(s.dbPath, "file:") {
+	if !isFileBackedDBPath(s.dbPath) {
 		s.epochKeyMu.Lock()
 		defer s.epochKeyMu.Unlock()
 		if s.epochPriv != nil {
@@ -127,29 +158,14 @@ func (s *SQLiteStore) loadExistingDiskEpochPubHex() (string, error) {
 		}
 		return "", nil
 	}
-
-	keyPath := filepath.Join(filepath.Dir(s.dbPath), merkleEpochKeyFilename)
-	fi, err := os.Lstat(keyPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", nil
-		}
-		return "", fmt.Errorf("stat merkle epoch disk key: %w", err)
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("merkle epoch disk key %s is a symlink (refused fail-closed)", keyPath)
-	}
-
-	// Re-validate permissions and integrity on disk rather than relying solely on a cached key,
-	// so runtime chmod/tampering of .merkle_epoch_mldsa87.key is caught fail-closed.
-	priv, err := pqc.LoadOrCreateMLDSA87SeedKey(filepath.Dir(s.dbPath), merkleEpochKeyFilename)
-	if err != nil {
-		return "", fmt.Errorf("merkle epoch disk key verification failed: %w", err)
+	priv, pubHex, err := loadExistingDiskEpochKeyAt(s.dbPath)
+	if err != nil || priv == nil {
+		return pubHex, err
 	}
 	s.epochKeyMu.Lock()
 	s.epochPriv = priv
 	s.epochKeyMu.Unlock()
-	return hex.EncodeToString(priv.PublicKey().Bytes()), nil
+	return pubHex, nil
 }
 
 func queryMerkleEpochTx(tx *sql.Tx, sessionID string) (*MerkleEpochAnchor, error) {

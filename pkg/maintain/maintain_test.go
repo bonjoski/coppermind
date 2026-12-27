@@ -626,3 +626,62 @@ func TestMaintain_PruneInboxAndUnquarantineSigned_Adversarial(t *testing.T) {
 		}
 	}
 }
+
+func TestMaintain_SealLegacyUnhashedDryRunApplyAndOptIn(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "maintain_legacy.db")
+	store, err := sqlite.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := "legacy-optin"
+	now := time.Now().UTC().Add(-72 * time.Hour)
+	if _, err := store.DB().Exec(`
+		INSERT INTO memory_nodes (id, session_id, category, content, metadata_json, provenance, created_at, updated_at, prev_hash, hash, scope)
+		VALUES ('lo-1', ?, 'knowledge-base', 'legacy doc', '{}', 'TRUST_LOCAL_WORKSPACE', ?, ?, '', '', '')
+	`, sess, now.UnixNano(), now.UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+
+	// Empty options must NOT auto-enable SealLegacyUnhashed.
+	defOpts, err := normalizeOptions(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defOpts.SealLegacyUnhashed {
+		t.Fatalf("expected SealLegacyUnhashed to stay strictly opt-in")
+	}
+
+	// Dry-run previews 1 session / 1 row without writing.
+	dryRep, err := RunFromDBPath(ctx, dbPath, nil, Options{
+		Project:            "default",
+		DryRun:             true,
+		SealLegacyUnhashed: true,
+		BackfillScopes:     true,
+		OrgScope:           "bonjoski",
+		Now:                now.Add(72 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("dry-run SealLegacyUnhashed failed: %v", err)
+	}
+	if dryRep.LegacySessionsSealed != 1 || dryRep.LegacyRowsSealed != 1 {
+		t.Fatalf("unexpected dry-run report: %+v", dryRep)
+	}
+
+	// Mutating run seals, backfills scope, and reports MerkleIntact=true.
+	rep, err := RunFromDBPath(ctx, dbPath, nil, Options{
+		Project:            "default",
+		DryRun:             false,
+		SealLegacyUnhashed: true,
+		BackfillScopes:     true,
+		OrgScope:           "bonjoski",
+		Now:                now.Add(72 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("apply SealLegacyUnhashed failed: %v", err)
+	}
+	if !rep.MerkleIntact || rep.LegacySessionsSealed != 1 || rep.LegacyRowsSealed != 1 || rep.ScopesUpdated != 1 {
+		t.Fatalf("unexpected apply report: %+v", rep)
+	}
+}

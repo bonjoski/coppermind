@@ -485,3 +485,47 @@ func TestDistillMentors_ScopedMergeCardIDUniquenessAndExternalSpoofBlocks(t *tes
 		}
 	}
 }
+
+func TestDistillMentors_AllCanonicalTemplatesPassVerifyAndPromptInjectionCluster(t *testing.T) {
+	now := time.Now().UTC()
+	var cards []capsule.MentorCard
+	for _, tmpl := range canonicalPatternTemplates {
+		cards = append(cards, capsule.MentorCard{
+			ID:            buildDistilledCardID("bonjoski", tmpl.key),
+			Domain:        tmpl.domain,
+			Triggers:      append([]string{"derived=true", DistilledMentorCapsuleName, "scope:bonjoski"}, tmpl.triggers...),
+			Title:         tmpl.title,
+			SecureDefault: tmpl.secureDefault,
+			WhyOneLiner:   tmpl.whyOneLiner,
+			CWEOrOWASP:    tmpl.cweOrOWASP,
+		})
+	}
+	manifest := &capsule.MentorCapsuleManifest{
+		SchemaVersion: capsule.MentorSchemaVersion,
+		Name:          DistilledMentorCapsuleName,
+		Version:       DistilledMentorCapsuleVersion,
+		Author:        DistilledMentorCapsuleName,
+		CreatedAt:     now,
+		AuthorityTier: capsule.TierMentorCapsule,
+		MerkleRoot:    capsule.ComputeMerkleRoot(cards),
+		Cards:         cards,
+	}
+	if _, err := capsule.VerifyMentorManifest(manifest, capsule.MentorImportOptions{AllowUnsigned: true}); err != nil {
+		t.Fatalf("canonical mentor template failed VerifyMentorManifest: %v", err)
+	}
+
+	mgr, _ := newMentorDistillTestMgr(t)
+	ctx := context.Background()
+	seedObs(t, mgr, "bonjoski/demo", "high", "resolved", "dh-pi-1",
+		"[HIGH] security-architect: OWASP-LLM01 prompt injection via unfenced markdown input", nil)
+	seedObs(t, mgr, "bonjoski/demo", "high", "resolved", "dh-pi-2",
+		"[HIGH] red-team: OWASP-LLM01 prompt injection bypass in tool reflection output", nil)
+
+	rep, err := DistillMentors(ctx, mgr, DistillMentorsOptions{Project: "demo"})
+	if err != nil {
+		t.Fatalf("DistillMentors prompt-injection cluster failed: %v", err)
+	}
+	if rep.DistilledCount != 1 || !rep.Persisted || len(rep.Cards) != 1 || rep.Cards[0].PatternKey != "prompt-injection" {
+		t.Fatalf("unexpected distill report: %+v", rep)
+	}
+}

@@ -1783,14 +1783,15 @@ func runMaintain(args []string) {
 	consolidateCommits := fs.Bool("consolidate-commits", false, "Consolidate aged untouched (access_count == 0) git_commit nodes into TIER_3_DERIVED learnings")
 	commitTTL := fs.String("commit-ttl", "30d", "Age cutoff for --consolidate-commits (e.g. 30d, 14d)")
 	unquarantineSigned := fs.Bool("unquarantine-signed", false, "Re-verify quarantined_observations via VerifyCommitSignatureSafe + clean provenance + zero injection markers")
-	allTasks := fs.Bool("all", false, "Run all four maintenance tasks")
+	sealLegacyUnhashed := fs.Bool("seal-legacy-unhashed", false, "Opt-in: validate intact tails, seal contiguous leading pre-v1 unhashed rows, and re-sign MERKLE_EPOCH_V3 anchors")
+	allTasks := fs.Bool("all", false, "Run all four default maintenance tasks (does not enable --seal-legacy-unhashed)")
 	orgScope := fs.String("org-scope", "", "Optional top-level org scope prefix for --backfill-scopes")
 	repoDir := fs.String("repo", "", "Optional local git repository directory hint for commit verification")
 	asJSON := fs.Bool("json", false, "Emit maintenance report as JSON")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
 	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
 
-	parseFlagsOrExit(fs, args, "Usage: coppermind maintain [--dry-run] [--yes] [--backfill-scopes] [--prune-inbox] [--inbox-older-than 14d] [--consolidate-commits] [--commit-ttl 30d] [--unquarantine-signed] [--all] [--org-scope <org>] [--repo <dir>] [--project <vault>] [--json] [-q]\n\n[destructive] Safe-by-default vault maintenance (--dry-run default unless --yes is passed; preserves TIER_0/1/2 immutability and Merkle v3 integrity).")
+	parseFlagsOrExit(fs, args, "Usage: coppermind maintain [--dry-run] [--yes] [--seal-legacy-unhashed] [--backfill-scopes] [--prune-inbox] [--inbox-older-than 14d] [--consolidate-commits] [--commit-ttl 30d] [--unquarantine-signed] [--all] [--org-scope <org>] [--repo <dir>] [--project <vault>] [--json] [-q]\n\n[destructive] Safe-by-default vault maintenance (--dry-run default unless --yes is passed; preserves TIER_0/1/2 immutability and Merkle v3 integrity).")
 
 	requireNonTTYConfirm("maintain", *yes, *dryRun, *asJSON)
 
@@ -1814,11 +1815,12 @@ func runMaintain(args []string) {
 	}
 
 	effectiveDryRun := *dryRun || !*yes
+	runSealLegacy := *sealLegacyUnhashed
 	runBackfill := *backfillScopes || *allTasks
 	runPrune := *pruneInbox || *allTasks
 	runConsolidate := *consolidateCommits || *allTasks
 	runUnquarantine := *unquarantineSigned || *allTasks
-	if !runBackfill && !runPrune && !runConsolidate && !runUnquarantine {
+	if !runSealLegacy && !runBackfill && !runPrune && !runConsolidate && !runUnquarantine {
 		runBackfill = true
 		runPrune = true
 		runConsolidate = true
@@ -1831,6 +1833,7 @@ func runMaintain(args []string) {
 		RepoDir:            *repoDir,
 		OrgScope:           *orgScope,
 		DryRun:             effectiveDryRun,
+		SealLegacyUnhashed: runSealLegacy,
 		BackfillScopes:     runBackfill,
 		PruneInbox:         runPrune,
 		InboxOlderThan:     inboxAge,
@@ -1868,6 +1871,9 @@ func runMaintain(args []string) {
 		modeTag = "dry-run"
 	}
 	fmt.Printf("🛠️  Coppermind Maintenance (%s | vault=%s)\n", modeTag, rep.Project)
+	if runSealLegacy {
+		fmt.Printf("• Seal Legacy Unhashed: sessions=%d rows=%d\n", rep.LegacySessionsSealed, rep.LegacyRowsSealed)
+	}
 	if runBackfill {
 		fmt.Printf("• Scope Backfill      : evaluated=%d updated=%d ambiguous=%d\n", rep.ScopesEvaluated, rep.ScopesUpdated, rep.AmbiguousCount)
 		for i, a := range rep.AmbiguousScopes {

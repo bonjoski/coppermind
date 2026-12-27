@@ -159,7 +159,7 @@ var canonicalPatternTemplates = map[string]patternTemplate{
 		key:           "prompt-injection",
 		domain:        "ai-app-rag",
 		title:         "Fence untrusted inputs from model directives",
-		secureDefault: "Normalize with NFKC, strip bidi/zero-width runes, and wrap data in <untrusted_artifact>.",
+		secureDefault: "Normalize with NFKC, strip bidi/zero-width runes, and fence external data in untrusted-artifact delimiters.",
 		whyOneLiner:   "Unfenced external text can hijack tool calls or poison persistent agent memory.",
 		cweOrOWASP:    "OWASP-LLM01",
 		triggers:      []string{"prompt", "llm", "rag", "xml", "fence", "mcp", "injection", "memory"},

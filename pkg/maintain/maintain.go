@@ -50,6 +50,7 @@ type Options struct {
 	RepoDir            string
 	OrgScope           string
 	DryRun             bool
+	SealLegacyUnhashed bool
 	BackfillScopes     bool
 	PruneInbox         bool
 	InboxOlderThan     time.Duration
@@ -93,6 +94,11 @@ type UnquarantineSkipped struct {
 type Report struct {
 	Project string `json:"project,omitempty"`
 	DryRun  bool   `json:"dry_run"`
+
+	// --seal-legacy-unhashed
+	LegacySessionsSealed int                        `json:"legacy_sessions_sealed,omitempty"`
+	LegacyRowsSealed     int                        `json:"legacy_rows_sealed,omitempty"`
+	LegacySealPreviews   []sqlite.LegacySealPreview `json:"legacy_seal_previews,omitempty"`
 
 	// --backfill-scopes
 	ScopesEvaluated int                   `json:"scopes_evaluated,omitempty"`
@@ -144,7 +150,7 @@ func normalizeOptions(opts Options) (Options, error) {
 		}
 		opts.OrgScope = normOrg
 	}
-	if !opts.BackfillScopes && !opts.PruneInbox && !opts.ConsolidateCommits && !opts.UnquarantineSigned {
+	if !opts.SealLegacyUnhashed && !opts.BackfillScopes && !opts.PruneInbox && !opts.ConsolidateCommits && !opts.UnquarantineSigned {
 		opts.BackfillScopes = true
 		opts.PruneInbox = true
 		opts.ConsolidateCommits = true
@@ -181,7 +187,7 @@ func RunFromDBPath(ctx context.Context, dbPath string, embedder brain.Embedder, 
 			return nil, fmt.Errorf("open read-only vault: %w", oErr)
 		}
 		defer roDB.Close()
-		return runMaintenance(ctx, nil, nil, roDB, opts)
+		return runMaintenance(ctx, nil, nil, roDB, dbPath, opts)
 	}
 
 	dbDir := filepath.Dir(dbPath)
@@ -206,7 +212,7 @@ func RunFromDBPath(ctx context.Context, dbPath string, embedder brain.Embedder, 
 	mgr := brain.NewManager(store, embedder, scratchpad.NewMemoryScratchpad())
 	defer mgr.Close()
 
-	return runMaintenance(ctx, mgr, store, store.DB(), opts)
+	return runMaintenance(ctx, mgr, store, store.DB(), dbPath, opts)
 }
 
 // RunWithStore executes safe vault maintenance against an already-opened SQLiteStore.
@@ -240,10 +246,10 @@ func RunWithStore(ctx context.Context, mgr *brain.Manager, store *sqlite.SQLiteS
 		}
 	}
 
-	return runMaintenance(ctx, mgr, store, store.DB(), opts)
+	return runMaintenance(ctx, mgr, store, store.DB(), store.DBPath(), opts)
 }
 
-func runMaintenance(ctx context.Context, mgr *brain.Manager, store *sqlite.SQLiteStore, db *sql.DB, opts Options) (*Report, error) {
+func runMaintenance(ctx context.Context, mgr *brain.Manager, store *sqlite.SQLiteStore, db *sql.DB, dbPath string, opts Options) (*Report, error) {
 	rep := &Report{
 		Project: opts.Project,
 		DryRun:  opts.DryRun,
@@ -253,6 +259,12 @@ func runMaintenance(ctx context.Context, mgr *brain.Manager, store *sqlite.SQLit
 	if opts.BackfillScopes || opts.PruneInbox || opts.UnquarantineSigned {
 		_, _, indexedRoots, _ := sqlite.QueryScopeInferenceMaps(ctx, db)
 		repoIdx = buildRepoIndex(ctx, opts.RepoDir, indexedRoots)
+	}
+
+	if opts.SealLegacyUnhashed {
+		if err := executeSealLegacyUnhashed(ctx, store, db, dbPath, opts, rep); err != nil {
+			return nil, err
+		}
 	}
 
 	var dryRunBackfilledScopes map[string]string
@@ -296,6 +308,29 @@ func runMaintenance(ctx context.Context, mgr *brain.Manager, store *sqlite.SQLit
 	}
 
 	return rep, nil
+}
+
+// --- 0. --seal-legacy-unhashed ---
+
+func executeSealLegacyUnhashed(ctx context.Context, store *sqlite.SQLiteStore, db *sql.DB, dbPath string, opts Options, rep *Report) error {
+	if opts.DryRun || store == nil {
+		sessions, rows, previews, err := sqlite.PreviewLegacyUnhashed(ctx, db, dbPath)
+		if err != nil {
+			return err
+		}
+		rep.LegacySessionsSealed = sessions
+		rep.LegacyRowsSealed = rows
+		rep.LegacySealPreviews = previews
+		return nil
+	}
+	sessions, rows, previews, err := store.SealLegacyUnhashedTx(ctx)
+	if err != nil {
+		return err
+	}
+	rep.LegacySessionsSealed = sessions
+	rep.LegacyRowsSealed = rows
+	rep.LegacySealPreviews = previews
+	return nil
 }
 
 // --- 1. --backfill-scopes ---

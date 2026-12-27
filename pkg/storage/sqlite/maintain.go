@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -22,6 +23,14 @@ type ScopeUpdate struct {
 	ID        string
 	SessionID string
 	NewScope  string
+}
+
+// LegacySealPreview describes one session with contiguous leading pre-v1 unhashed rows
+// eligible to be sealed into the session's Merkle chain.
+type LegacySealPreview struct {
+	SessionID    string `json:"session_id"`
+	UnhashedRows int    `json:"unhashed_rows"`
+	HasV3Anchor  bool   `json:"has_v3_anchor"`
 }
 
 // DBPath returns the filesystem path (or :memory:) backing this SQLiteStore.
@@ -751,4 +760,333 @@ func (s *SQLiteStore) rechainSessionTx(tx *sql.Tx, sessionID string) error {
 		return fmt.Errorf("merkle epoch truncation detected: v2 head node %s referenced by MERKLE_EPOCH_V3 anchor is missing in session %q", anchor.PrevV2HeadNodeID, sessionID)
 	}
 	return nil
+}
+
+type legacyRowData struct {
+	id, sid, category, content, prevHash, storedHash, nodeScope string
+	createdAtNano                                               int64
+}
+
+type sqlQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func queryMerkleEpochQ(ctx context.Context, q sqlQuerier, sessionID string) (*MerkleEpochAnchor, error) {
+	var a MerkleEpochAnchor
+	err := q.QueryRowContext(ctx, `
+		SELECT session_id, epoch, prev_v2_head_hash, prev_v2_head_node_id, prev_v2_head_created_at,
+		       anchor_hash, signature, public_key, created_at
+		FROM merkle_epochs
+		WHERE session_id = ?
+	`, sessionID).Scan(
+		&a.SessionID, &a.Epoch, &a.PrevV2HeadHash, &a.PrevV2HeadNodeID, &a.PrevV2HeadCreated,
+		&a.AnchorHash, &a.Signature, &a.PublicKey, &a.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func validateLegacySession(ctx context.Context, q sqlQuerier, sessionID, diskPub string, fileBacked bool) (*MerkleEpochAnchor, []legacyRowData, int, error) {
+	anchor, err := queryMerkleEpochQ(ctx, q, sessionID)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("load merkle epoch anchor for session %q: %w", sessionID, err)
+	}
+
+	var metaVerVal string
+	hasMetaVer := false
+	metaVer := 0
+	if mErr := q.QueryRowContext(ctx, `SELECT value FROM vault_metadata WHERE key = ?`, metaEpochVersionKey).Scan(&metaVerVal); mErr == nil {
+		hasMetaVer = true
+		parsed, pErr := parseIntStrict(metaVerVal)
+		if pErr != nil {
+			return nil, nil, 0, fmt.Errorf("tampered vault_metadata.%s value %q", metaEpochVersionKey, metaVerVal)
+		}
+		metaVer = parsed
+	} else if !errors.Is(mErr, sql.ErrNoRows) {
+		return nil, nil, 0, fmt.Errorf("query vault_metadata.%s: %w", metaEpochVersionKey, mErr)
+	}
+	var metaAnchor string
+	if mErr := q.QueryRowContext(ctx, `SELECT value FROM vault_metadata WHERE key = ?`, metaSessionAnchorPref+sessionID).Scan(&metaAnchor); mErr != nil && !errors.Is(mErr, sql.ErrNoRows) {
+		return nil, nil, 0, fmt.Errorf("query vault_metadata anchor for session %q: %w", sessionID, mErr)
+	}
+	metaAnchor = strings.TrimSpace(metaAnchor)
+
+	if anchor == nil && metaAnchor != "" {
+		return nil, nil, 0, fmt.Errorf("merkle epoch rollback detected: MERKLE_EPOCH_V3 anchor missing for session %q", sessionID)
+	}
+	if anchor == nil && pqc.IsCNSA2Strict() {
+		return nil, nil, 0, fmt.Errorf("legacy unanchored session %q requires MERKLE_EPOCH_V3 migration under %s=1", sessionID, pqc.CNSA2StrictEnv)
+	}
+	if anchor != nil {
+		if hasMetaVer && metaVer < MerkleEpochV3 {
+			return nil, nil, 0, fmt.Errorf("merkle epoch rollback detected: vault_metadata.%s=%d < %d", metaEpochVersionKey, metaVer, MerkleEpochV3)
+		}
+		if metaAnchor != "" && metaAnchor != anchor.AnchorHash {
+			return nil, nil, 0, fmt.Errorf("merkle epoch rollback detected: anchor hash mismatch against vault_metadata for session %q", sessionID)
+		}
+		var metaPub string
+		if mErr := q.QueryRowContext(ctx, `SELECT value FROM vault_metadata WHERE key = ?`, metaEpochPubKeyKey).Scan(&metaPub); mErr != nil && !errors.Is(mErr, sql.ErrNoRows) {
+			return nil, nil, 0, fmt.Errorf("query vault_metadata.%s: %w", metaEpochPubKeyKey, mErr)
+		}
+		if err := verifyAnchorSignatureOnly(anchor, metaPub); err != nil {
+			return nil, nil, 0, err
+		}
+		if fileBacked && diskPub == "" {
+			return nil, nil, 0, fmt.Errorf("refusing to seal/re-sign MERKLE_EPOCH_V3 anchor for session %q: vault epoch key %s is missing", sessionID, merkleEpochKeyFilename)
+		}
+		if diskPub != "" && !strings.EqualFold(diskPub, anchor.PublicKey) {
+			return nil, nil, 0, fmt.Errorf("MERKLE_EPOCH_V3 public key mismatch against vault disk key for session %q", sessionID)
+		}
+		if anchor.PrevV2HeadNodeID == "" {
+			return nil, nil, 0, fmt.Errorf("merkle integrity violation in pure-v3 session %q: refusing to seal unhashed row without v2 prefix", sessionID)
+		}
+	}
+
+	rows, err := q.QueryContext(ctx, `
+		SELECT id, session_id, category, content, created_at, prev_hash, hash, scope
+		FROM memory_nodes
+		WHERE session_id = ?
+		ORDER BY created_at ASC, rowid ASC
+	`, sessionID)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	var list []legacyRowData
+	for rows.Next() {
+		var r legacyRowData
+		var ns sql.NullString
+		if err := rows.Scan(&r.id, &r.sid, &r.category, &r.content, &r.createdAtNano, &r.prevHash, &r.storedHash, &ns); err != nil {
+			rows.Close()
+			return nil, nil, 0, err
+		}
+		r.nodeScope = ns.String
+		list = append(list, r)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, 0, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, 0, err
+	}
+
+	seenHashed := false
+	unhashedCount := 0
+	inV3 := false
+	sawAnchorHead := anchor == nil
+	expectedPrevHash := legacyGenesisHash
+
+	for _, r := range list {
+		prevEmpty := r.prevHash == ""
+		hashEmpty := r.storedHash == ""
+		if prevEmpty != hashEmpty {
+			return nil, nil, 0, fmt.Errorf("merkle integrity violation at node %s: half-hashed row rejected in session %q", r.id, sessionID)
+		}
+		if prevEmpty && hashEmpty {
+			if seenHashed {
+				return nil, nil, 0, fmt.Errorf("merkle integrity violation at node %s: interior unhashed row rejected in session %q", r.id, sessionID)
+			}
+			unhashedCount++
+			continue
+		}
+		seenHashed = true
+
+		if anchor == nil {
+			if len(r.storedHash) == 128 {
+				return nil, nil, 0, fmt.Errorf("merkle epoch rollback detected at node %s: v3 SHA-512 record present without MERKLE_EPOCH_V3 anchor", r.id)
+			}
+			if r.prevHash != expectedPrevHash {
+				return nil, nil, 0, fmt.Errorf("cryptographic chain break at node %s: expected prev_hash %s, got %s", r.id, expectedPrevHash, r.prevHash)
+			}
+			computed := computeNodeHashScoped(r.prevHash, r.id, r.sid, r.nodeScope, r.category, r.content, r.createdAtNano)
+			if computed != r.storedHash {
+				return nil, nil, 0, fmt.Errorf("tamper detected at node %s: expected hash %s, stored hash %s", r.id, computed, r.storedHash)
+			}
+			expectedPrevHash = r.storedHash
+			continue
+		}
+		if !inV3 {
+			if len(r.storedHash) != 64 {
+				return nil, nil, 0, fmt.Errorf("merkle epoch violation at node %s: expected legacy v1/v2 SHA-256 hash prior to MERKLE_EPOCH_V3 anchor", r.id)
+			}
+			if r.prevHash != expectedPrevHash {
+				return nil, nil, 0, fmt.Errorf("cryptographic chain break at node %s: expected prev_hash %s, got %s", r.id, expectedPrevHash, r.prevHash)
+			}
+			computed := computeNodeHashScoped(r.prevHash, r.id, r.sid, r.nodeScope, r.category, r.content, r.createdAtNano)
+			if computed != r.storedHash {
+				return nil, nil, 0, fmt.Errorf("tamper detected at node %s: expected hash %s, stored hash %s", r.id, computed, r.storedHash)
+			}
+			if r.id == anchor.PrevV2HeadNodeID {
+				if r.storedHash != anchor.PrevV2HeadHash || r.createdAtNano != anchor.PrevV2HeadCreated {
+					return nil, nil, 0, fmt.Errorf("merkle epoch tamper detected at v2 head node %s: does not match signed MERKLE_EPOCH_V3 anchor", r.id)
+				}
+				sawAnchorHead = true
+				inV3 = true
+				expectedPrevHash = anchor.AnchorHash
+			} else {
+				expectedPrevHash = r.storedHash
+			}
+			continue
+		}
+		if len(r.storedHash) != 128 {
+			return nil, nil, 0, fmt.Errorf("merkle epoch rollback detected at node %s: non-v3 hash after MERKLE_EPOCH_V3 anchor", r.id)
+		}
+		if r.prevHash != expectedPrevHash {
+			return nil, nil, 0, fmt.Errorf("cryptographic chain break at node %s: expected prev_hash %s, got %s", r.id, expectedPrevHash, r.prevHash)
+		}
+		computed := computeNodeHashV3(r.prevHash, r.id, r.sid, r.nodeScope, r.category, r.content, r.createdAtNano)
+		if computed != r.storedHash {
+			return nil, nil, 0, fmt.Errorf("tamper detected at node %s: expected hash %s, stored hash %s", r.id, computed, r.storedHash)
+		}
+		expectedPrevHash = r.storedHash
+	}
+
+	if anchor != nil && !sawAnchorHead {
+		return nil, nil, 0, fmt.Errorf("merkle epoch truncation detected: v2 head node %s referenced by MERKLE_EPOCH_V3 anchor is missing in session %q", anchor.PrevV2HeadNodeID, sessionID)
+	}
+	return anchor, list, unhashedCount, nil
+}
+
+func querySessionsWithUnhashedQ(ctx context.Context, q sqlQuerier) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `
+		SELECT DISTINCT session_id
+		FROM memory_nodes
+		WHERE prev_hash = '' AND hash = ''
+		ORDER BY session_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var sessions []string
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			return nil, err
+		}
+		if isMutableIndexSession(sid) {
+			continue
+		}
+		sessions = append(sessions, sid)
+	}
+	return sessions, rows.Err()
+}
+
+// PreviewLegacyUnhashed validates every session containing leading pre-v1 unhashed rows
+// read-only (including on-disk ML-DSA-87 epoch key verification when dbPath is file-backed)
+// and returns the exact sealing plan without mutating the database.
+func PreviewLegacyUnhashed(ctx context.Context, db *sql.DB, dbPath string) (int, int, []LegacySealPreview, error) {
+	fileBacked := isFileBackedDBPath(dbPath)
+	_, diskPub, err := loadExistingDiskEpochKeyAt(dbPath)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	sessions, err := querySessionsWithUnhashedQ(ctx, db)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	var previews []LegacySealPreview
+	totalRows := 0
+	for _, sid := range sessions {
+		anchor, _, unhashedCount, vErr := validateLegacySession(ctx, db, sid, diskPub, fileBacked)
+		if vErr != nil {
+			return 0, 0, nil, vErr
+		}
+		if unhashedCount == 0 {
+			continue
+		}
+		totalRows += unhashedCount
+		previews = append(previews, LegacySealPreview{
+			SessionID:    sid,
+			UnhashedRows: unhashedCount,
+			HasV3Anchor:  anchor != nil,
+		})
+	}
+	return len(previews), totalRows, previews, nil
+}
+
+// SealLegacyUnhashedTx atomically validates all sessions with unhashed rows inside a single
+// write transaction, cryptographically seals contiguous leading pre-v1 unhashed rows as v2,
+// recomputes the v2 prefix and v3 suffix, and re-signs affected MERKLE_EPOCH_V3 anchors with
+// the vault's local ML-DSA-87 key. Never alters content, scope, created_at, or authority_tier.
+func (s *SQLiteStore) SealLegacyUnhashedTx(ctx context.Context) (int, int, []LegacySealPreview, error) {
+	fileBacked := isFileBackedDBPath(s.dbPath)
+	diskPub, err := s.loadExistingDiskEpochPubHex()
+	if err != nil {
+		return 0, 0, nil, err
+	}
+
+	var previews []LegacySealPreview
+	totalRows := 0
+	err = s.RunWriteTx(ctx, func(tx *sql.Tx) error {
+		sessions, sErr := querySessionsWithUnhashedQ(ctx, tx)
+		if sErr != nil {
+			return sErr
+		}
+		for _, sid := range sessions {
+			anchor, list, unhashedCount, vErr := validateLegacySession(ctx, tx, sid, diskPub, fileBacked)
+			if vErr != nil {
+				return vErr
+			}
+			if unhashedCount == 0 {
+				continue
+			}
+
+			expectedPrevHash := legacyGenesisHash
+			inV3 := false
+			for _, r := range list {
+				var newPrev, newHash string
+				if anchor == nil {
+					newPrev = expectedPrevHash
+					newHash = computeNodeHashScoped(newPrev, r.id, r.sid, r.nodeScope, r.category, r.content, r.createdAtNano)
+					expectedPrevHash = newHash
+				} else if !inV3 {
+					newPrev = expectedPrevHash
+					newHash = computeNodeHashScoped(newPrev, r.id, r.sid, r.nodeScope, r.category, r.content, r.createdAtNano)
+					if r.id == anchor.PrevV2HeadNodeID {
+						inV3 = true
+						if newHash != anchor.PrevV2HeadHash {
+							newAnchor, aErr := s.createMerkleEpochV3AnchorTx(tx, sid, r.id, newHash, r.createdAtNano)
+							if aErr != nil {
+								return aErr
+							}
+							expectedPrevHash = newAnchor.AnchorHash
+						} else {
+							expectedPrevHash = anchor.AnchorHash
+						}
+					} else {
+						expectedPrevHash = newHash
+					}
+				} else {
+					newPrev = expectedPrevHash
+					newHash = computeNodeHashV3(newPrev, r.id, r.sid, r.nodeScope, r.category, r.content, r.createdAtNano)
+					expectedPrevHash = newHash
+				}
+
+				if newPrev != r.prevHash || newHash != r.storedHash {
+					if _, uErr := tx.Exec(`UPDATE memory_nodes SET prev_hash = ?, hash = ? WHERE id = ?`, newPrev, newHash, r.id); uErr != nil {
+						return uErr
+					}
+				}
+			}
+
+			totalRows += unhashedCount
+			previews = append(previews, LegacySealPreview{
+				SessionID:    sid,
+				UnhashedRows: unhashedCount,
+				HasV3Anchor:  anchor != nil,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	return len(previews), totalRows, previews, nil
 }
