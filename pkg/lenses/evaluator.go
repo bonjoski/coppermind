@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	reFileLineRef = regexp.MustCompile(`[A-Za-z0-9_./-]+\.(?:go|py|rs|kt|swift|ts|js|sh|yaml|yml|json|sql|rb|c|h):\d+`)
+	reFileLineRef = regexp.MustCompile(`[A-Za-z0-9_./-]+\.(?:go|py|rs|kts|kt|swift|tsx|ts|jsx|mjs|js|sh|toml|pbxproj|gradle|xml|plist|proto|tf|hcl|css|html|zig|yaml|yml|json|sql|md|rb|c|h)(?::L?\d+(?:-L?\d+)?|#L\d+(?:-L?\d+)?)`)
 	reCLIFlag     = regexp.MustCompile(`\s--[a-zA-Z0-9][a-zA-Z0-9_-]*`)
 )
 
@@ -187,22 +187,11 @@ func parseAndSanitizeResponse(content string) (*ModelResponse, error) {
 			f.Summary = secSum.SanitizedText
 		}
 
-		secEv, err := security.SanitizeMemory(normEvidence)
-		if err != nil {
-			f.Evidence = "[REDACTED_PRIVATE_KEY]"
-		} else {
-			f.Evidence = secEv.SanitizedText
-		}
-
-		secPoC, err := security.SanitizeMemory(normPoC)
-		if err != nil {
-			f.PoC = "[REDACTED_PRIVATE_KEY]"
-		} else {
-			f.PoC = secPoC.SanitizedText
-		}
-
+		f.Evidence = sanitizeAuxiliaryField(normEvidence)
+		f.PoC = sanitizeAuxiliaryField(normPoC)
 		f.EntryPoint = normEntryPoint
 		f.SiblingInconsistency = normSiblingInconsistency
+		sanitizeFindingAuxiliaryFields(&f)
 
 		// 4. Enforce PoC gate for differential security and exploit findings regardless of lens.
 		if f.Category == "differential_auth" || f.Category == "unintended_side_effect" || f.Category == "sink_injection" || f.Category == "exploit" {
@@ -220,11 +209,7 @@ func parseAndSanitizeResponse(content string) (*ModelResponse, error) {
 		if clean == "" {
 			continue
 		}
-		if secSurf, sErr := security.SanitizeMemory(clean); sErr == nil {
-			clean = secSurf.SanitizedText
-		} else {
-			clean = "[REDACTED_PRIVATE_KEY]"
-		}
+		clean = sanitizeAuxiliaryField(clean)
 		sanitizedSurfaces = append(sanitizedSurfaces, clean)
 	}
 
@@ -271,7 +256,7 @@ func sanitizeRunes(input string) string {
 	normalized := norm.NFKC.String(input)
 	var sb strings.Builder
 	for _, r := range normalized {
-		if (r >= 0x200B && r <= 0x200F) || r == 0xFEFF || (r < 0x20 && r != '\n' && r != '\t' && r != '\r') {
+		if (r >= 0x200B && r <= 0x200F) || r == 0xFEFF || (r >= 0xE0000 && r <= 0xE007F) || (r < 0x20 && r != '\n' && r != '\t' && r != '\r') {
 			continue
 		}
 		sb.WriteRune(r)

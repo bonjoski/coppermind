@@ -4,7 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 
 	"golang.org/x/text/unicode/norm"
@@ -13,7 +16,17 @@ import (
 var (
 	// ErrSecretRejected is returned when a payload is determined to be a raw credential or private key.
 	ErrSecretRejected = errors.New("security policy violation: storing raw credentials or private keys in Coppermind memory is strictly forbidden")
+	// ErrPrivateKeyDetected identifies private key block rejections while remaining wrapped with ErrSecretRejected.
+	ErrPrivateKeyDetected = errors.New("private key block detected")
 )
+
+// RedactionLabel returns a truthful, typed placeholder for a sanitization error.
+func RedactionLabel(err error) string {
+	if errors.Is(err, ErrPrivateKeyDetected) {
+		return "[REDACTED_PRIVATE_KEY]"
+	}
+	return "[REDACTED_HIGH_ENTROPY_SECRET]"
+}
 
 // SecretPattern defines a curated signature for credentials.
 type SecretPattern struct {
@@ -67,6 +80,12 @@ var builtinPatterns = []SecretPattern{
 		Replacement: "[REDACTED_GITHUB_PAT]",
 	},
 	{
+		Name:        "GitLab Personal Access Token",
+		Regex:       regexp.MustCompile(`\bglpat-[a-zA-Z0-9_\-]{20,}\b`),
+		IsCritical:  false,
+		Replacement: "[REDACTED_GITLAB_TOKEN]",
+	},
+	{
 		Name:        "Slack Token",
 		Regex:       regexp.MustCompile(`\bxox[baprs]-[0-9a-zA-Z\-]{10,128}\b`),
 		IsCritical:  false,
@@ -80,7 +99,13 @@ var builtinPatterns = []SecretPattern{
 	},
 	{
 		Name:        "Database Connection Password",
-		Regex:       regexp.MustCompile(`\b((?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s]+:)([^@\s]+)(@[^\s"']+\b)`),
+		Regex:       regexp.MustCompile(`(?i)\b((?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s]*:)([^@\s]+)(@[^\s"']+\b)`),
+		IsCritical:  false,
+		Replacement: "${1}[REDACTED_PASSWORD]${3}",
+	},
+	{
+		Name:        "HTTP(S) URL Userinfo Password",
+		Regex:       regexp.MustCompile(`(?i)\b(https?:\/\/[^:/\s@]*:)([^@\s]+)(@[^\s"'<>]+)`),
 		IsCritical:  false,
 		Replacement: "${1}[REDACTED_PASSWORD]${3}",
 	},
@@ -110,9 +135,13 @@ type SanitizationResult struct {
 // zero-width/Plane-14-tag-normalized) regardless of total payload length.
 func CheckPrivateKeyBlock(input string) error {
 	cleaned := stripZeroWidthRunes(norm.NFKC.String(input))
+	return checkPrivateKeyBlockNormalized(cleaned)
+}
+
+func checkPrivateKeyBlockNormalized(cleaned string) error {
 	upper := strings.ToUpper(cleaned)
 	if strings.Contains(upper, "-----BEGIN") && strings.Contains(upper, "PRIVATE KEY") {
-		return fmt.Errorf("%w: private key block detected", ErrSecretRejected)
+		return fmt.Errorf("%w: %w", ErrSecretRejected, ErrPrivateKeyDetected)
 	}
 	return nil
 }
@@ -125,7 +154,7 @@ func SanitizeMemory(input string) (*SanitizationResult, error) {
 
 	trimmed := strings.TrimSpace(cleanedInput)
 	if len(trimmed) == 0 {
-		return &SanitizationResult{SanitizedText: input}, nil
+		return &SanitizationResult{SanitizedText: cleanedInput}, nil
 	}
 
 	result := &SanitizationResult{
@@ -133,7 +162,7 @@ func SanitizeMemory(input string) (*SanitizationResult, error) {
 	}
 
 	// 1. Check for standalone private key blocks (all variants including PGP/OpenSSH) (ADV-03)
-	if err := CheckPrivateKeyBlock(cleanedInput); err != nil {
+	if err := checkPrivateKeyBlockNormalized(cleanedInput); err != nil {
 		return nil, err
 	}
 
@@ -157,93 +186,530 @@ func SanitizeMemory(input string) (*SanitizationResult, error) {
 		}
 	}
 
+	// 3b. Fail-closed URL pass (Option A): exempts only strict credential-free docs URLs and
+	// benign non-sensitive URLs; rejects/redacts any URL containing %, ;, [, ], unredacted @,
+	// credential prefixes, sensitive query/fragment keys, opaque blobs, or URL-wide split secrets.
+	result.SanitizedText = redactUnsafeURLs(result.SanitizedText, &result.RedactedCount, &result.DetectedTypes)
+
 	// 4. Code-aware sliding-window entropy scanning to defeat padding dilution attacks (ADV-02)
 	// while avoiding false-positive clobbering of legitimate code expressions, enum constants,
 	// import paths, and noreply git emails inside real source diffs.
-	words := strings.Fields(result.SanitizedText)
-	for _, word := range words {
-		if isBenignStructuredToken(word) {
-			continue
+	// Replaces each whitespace word in-place (longest-first within a word) to avoid stale-snapshot
+	// prefix truncation or duplicate double-counting.
+	result.SanitizedText = reNonSpaceToken.ReplaceAllStringFunc(result.SanitizedText, func(word string) string {
+		if reExactRedactedToken.MatchString(strings.Trim(word, "\"',;:=(){}<>`")) {
+			return word
 		}
+		trimmedWord := strings.Trim(word, "\"',;:=()[]{}<>`")
+		if isBenignStructuredToken(word) || isBenignCodeLocationOrIdentifier(trimmedWord) {
+			return word
+		}
+		var toRedact []string
+		seenCand := make(map[string]bool)
 		for _, sub := range splitCodeTokens(word) {
 			candidate := strings.Trim(sub, `"',;:=()[]{}<>!@#$%^&*?~`+"`")
-			if len(candidate) < 24 || strings.Contains(candidate, "[REDACTED_") {
+			if candidate == "" || seenCand[candidate] || reExactRedactedTokenInner.MatchString(candidate) {
 				continue
 			}
-			if isBenignCodeLocationOrIdentifier(candidate) {
+			if isBenignStructuredToken(candidate) || isBenignCodeLocationOrIdentifier(candidate) {
 				continue
 			}
-			if hasHighEntropySegment(candidate, 24, 4.3) && hasSecretCharMix(candidate) {
-				result.SanitizedText = strings.ReplaceAll(result.SanitizedText, candidate, "[REDACTED_HIGH_ENTROPY_SECRET]")
+			if hasCredentialPrefix(candidate) || (len(candidate) >= 24 && hasHighEntropySegment(candidate, 24, 4.3) && hasSecretCharMix(candidate)) {
+				seenCand[candidate] = true
+				toRedact = append(toRedact, candidate)
+			}
+		}
+		if len(toRedact) == 0 {
+			return word
+		}
+		sort.Slice(toRedact, func(i, j int) bool { return len(toRedact[i]) > len(toRedact[j]) })
+		out := word
+		for _, cand := range toRedact {
+			if strings.Contains(out, cand) {
+				out = strings.ReplaceAll(out, cand, "[REDACTED_HIGH_ENTROPY_SECRET]")
 				result.RedactedCount++
 				result.DetectedTypes = append(result.DetectedTypes, "High-Entropy Secret")
 			}
 		}
-	}
+		return out
+	})
 
 	return result, nil
 }
 
+const (
+	benignFileExtensions = `(?:go|py|rs|kts|kt|swift|tsx|ts|jsx|mjs|js|sh|toml|pbxproj|gradle|xml|plist|proto|tf|hcl|css|html|zig|yaml|yml|json|sql|md|rb|c|h)`
+	benignFileSuffix     = `(?::(?:[A-Za-z0-9_.*()-]+(?::L?\d+(?:-L?\d+)?)?|L?\d+(?:-L?\d+)?))?(?:#L\d+(?:-L?\d+)?)?`
+)
+
 var (
-	rePureAlphaIdent = regexp.MustCompile(`^[A-Za-z_]+$`)
-	reGitHubNoreply  = regexp.MustCompile(`(?i)^[0-9]+\+[a-z0-9-]+@users\.noreply\.github\.com$`)
-	reCodeImportPath = regexp.MustCompile(`^(?:https?://)?(?:github\.com|gitlab\.com|golang\.org|gopkg\.in|modernc\.org|google\.golang\.org)/[A-Za-z0-9._/\-]+$`)
-	reFileSymbolRef  = regexp.MustCompile(`^[A-Za-z0-9_./-]+\.(?:go|py|rs|kt|swift|ts|js|sh|yaml|yml|json|sql|md|rb|c|h)(?::[A-Za-z0-9_.*()-]+)?$`)
-	reKebabFilename  = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)+\.(?:go|py|rs|kt|swift|ts|js|sh|yaml|yml|json|sql|md|rb|c|h)$`)
+	rePureAlphaIdent          = regexp.MustCompile(`^[A-Za-z_]+$`)
+	rePureHex                 = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+	rePureBase64              = regexp.MustCompile(`^[A-Za-z0-9+/=]+$`)
+	reGitHubNoreply           = regexp.MustCompile(`(?i)^[0-9]+\+[a-z0-9-]+@users\.noreply\.github\.com$`)
+	reCodeImportPath          = regexp.MustCompile(`^(?:https?://)?(?:github\.com|gitlab\.com|golang\.org|gopkg\.in|modernc\.org|google\.golang\.org)/[A-Za-z0-9._/\-]+$`)
+	reFileSymbolRef           = regexp.MustCompile(`^[A-Za-z0-9_./-]+\.` + benignFileExtensions + benignFileSuffix + `$`)
+	reKebabFilename           = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)+\.` + benignFileExtensions + `$`)
+	reTrailingExt             = regexp.MustCompile(`(?:\.[A-Za-z0-9_~-]{1,16})+[.]*$`)
+	reURLToken                = regexp.MustCompile(`(?i)(?:https?|postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^\s"'<>(){}` + "`" + `]+`)
+	reBenignURLFragment       = regexp.MustCompile(`^(?:L\d+(?:-L?\d+)?|[a-z0-9]+(?:-[a-z0-9]+)*)$`)
+	reNonSpaceToken           = regexp.MustCompile(`\S+`)
+	reExactRedactedToken      = regexp.MustCompile(`^\[REDACTED_(?:PRIVATE_KEY|AWS_KEY|ANTHROPIC_KEY|OPENAI_KEY|GOOGLE_KEY|GITHUB_TOKEN|GITHUB_PAT|GITLAB_TOKEN|SLACK_TOKEN|JWT|PASSWORD|BEARER_TOKEN|CREDENTIAL|HIGH_ENTROPY_SECRET|SECURITY_POLICY_VIOLATION)\]$`)
+	reExactRedactedTokenInner = regexp.MustCompile(`^REDACTED_(?:PRIVATE_KEY|AWS_KEY|ANTHROPIC_KEY|OPENAI_KEY|GOOGLE_KEY|GITHUB_TOKEN|GITHUB_PAT|GITLAB_TOKEN|SLACK_TOKEN|JWT|PASSWORD|BEARER_TOKEN|CREDENTIAL|HIGH_ENTROPY_SECRET|SECURITY_POLICY_VIOLATION)$`)
+	reCredentialPrefix        = regexp.MustCompile(`(?:(?:AKIA|ASIA)[0-9A-Z]{12,}|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_\-]{8,}|xox[baprs]-[A-Za-z0-9_\-]{8,}|AIza[0-9A-Za-z_\-]{16,}|eyJ[A-Za-z0-9_\-]{10,})|(?:^|[^A-Za-z0-9])sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_\-]{4,}|[A-Za-z0-9_\-]{12,})`)
+
+	sensitiveQueryKeyExact = map[string]struct{}{
+		"token": {}, "key": {}, "apikey": {}, "sig": {}, "signature": {},
+		"secret": {}, "auth": {}, "authorization": {}, "password": {},
+		"passwd": {}, "pwd": {}, "pass": {}, "cred": {}, "credential": {}, "credentials": {},
+		"cookie": {}, "cookies": {}, "session": {}, "sessionid": {}, "sess": {},
+		"sid": {}, "jsessionid": {}, "phpsessid": {}, "sessiontoken": {},
+		"apisecret": {}, "privatekey": {}, "csrftoken": {}, "xsrftoken": {},
+		"jwt": {}, "bearer": {}, "nonce": {}, "oauth": {},
+	}
+	sensitiveQueryKeyCompound = map[string]struct{}{
+		"apikey": {}, "accesskey": {}, "secretkey": {}, "apisecret": {}, "privatekey": {},
+		"accesstoken": {}, "authtoken": {}, "idtoken": {}, "refreshtoken": {},
+		"sessiontoken": {}, "csrftoken": {}, "xsrftoken": {}, "clientsecret": {},
+		"sessionid": {}, "jsessionid": {}, "phpsessid": {},
+		"xamzsignature": {}, "xamzcredential": {}, "xamzsecuritytoken": {},
+	}
 )
 
 func isBenignStructuredToken(word string) bool {
-	trimmed := strings.Trim(word, `"',;:=()[]{}<>`)
+	trimmed := strings.Trim(word, "\"',;:=()[]{}<>`")
 	if reGitHubNoreply.MatchString(trimmed) {
 		return true
 	}
 	if reCodeImportPath.MatchString(trimmed) && !strings.Contains(trimmed, "@") && !strings.Contains(trimmed, "?") {
-		// Reject import-path exemption if any path segment (or the slash-stripped tail)
-		// looks like an embedded opaque secret (defeats multi-segment <20-char splits).
-		segs := strings.Split(trimmed, "/")
-		var suspiciousTail strings.Builder
-		for _, seg := range segs {
-			if len(seg) >= 12 && !rePureAlphaIdent.MatchString(seg) && hasSecretCharMix(seg) {
-				if len(seg) >= 20 && hasHighEntropySegment(seg, 20, 4.2) {
-					return false
-				}
-				suspiciousTail.WriteString(seg)
-			}
-		}
-		if tail := suspiciousTail.String(); len(tail) >= 24 && hasHighEntropySegment(tail, 24, 4.2) {
+		return hasSafePathSegments(strings.Split(trimmed, "/"), 24, true, false)
+	}
+	if strings.HasPrefix(trimmed, "https://") {
+		return isBenignDocsURL(trimmed)
+	}
+	return false
+}
+
+// isBenignDocsURL implements a strict default-deny allowlist for credential-free ASCII https://
+// documentation/advisory links: zero query strings, zero percent-encoding, zero userinfo, zero
+// matrix ';', zero brackets, and only simple section/#L line-range fragments.
+func isBenignDocsURL(s string) bool {
+	if !strings.HasPrefix(s, "https://") || len(s) > 512 {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x21 || r > 0x7E {
 			return false
 		}
+	}
+	if strings.ContainsAny(s, "?@%;\\[]=&,!") {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.RawQuery != "" {
+		return false
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return false
+	}
+	if !isValidDocsHostname(u.Hostname()) {
+		return false
+	}
+	if hasUnsafeURLComponents(s) {
+		return false
+	}
+	if u.Fragment != "" {
+		if len(u.Fragment) > 64 || !reBenignURLFragment.MatchString(u.Fragment) {
+			return false
+		}
+		if hasCredentialPrefix(u.Fragment) || isOpaqueHexOrBase64Segment(u.Fragment, 24) {
+			return false
+		}
+	}
+	return true
+}
+
+// redactUnsafeURLs fails closed on any non-allowlisted URL containing encoding/delimiter tricks
+// (%, ;, [, ]), unredacted userinfo (@), credential prefixes, sensitive query/fragment keys,
+// opaque blobs, or URL-wide split secrets across path/query/fragment/bare-key components.
+func redactUnsafeURLs(text string, redactedCount *int, detectedTypes *[]string) string {
+	if !strings.Contains(text, "://") {
+		return text
+	}
+	return reURLToken.ReplaceAllStringFunc(text, func(cand string) string {
+		rawCand := strings.TrimRight(cand, ";.,")
+		trailing := cand[len(rawCand):]
+		if isBenignStructuredToken(rawCand) {
+			return cand
+		}
+		scrubbed := rawCand
+		if schemeIdx := strings.Index(rawCand, "://"); schemeIdx >= 0 {
+			afterScheme := rawCand[schemeIdx+3:]
+			authEnd := len(afterScheme)
+			if i := strings.IndexAny(afterScheme, "/?#"); i >= 0 {
+				authEnd = i
+			}
+			rawAuth := afterScheme[:authEnd]
+			if strings.Contains(rawAuth, ":[REDACTED_PASSWORD]@") {
+				scrubbedAuth := strings.Replace(rawAuth, ":[REDACTED_PASSWORD]@", ":", 1)
+				scrubbed = rawCand[:schemeIdx+3] + scrubbedAuth + afterScheme[authEnd:]
+			}
+		}
+		if strings.ContainsAny(scrubbed, "%;[]") || strings.Contains(scrubbed, "@") || hasCredentialPrefix(rawCand) || hasUnsafeURLComponents(rawCand) {
+			*redactedCount++
+			*detectedTypes = append(*detectedTypes, "High-Entropy Secret")
+			return "[REDACTED_HIGH_ENTROPY_SECRET]" + trailing
+		}
+		return cand
+	})
+}
+
+func hasUnsafeURLComponents(rawCand string) bool {
+	schemeIdx := strings.Index(rawCand, "://")
+	if schemeIdx < 0 {
+		return false
+	}
+	afterScheme := rawCand[schemeIdx+3:]
+	beforeFrag, rawFrag, hasFrag := strings.Cut(afterScheme, "#")
+	beforeQuery, rawQuery, hasQuery := strings.Cut(beforeFrag, "?")
+	rawAuth, rawPath, hasPath := strings.Cut(beforeQuery, "/")
+
+	var suspiciousTail strings.Builder
+	rawHostPort := rawAuth
+	if atIdx := strings.LastIndexByte(rawAuth, '@'); atIdx >= 0 {
+		userPart, _, _ := strings.Cut(rawAuth[:atIdx], ":")
+		if isUnsafeURLPiece(userPart, &suspiciousTail) || (len(userPart) >= 16 && strings.ContainsAny(userPart, "+=") && rePureBase64.MatchString(userPart)) {
+			return true
+		}
+		rawHostPort = rawAuth[atIdx+1:]
+	}
+	rawHost := rawHostPort
+	if h, _, splitErr := net.SplitHostPort(rawHostPort); splitErr == nil {
+		rawHost = h
+	} else {
+		rawHost = strings.Trim(rawHostPort, "[]")
+	}
+	if rawHost != "" && !checkSafeDocsHostnameSecrets(rawHost, &suspiciousTail) {
 		return true
+	}
+
+	if hasPath && rawPath != "" {
+		if !checkSafePathSegments(strings.Split(rawPath, "/"), 24, true, true, &suspiciousTail) {
+			return true
+		}
+	}
+	if hasQuery && rawQuery != "" && hasUnsafeURLKVList(rawQuery, &suspiciousTail) {
+		return true
+	}
+	if hasFrag && rawFrag != "" && hasUnsafeURLKVList(rawFrag, &suspiciousTail) {
+		return true
+	}
+	return isSuspiciousConcatTail(suspiciousTail.String())
+}
+
+func hasUnsafeURLKVList(raw string, suspiciousTail *strings.Builder) bool {
+	for _, pair := range strings.FieldsFunc(raw, func(r rune) bool { return r == '&' || r == ';' || r == ',' || r == '?' }) {
+		if pair == "" {
+			continue
+		}
+		key, val, hasEq := strings.Cut(pair, "=")
+		if hasEq && len(val) >= 8 && isSensitiveQueryKey(key) {
+			return true
+		}
+		if isUnsafeURLPiece(key, suspiciousTail) {
+			return true
+		}
+		if hasEq && isUnsafeURLPiece(val, suspiciousTail) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnsafeURLPiece(piece string, suspiciousTail *strings.Builder) bool {
+	if piece == "" {
+		return false
+	}
+	if hasCredentialPrefix(piece) || (!isBenignSlugSegment(piece) && isOpaqueHexOrBase64Segment(piece, 24)) {
+		return true
+	}
+	if len(piece) >= 20 && hasHighEntropySegment(piece, 20, 4.2) && hasSecretCharMix(piece) {
+		return true
+	}
+	if len(piece) >= 12 && (rePureHex.MatchString(piece) || isHighEntropyAlphaOrURLToken(piece) || hasSecretCharMix(piece)) {
+		suspiciousTail.WriteString(piece)
+	}
+	return false
+}
+
+func checkSafeDocsHostnameSecrets(host string, suspiciousTail *strings.Builder) bool {
+	labels := strings.Split(host, ".")
+	for i, lbl := range labels {
+		if i == len(labels)-1 && len(labels) > 1 {
+			continue
+		}
+		if hasCredentialPrefix(lbl) || isOpaqueHexOrBase64Segment(lbl, 24) || (len(lbl) >= 20 && isHighEntropyAlphaOrURLToken(lbl)) {
+			return false
+		}
+		if len(lbl) >= 20 && hasHighEntropySegment(lbl, 20, 4.2) && hasSecretCharMix(lbl) {
+			return false
+		}
+		if len(lbl) >= 12 && (rePureHex.MatchString(lbl) || isHighEntropyAlphaOrURLToken(lbl) || hasSecretCharMix(lbl)) {
+			suspiciousTail.WriteString(lbl)
+		}
+	}
+	return true
+}
+
+func hasUnsafeDocsHostnameSecrets(host string) bool {
+	var suspiciousTail strings.Builder
+	if !checkSafeDocsHostnameSecrets(host, &suspiciousTail) {
+		return true
+	}
+	return isSuspiciousConcatTail(suspiciousTail.String())
+}
+
+func isValidDocsHostname(host string) bool {
+	if host == "" || len(host) > 253 || !strings.Contains(host, ".") {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for i, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for _, r := range lbl {
+			isLDH := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-'
+			if !isLDH {
+				return false
+			}
+		}
+		if i == len(labels)-1 && (len(lbl) < 2 || !isAllASCIIAlpha(lbl)) {
+			return false
+		}
+	}
+	return !hasUnsafeDocsHostnameSecrets(host)
+}
+
+// isSensitiveQueryKey checks exact segment tokens (splitting on '-', '_', '.', '[', ']', ':')
+// and normalized compound names (decoding percent-encoded keys like api%5Fkey) so session/nonce/
+// cookie/oauth/cred/jwt/bearer/bracketed keys are caught while author/keyword/design are preserved.
+func isSensitiveQueryKey(rawKey string) bool {
+	candidates := []string{strings.ToLower(rawKey)}
+	if unesc, err := url.QueryUnescape(rawKey); err == nil && unesc != rawKey {
+		candidates = append(candidates, strings.ToLower(unesc))
+	}
+	for _, k := range candidates {
+		parts := strings.FieldsFunc(k, func(r rune) bool {
+			return r == '-' || r == '_' || r == '.' || r == '[' || r == ']' || r == ':' || r == '/' || r == '?' || r == '!'
+		})
+		var joined strings.Builder
+		for _, p := range parts {
+			if _, ok := sensitiveQueryKeyExact[p]; ok {
+				return true
+			}
+			joined.WriteString(p)
+		}
+		if _, ok := sensitiveQueryKeyCompound[joined.String()]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCredentialPrefix(s string) bool {
+	return reCredentialPrefix.MatchString(s)
+}
+
+func isOpaqueHexOrBase64Segment(seg string, minLen int) bool {
+	if len(seg) < minLen || isAllDigits(seg) {
+		return false
+	}
+	if rePureHex.MatchString(seg) {
+		return true
+	}
+	if strings.ContainsAny(seg, "+=") && rePureBase64.MatchString(seg) {
+		return true
+	}
+	return hasHighEntropySegment(seg, minLen, 4.2) && hasSecretCharMix(seg)
+}
+
+func isSuspiciousConcatTail(tail string) bool {
+	if len(tail) < 24 {
+		return false
+	}
+	return rePureHex.MatchString(tail) || hasHighEntropySegment(tail, 24, 4.2)
+}
+
+func hasSafePathSegments(segs []string, minOpaqueLen int, allowKebab, allowSlug bool) bool {
+	var suspiciousTail strings.Builder
+	if !checkSafePathSegments(segs, minOpaqueLen, allowKebab, allowSlug, &suspiciousTail) {
+		return false
+	}
+	return !isSuspiciousConcatTail(suspiciousTail.String())
+}
+
+func checkSafePathSegments(segs []string, minOpaqueLen int, allowKebab, allowSlug bool, suspiciousTail *strings.Builder) bool {
+	for _, seg := range segs {
+		if seg == "" || reExactRedactedToken.MatchString(seg) {
+			continue
+		}
+		isPureHex12 := len(seg) >= 12 && rePureHex.MatchString(seg)
+		if rePureAlphaIdent.MatchString(seg) && !isHighEntropyAlphaOrURLToken(seg) && !isPureHex12 {
+			continue
+		}
+		if hasCredentialPrefix(seg) {
+			return false
+		}
+		if allowKebab && isBenignKebabFilenameSegment(seg) {
+			continue
+		}
+		if allowSlug && isBenignSlugSegment(seg) {
+			continue
+		}
+		base := reTrailingExt.ReplaceAllString(seg, "")
+		if isOpaqueHexOrBase64Segment(base, minOpaqueLen) || isOpaqueHexOrBase64Segment(seg, minOpaqueLen) {
+			return false
+		}
+		if firstDot := strings.IndexByte(seg, '.'); firstDot >= minOpaqueLen && isOpaqueHexOrBase64Segment(seg[:firstDot], minOpaqueLen) {
+			return false
+		}
+		if len(seg) >= 12 && (rePureHex.MatchString(seg) || hasSecretCharMix(seg) || isHighEntropyAlphaOrURLToken(seg)) {
+			suspiciousTail.WriteString(seg)
+		}
+	}
+	return true
+}
+
+// isHighEntropyAlphaOrURLToken identifies digit-free mixed-case opaque tokens (including 2-3 char
+// case runs like "ABcdefGHijklMNopqr-st") via a 16-char Shannon window threshold (3.95 bits) that
+// spares natural camelCase/PascalCase identifiers (e.g. "TestHostEval_Rejects...": 3.875 bits).
+func isHighEntropyAlphaOrURLToken(s string) bool {
+	if len(s) < 16 {
+		return false
+	}
+	var hasUpper, hasLower bool
+	for _, r := range s {
+		if r >= 'A' && r <= 'Z' {
+			hasUpper = true
+		} else if r >= 'a' && r <= 'z' {
+			hasLower = true
+		}
+	}
+	return hasUpper && hasLower && hasHighEntropyWindowOnly(s, 16, 3.95)
+}
+
+// hasHighEntropyWindowOnly checks strictly winLen-sized sliding windows (skipping the whole-string
+// entropy check that naturally inflates on long readable identifiers like "(*Type).LongMethodName").
+func hasHighEntropyWindowOnly(s string, winLen int, threshold float64) bool {
+	runes := []rune(s)
+	if len(runes) < winLen {
+		return shannonEntropyRunes(runes) >= threshold
+	}
+	for start := 0; start+winLen <= len(runes); start++ {
+		if shannonEntropyRunes(runes[start:start+winLen]) >= threshold {
+			return true
+		}
 	}
 	return false
 }
 
 // isBenignCodeLocationOrIdentifier returns true for pure alphabetic/underscore code identifiers
-// or file:symbol/file:line code references (such as "pkg/lenses/gitdiff.go:ReadLocalSiblingFiles"
-// or date-prefixed kebab-case doc/source filenames) that contain no opaque high-entropy secret segments.
+// or file:symbol/file:line/#Lline code references (such as "pkg/lenses/gitdiff.go:ReadLocalSiblingFiles"
+// or date-prefixed kebab-case doc/source filenames) that contain no credential prefixes or opaque secret segments.
 func isBenignCodeLocationOrIdentifier(s string) bool {
 	if rePureAlphaIdent.MatchString(s) || reGitHubNoreply.MatchString(s) {
 		return true
 	}
 	if reFileSymbolRef.MatchString(s) {
-		var suspiciousTail strings.Builder
-		for _, seg := range strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == ':' }) {
-			if rePureAlphaIdent.MatchString(seg) || isBenignKebabFilenameSegment(seg) {
-				continue
-			}
-			if len(seg) >= 12 && hasSecretCharMix(seg) {
-				if len(seg) >= 20 && hasHighEntropySegment(seg, 20, 4.2) {
-					return false
-				}
-				suspiciousTail.WriteString(seg)
-			}
-		}
-		if tail := suspiciousTail.String(); len(tail) >= 24 && hasHighEntropySegment(tail, 24, 4.2) {
+		if strings.ContainsAny(s, "?@") || hasCredentialPrefix(s) {
 			return false
 		}
-		return true
+		segs := strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == ':' || r == '#' })
+		return hasSafePathSegments(segs, 20, true, false)
 	}
 	return false
+}
+
+// isBenignSlugSegment allows human-readable hyphen/underscore URL path or fragment slugs
+// (e.g. "A01_2021-Broken_Access_Control", "www-project-top-ten") while rejecting random
+// mixed-case base64url strings and multi-part hex/alphanumeric tokens.
+func isBenignSlugSegment(seg string) bool {
+	if !strings.ContainsAny(seg, "-_") || strings.ContainsAny(seg, "+/=?@") || hasCredentialPrefix(seg) {
+		return false
+	}
+	parts := strings.FieldsFunc(seg, func(r rune) bool { return r == '-' || r == '_' })
+	if len(parts) < 2 {
+		return false
+	}
+	idx := 0
+	if len(parts) >= 4 &&
+		len(parts[0]) == 4 && isAllDigits(parts[0]) &&
+		len(parts[1]) == 2 && isAllDigits(parts[1]) &&
+		len(parts[2]) == 2 && isAllDigits(parts[2]) {
+		idx = 3
+	}
+	alphaWords := 0
+	nonAlphaParts := 0
+	nonAlphaChars := 0
+	for _, p := range parts[idx:] {
+		if len(p) == 0 || len(p) > 24 {
+			return false
+		}
+		if isSimpleWord(p) {
+			alphaWords++
+			continue
+		}
+		if len(p) > 7 {
+			return false
+		}
+		nonAlphaParts++
+		nonAlphaChars += len(p)
+		if nonAlphaParts > 3 || nonAlphaChars > 8 {
+			return false
+		}
+	}
+	return alphaWords >= 2
+}
+
+func isSimpleWord(s string) bool {
+	if s == "" {
+		return false
+	}
+	if isAllLowerAlpha(s) {
+		return true
+	}
+	if len(s) <= 5 && isAllUpperAlpha(s) {
+		return true
+	}
+	return s[0] >= 'A' && s[0] <= 'Z' && isAllLowerAlpha(s[1:])
+}
+
+func isAllUpperAlpha(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < 'A' || r > 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllASCIIAlpha(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return false
+		}
+	}
+	return true
 }
 
 // isBenignKebabFilenameSegment allows strictly lowercase hyphenated source/doc filenames
@@ -395,7 +861,7 @@ func hasSecretCharMix(s string) bool {
 	if hasB64Sym && hasUpper && hasLower {
 		return true
 	}
-	if hasURLSym && hasUpper && hasLower && hasHighEntropySegment(s, 24, 4.4) {
+	if hasURLSym && hasUpper && hasLower && (hasHighEntropySegment(s, 24, 4.4) || hasHighEntropyWindowOnly(s, 16, 3.95)) {
 		return true
 	}
 	return false

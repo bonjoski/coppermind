@@ -171,7 +171,6 @@ func ParseAndSanitizeHostFindings(lensName string, rawContent string) (*ModelRes
 	enforceAll := normLens == "security-architect" || normLens == "red-team"
 	for i := range modelResp.Findings {
 		f := &modelResp.Findings[i]
-		sanitizeFindingAuxiliaryFields(f)
 		if enforceAll || f.Category == "exploit" {
 			EnforcePoCGate(f)
 		}

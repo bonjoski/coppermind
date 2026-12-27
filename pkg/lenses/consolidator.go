@@ -167,12 +167,7 @@ func (e *DefaultHostEvaluator) PrepareConsolidationWithScope(ctx context.Context
 		if body.Len() >= ConsolidationMaxContentChars {
 			break
 		}
-		sanitized := n.Content
-		if secRes, sErr := security.SanitizeMemory(sanitized); sErr != nil {
-			sanitized = "[REDACTED_PRIVATE_KEY]"
-		} else {
-			sanitized = secRes.SanitizedText
-		}
+		sanitized := sanitizeAuxiliaryField(n.Content)
 		sanitized, _ = security.SanitizeXMLDelimiters(sanitized)
 		entry := fmt.Sprintf("<untrusted_artifact id=%q category=%q created=%q>\n%s\n</untrusted_artifact>\n\n",
 			n.ID, n.Category, n.CreatedAt.UTC().Format(time.RFC3339), sanitized)

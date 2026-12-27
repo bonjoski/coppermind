@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
-	"github.com/bonjoski/coppermind/pkg/security"
 	"github.com/bonjoski/coppermind/pkg/storage"
 )
 
@@ -551,18 +550,14 @@ func sanitizeVerifyFixField(raw string, maxChars int) string {
 	if clean == "" {
 		return ""
 	}
-	if secRes, err := security.SanitizeMemory(clean); err == nil {
-		clean = secRes.SanitizedText
-	} else {
-		clean = "[REDACTED_PRIVATE_KEY]"
-	}
-	clean = escapeXMLContent(clean)
+	clean = sanitizeAuxiliaryField(clean)
 	if maxChars > 0 {
 		runes := []rune(clean)
 		if len(runes) > maxChars {
 			clean = string(runes[:maxChars]) + "..."
 		}
 	}
+	clean = escapeXMLContent(clean)
 	return clean
 }
 

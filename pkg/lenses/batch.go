@@ -361,7 +361,6 @@ func ParseAndSanitizeBatchHostFindings(allowedLenses []string, rawContent string
 		if f.Lens == "" || !allowed[f.Lens] {
 			return nil, fmt.Errorf("%w: finding[%d] lens %q is not in allowed batch lenses %v", ErrInvalidFindingsJSON, i, f.Lens, allowedLenses)
 		}
-		sanitizeFindingAuxiliaryFields(f)
 		if f.Lens == "security-architect" || f.Lens == "red-team" || f.Category == "exploit" {
 			EnforcePoCGate(f)
 		}
@@ -370,21 +369,22 @@ func ParseAndSanitizeBatchHostFindings(allowedLenses []string, rawContent string
 	return modelResp, nil
 }
 
+// sanitizeAuxiliaryField runs secret quarantine on an auxiliary lens field and returns
+// a truthful typed redaction label when SanitizeMemory rejects the value.
+func sanitizeAuxiliaryField(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	secRes, err := security.SanitizeMemory(raw)
+	if err != nil {
+		return security.RedactionLabel(err)
+	}
+	return secRes.SanitizedText
+}
+
 func sanitizeFindingAuxiliaryFields(f *Finding) {
-	if f.EntryPoint != "" {
-		if secRes, sErr := security.SanitizeMemory(f.EntryPoint); sErr != nil {
-			f.EntryPoint = "[REDACTED_PRIVATE_KEY]"
-		} else {
-			f.EntryPoint = secRes.SanitizedText
-		}
-	}
-	if f.SiblingInconsistency != "" {
-		if secRes, sErr := security.SanitizeMemory(f.SiblingInconsistency); sErr != nil {
-			f.SiblingInconsistency = "[REDACTED_PRIVATE_KEY]"
-		} else {
-			f.SiblingInconsistency = secRes.SanitizedText
-		}
-	}
+	f.EntryPoint = sanitizeAuxiliaryField(f.EntryPoint)
+	f.SiblingInconsistency = sanitizeAuxiliaryField(f.SiblingInconsistency)
 }
 
 // countValidCheckedSurfaces normalizes, deduplicates, and counts substantive checked_surfaces entries.
