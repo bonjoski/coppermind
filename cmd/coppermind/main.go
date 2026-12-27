@@ -7,6 +7,7 @@ import (
 	"crypto/mldsa"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -126,6 +127,8 @@ func main() {
 		runCapsule(cmdArgs)
 	case "requirements":
 		runRequirements(cmdArgs)
+	case "mentor":
+		runMentor(cmdArgs)
 	case "distill":
 		runDistill(cmdArgs)
 	case "verify":
@@ -760,8 +763,31 @@ func runRecall(args []string) {
 		*limit = activeEPVPPolicy.MaxRecallLimit
 	}
 
-	// Fast-path: Mentor Cognitive Lens
+	// Fast-path: Mentor Cognitive Lens (enforces hierarchical scope isolation and policy allowlists)
 	if strings.EqualFold(strings.TrimSpace(*lensName), "mentor") {
+		gitCtx := gitscope.Detect("")
+		resolvedScope, scErr := scope.Resolve(*scopeFlag, "", gitCtx.RepoPath)
+		if scErr != nil {
+			exitError(ExitUsage, "INVALID_SCOPE", scErr.Error(), "Pass a valid hierarchical scope (e.g. myorg/myrepo).", *asJSON)
+		}
+		scMode := scope.ModeAncestors
+		if strings.TrimSpace(*scopeModeFlag) != "" {
+			parsedMode, mErr := scope.ParseMode(*scopeModeFlag)
+			if mErr != nil {
+				exitError(ExitUsage, "INVALID_SCOPE_MODE", mErr.Error(), "Valid --scope-mode values: ancestors, exact, subtree, lineage, all.", *asJSON)
+			}
+			scMode = parsedMode
+		}
+		var allowScope func(string) bool
+		if pol, hasPol := mgr.Policy(); hasPol {
+			if resolvedScope != "" && !pol.ScopeAllowed(resolvedScope) {
+				exitError(ExitPolicyBlocked, "POLICY_SCOPE_DENY", fmt.Sprintf("scope %q is not in allowed_vault_scopes", resolvedScope), "Adjust --scope to an allowed vault scope.", *asJSON)
+			}
+			if scMode == scope.ModeAll && !pol.ScopeAllowed("") {
+				exitError(ExitPolicyBlocked, "POLICY_SCOPE_DENY", "scope_mode=all is denied under restricted allowed_vault_scopes", "Use --scope-mode ancestors or exact.", *asJSON)
+			}
+			allowScope = pol.ScopeAllowed
+		}
 		var sdks []string
 		if strings.TrimSpace(*sdkHints) != "" {
 			for _, part := range strings.Split(*sdkHints, ",") {
@@ -771,7 +797,7 @@ func runRecall(args []string) {
 			}
 		}
 		mentorLens := lenses.NewSQLiteMentorLens(mgr.Store(), embedding.NewLocalHashEmbedder(128))
-		nudges, err := mentorLens.MatchContext(context.Background(), query, sdks, *limit)
+		nudges, err := mentorLens.MatchContextScoped(context.Background(), query, sdks, resolvedScope, scMode, allowScope, *limit)
 		if err != nil {
 			exitForError(err, "", *asJSON)
 		}
@@ -3582,6 +3608,109 @@ Actions:
 
 	default:
 		exitError(ExitUsage, "UNKNOWN_ACTION", fmt.Sprintf("Unknown capsule action %q", action), "Run 'coppermind capsule --help' for usage.", hasJSONFlag(args))
+	}
+}
+
+func runMentor(args []string) {
+	const helpText = `Usage: coppermind mentor distill [--scope <scope>] [--scope-mode ancestors|exact|subtree|lineage|all] [--min-occurrences 2] [--max-cards 50] [--capsule-name local-distilled-v1] [--dry-run] [--project <vault>] [--json] [-q]
+
+Distill recurring resolved CRITICAL/HIGH observations (>=2 distinct occurrences) into draft TIER_2_MENTOR_CAPSULE guardrail cards tagged derived=true and local-distilled-v1.`
+
+	if isActionHelp(args) {
+		printSubcommandHelp(helpText, nil)
+	}
+
+	action := "distill"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		rest = args[1:]
+	}
+	if action != "distill" {
+		exitError(ExitUsage, "UNKNOWN_ACTION", fmt.Sprintf("unknown mentor action %q", action), "Run 'coppermind mentor distill --help' for usage.", hasJSONFlag(args))
+	}
+
+	fs := newFlagSet("mentor distill")
+	dataDir := fs.String("data-dir", "", "Data directory")
+	projectFlag := fs.String("project", "", "Target project vault")
+	scopeFlag := fs.String("scope", "", "Optional hierarchical scope filter")
+	scopeMode := fs.String("scope-mode", "", "Scope matching mode when --scope is set (ancestors|exact|subtree|lineage|all)")
+	minOcc := fs.Int("min-occurrences", lenses.MinDistillClusterOccurrences, "Minimum distinct resolved occurrences per cluster (floor: 2)")
+	maxCards := fs.Int("max-cards", lenses.DefaultMaxDistilledCards, "Maximum guardrail cards to emit (max: 100)")
+	capsuleName := fs.String("capsule-name", lenses.DistilledMentorCapsuleName, "Local distilled capsule name (must match local-distilled-<slug>)")
+	dryRun := fs.Bool("dry-run", false, "Preview distilled guardrail cards without persisting")
+	asJSON := fs.Bool("json", false, "Emit machine-readable JSON report")
+	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
+	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
+	parseFlagsOrExit(fs, rest, helpText)
+
+	if getProfile() == "cluster" {
+		exitError(ExitRuntime, "UNSUPPORTED_BACKEND", "coppermind mentor distill requires local SQLite WAL profile", "Set --profile local (or unset COPPERMIND_PROFILE=cluster).", *asJSON)
+	}
+
+	var scMode scope.Mode
+	if strings.TrimSpace(*scopeMode) != "" {
+		parsed, err := scope.ParseMode(*scopeMode)
+		if err != nil {
+			exitError(ExitUsage, "INVALID_SCOPE_MODE", err.Error(), "Valid --scope-mode values: ancestors, exact, subtree, lineage, all.", *asJSON)
+		}
+		scMode = parsed
+	}
+
+	mgr, vaultName, err := initManager(*dataDir, *projectFlag)
+	if err != nil {
+		exitForError(err, "", *asJSON)
+	}
+	defer mgr.Close()
+
+	rep, err := lenses.DistillMentors(context.Background(), mgr, lenses.DistillMentorsOptions{
+		Project:        vaultName,
+		CapsuleName:    *capsuleName,
+		Scope:          *scopeFlag,
+		ScopeMode:      scMode,
+		MinOccurrences: *minOcc,
+		MaxCards:       *maxCards,
+		DryRun:         *dryRun,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, lenses.ErrDistillMinOccurrences), errors.Is(err, lenses.ErrDistillInvalidCapsuleName):
+			exitError(ExitUsage, "INVALID_MENTOR_DISTILL_ARGS", err.Error(), "Use --min-occurrences >= 2 and --capsule-name local-distilled-<slug>.", *asJSON)
+		case errors.Is(err, capsule.ErrMentorTierEscalation), errors.Is(err, capsule.ErrMentorFirewallBlocked), errors.Is(err, capsule.ErrMentorSecretDetected), errors.Is(err, capsule.ErrMentorValidation):
+			exitError(ExitPolicyBlocked, "MENTOR_DISTILL_DENIED", err.Error(), "Inspect offending observations or run with --dry-run.", *asJSON)
+		default:
+			exitForError(err, "", *asJSON)
+		}
+	}
+
+	if *asJSON {
+		printJSON(rep)
+		return
+	}
+	if *quiet {
+		return
+	}
+	modeTag := "persisted"
+	if rep.DryRun {
+		modeTag = "dry-run"
+	} else if !rep.Persisted {
+		modeTag = "no-clusters"
+	}
+	fmt.Printf("Coppermind Mentor Distill (%s | vault=%s | capsule=%s)\n", modeTag, rep.Project, rep.CapsuleName)
+	fmt.Printf("  Authority Tier : %s (derived=%t, provenance=%s)\n", rep.AuthorityTier, rep.Derived, rep.Provenance)
+	fmt.Printf("  Observations   : scanned=%d eligible=%d skipped_injection=%d skipped_secret=%d skipped_dup=%d\n",
+		rep.ScannedCount, rep.EligibleCount, rep.SkippedInjectionCount, rep.SkippedSecretCount, rep.SkippedDuplicateCount)
+	fmt.Printf("  Clusters       : matched=%d distilled=%d\n", rep.ClusterCount, rep.DistilledCount)
+	if rep.MerkleRoot != "" {
+		fmt.Printf("  Merkle Root    : %s\n", rep.MerkleRoot)
+	}
+	for _, c := range rep.Cards {
+		scLabel := c.ScopeOrOrg
+		if scLabel == "" {
+			scLabel = "global"
+		}
+		fmt.Printf("  - [%s] %s (scope=%s, occ=%dx, ~%d tok)\n", c.CardID, c.Title, scLabel, c.Occurrences, c.EstTokens)
+		fmt.Printf("      Default: %s\n", c.SecureDefault)
 	}
 }
 

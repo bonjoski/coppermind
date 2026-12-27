@@ -32,8 +32,8 @@ flowchart LR
 
     subgraph Coppermind ["Coppermind Local MCP Server (Pure-Go SQLite WAL)"]
         Prompts["MCP prompts/list & prompts/get<br/>/coppermind:security-audit<br/>/coppermind:systems-audit<br/>/coppermind:drift-audit"]
-        Prepare["1. coppermind_lens_prepare<br/>• Zero-cost pre-filter gate<br/>• Secret redaction<br/>• Sibling + ADR + Radar recall<br/>• XML &lt;untrusted_artifact&gt; fence<br/>• HMAC-SHA256 eval_token (15m TTL)"]
-        Submit["3. coppermind_lens_submit<br/>• Verify HMAC, TTL, session &amp; replay<br/>• NFKC + secret quarantine<br/>• EnforcePoCGate (demote missing PoC)<br/>• SHA-256 dedup → TIER_3_DERIVED<br/>• Optional signed BLPR-v1 receipt"]
+        Prepare["1. coppermind_lens_prepare<br/>• Zero-cost pre-filter gate<br/>• Secret redaction<br/>• Sibling + ADR + Radar recall<br/>• XML &lt;untrusted_artifact&gt; fence<br/>• HMAC-SHA512 eval_token (15m TTL)"]
+        Submit["3. coppermind_lens_submit<br/>• Verify HMAC, TTL, session &amp; replay<br/>• NFKC + secret quarantine<br/>• EnforcePoCGate (demote missing PoC)<br/>• SHA-512 dedup → TIER_3_DERIVED<br/>• Optional signed BLPR-v1 receipt"]
     end
 
     IDE <-->|"Slash Prompt Discovery"| Prompts
@@ -102,6 +102,21 @@ Your auditor agent calls `coppermind_lens_prepare` with `preset: "gate2"` (or ex
 * For single-lens runs (`"lens": "security-architect"`), if the diff contains no sensitive sinks (and `force` is `false`), Coppermind returns `{"skipped": true, "skip_reason": "prefilter_no_sinks"}`, saving **100% of host LLM tokens**.
 * Otherwise, Coppermind runs code-aware secret redaction (preserving legitimate symbols, enums, and date-prefixed kebab-case filenames while redacting credentials), bridges `<industry_radar_baseline>` from `<org>/radar`, recalls `accepted-rfc`/`architecture`/`knowledge-base`/`learning` invariants via `ModeAncestors`, scopes `<sibling_endpoints>` strictly to the current repo (with `os.OpenRoot` local same-dir fallback), and returns `eval_token` first in a compact bundle.
 * Passing a prose-only `content` summary without `repo_path` emits `input_kind: "inline_prose"` and a warning.
+
+#### Step 1b: Phase 1/2 RFC Ideation Stress-Test (`preset: "ideation"`)
+During RFC ideation or architecture reviews, pass `preset: "ideation"` to batch `devils-advocate` and `synthesizer` in a single prepare/submit round trip (zero extra persona-list recall):
+```json
+{
+  "name": "coppermind_lens_prepare",
+  "arguments": {
+    "preset": "ideation",
+    "content": "RFC proposal text...",
+    "scope": "myorg/myrepo",
+    "session_id": "sess_01IDEATION"
+  }
+}
+```
+`preset: "ideation"` returns `lenses: ["devils-advocate", "synthesizer"]` and `lens: "batch:devils-advocate,synthesizer"`, sharing one `<recalled_context>` fetch and one HMAC-SHA512 `eval_token`.
 
 #### Step 2: Host AI Evaluates & Submits Batched Findings + `checked_surfaces`
 Using its existing subscription, the auditor evaluates the real diff (reading surrounding call sites on disk as needed) and calls `coppermind_lens_submit` once with per-finding `"lens"` attribution:
@@ -180,23 +195,50 @@ coppermind recall --lens mentor "cross-os filepath uri canonicalization openroot
 
 ## 6. Verification & Expected Output
 
+`coppermind_lens_prepare` returns a compact bundle ordered with `eval_token` first (so output truncation never obscures it):
+```json
+{
+  "eval_token": "cmlens1.<payload>.<hmac_sha512>",
+  "skipped": false,
+  "lens": "batch:drift-auditor,red-team,security-architect,systems-architect",
+  "lenses": ["drift-auditor", "red-team", "security-architect", "systems-architect"],
+  "input_kind": "git_diff",
+  "round_number": 1,
+  "circuit_breaker_triggered": false,
+  "risk_profile": "adversarial",
+  "recommended_model": "inherit",
+  "risk_reasons": ["security_boundary_path"],
+  "delta_mode": false,
+  "diff_sha256": "<sha512_hex>",
+  "diff_bytes": 4120,
+  "changed_files": ["pkg/api/delete_item.go"],
+  "truncated_files": [],
+  "warnings": [],
+  "submit_tool": "coppermind_lens_submit"
+}
+```
+When `since_eval_token` is supplied on Round 2+, the prepare response also carries `delta_mode: true`, `delta_files: [...]`, incremented `round_number`, and `circuit_breaker_triggered: true` (with `circuit_breaker_round_3` warning) once `round_number >= 3`.
+
 `coppermind_lens_submit` returns a deterministic JSON summary:
 ```json
 {
-  "lens": "batch(4)",
-  "lenses": ["security-architect", "systems-architect", "drift-auditor", "red-team"],
+  "lens": "batch:drift-auditor,red-team,security-architect,systems-architect",
+  "lenses": ["drift-auditor", "red-team", "security-architect", "systems-architect"],
+  "input_kind": "git_diff",
   "accepted_count": 1,
   "demoted_no_poc_count": 0,
   "deduplicated_count": 0,
   "checked_surfaces_count": 4,
+  "rubber_stamp_risk": false,
   "per_lens_counts": {
-    "security-architect": { "high": 1 },
-    "systems-architect": {},
-    "drift-auditor": {},
-    "red-team": {}
+    "security-architect": { "critical": 0, "high": 1, "medium": 0, "low": 0, "info": 0 },
+    "systems-architect": { "critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0 },
+    "drift-auditor": { "critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0 },
+    "red-team": { "critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0 }
   },
   "trailer_line": "Coppermind-Lenses: security-architect=0c/1h/0m/0l, systems-architect=0, drift-auditor=0, red-team=0 (scope=myorg/myrepo)",
   "resolved_prior_count": 0,
+  "warnings": [],
   "receipt_id": "rcpt_8f2a9c..."
 }
 ```
@@ -211,10 +253,10 @@ coppermind observations --status open --min-severity high
 ## 7. Security Invariants & Blast Radius
 
 Even if untrusted code inside `<untrusted_artifact>` attempts indirect prompt injection against the host AI model, deterministic Go code inside `coppermind_lens_submit` enforces:
-1. **Single-Use Cryptographic Token Binding (`eval_token`):** Signed with a per-process 256-bit CSPRNG HMAC-SHA256 key (`hmac.Equal`), 15-minute single-use submit TTL (and 60-minute delta lineage TTL for `since_eval_token`), bound to `(project, scope, lens|lenses, repo_sha, target_sha256, session_id, vfix_ids)`, and tracked in a 16-shard lock-striped replay cache for zero contention across $N=8$ parallel subagents. Forged, expired, mismatched, or replayed tokens fail closed with `UB-MCP-v1` `exit_code: 10` (`COPPERMIND_EVAL_TOKEN_DENY`).
-2. **Pre-Prompt & Post-Submit Secret Quarantine:** Raw private keys and API credentials are redacted before leaving `coppermind_lens_prepare` and quarantined again in `coppermind_lens_submit` before reaching SQLite.
+1. **Single-Use Cryptographic Token Binding (`eval_token`):** Signed with a per-process 256-bit CSPRNG **HMAC-SHA512** key (`hmac.Equal`), 15-minute single-use submit TTL (and 60-minute delta lineage TTL for `since_eval_token`), bound to `(tid, proj, scope, repo_sha, sess, lens|lenses, target_id, target_sha256, base_sha, input_kind, diff_mode, diff_bytes, partial, trunc_cnt, files, vfix_ids, rnd, iat, exp)`, and tracked in a 16-shard lock-striped replay cache for zero contention across $N=8$ parallel subagents. Forged, expired, mismatched, or replayed tokens fail closed with `UB-MCP-v1` `exit_code: 10` (`COPPERMIND_EVAL_TOKEN_DENY`).
+2. **Pre-Prompt & Post-Submit Secret Quarantine:** Raw private keys and API credentials are redacted via `security.SanitizeMemory` (returning truthful typed labels via `security.RedactionLabel`: `[REDACTED_PRIVATE_KEY]` vs `[REDACTED_HIGH_ENTROPY_SECRET]`) before leaving `coppermind_lens_prepare` and quarantined again in `coppermind_lens_submit` before reaching SQLite.
 3. **Deterministic PoC Gate (`EnforcePoCGate`):** Any `medium`, `high`, or `critical` security finding lacking an actionable, executable reproduction command/payload is automatically demoted to `info` (`unverified_poc: true`).
-4. **Epistemic Ceiling & Loop Prevention:** Submitted observations are stored strictly with `derived: true` and `authority_tier: "TIER_3_DERIVED"`, can never overwrite `TIER_0`/`TIER_1` invariants, never trigger recursive re-indexing, and deduplicate idempotently via `SHA256(project:lens:target_sha256:summary)`.
+4. **Epistemic Ceiling, Auto-Resolve Guards & Loop Prevention:** Submitted observations are stored strictly with `derived: true` and `authority_tier: "TIER_3_DERIVED"`, can never overwrite `TIER_0`/`TIER_1`/`TIER_2` invariants, never trigger recursive re-indexing, and deduplicate idempotently via `SHA512(project:lens:target_sha256:summary)`. Automatic resolution of prior-round `pre_commit_working` observations runs only when zero `high`/`critical` findings remain, zero findings were PoC-demoted, zero files were truncated, and `rubber_stamp_risk` is `false`.
 
 ---
 

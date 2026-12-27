@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
+	"github.com/bonjoski/coppermind/pkg/capsule"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/gitscope"
 	"github.com/bonjoski/coppermind/pkg/lenses"
@@ -31,6 +32,7 @@ type BriefRequest struct {
 	IncludeWhy   bool     `json:"include_why,omitempty"`
 	MaxTokens    int      `json:"max_tokens,omitempty"`
 	TouchedFiles []string `json:"touched_files,omitempty"`
+	DetectedSDKs []string `json:"detected_sdks,omitempty"`
 	Format       string   `json:"format,omitempty"` // "markdown" | "json"
 }
 
@@ -310,15 +312,16 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 		}
 	}
 
-	// Slot 4: Active Scratchpad Handoffs + <=2 Passive Mentor Nudges
+	// Slot 4: <=2 Matched Guardrail Mentor Cards (<=120 tokens each) + Active Scratchpad Handoffs
 	var slot4Lines []string
+	var handoffLines []string
 	if mgr != nil && mgr.Scratchpad() != nil {
 		keys := mgr.Scratchpad().Keys(ctx)
 		for _, k := range keys {
 			if strings.HasPrefix(k, "handoff:") || k == "active_task" {
 				if val, ok := mgr.Scratchpad().Get(ctx, k); ok {
-					slot4Lines = append(slot4Lines, fmt.Sprintf("- [SCRATCHPAD:%s] %s", k, compactLine(val, 120)))
-					if len(slot4Lines) >= 2 {
+					handoffLines = append(handoffLines, fmt.Sprintf("- [SCRATCHPAD:%s] %s", k, compactLine(val, 120)))
+					if len(handoffLines) >= 2 {
 						break
 					}
 				}
@@ -326,17 +329,39 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 		}
 	}
 	if mgr != nil && mgr.Store() != nil {
-		mentorQuery := repoName + " " + strings.Join(touched, " ")
-		if strings.TrimSpace(mentorQuery) != "" {
+		mentorQuery, sdkHints := buildGuardrailQueryAndHints(repoName, touched, req.DetectedSDKs)
+		if mentorQuery != "" || len(sdkHints) > 0 {
+			var allowScope func(string) bool
+			if pol, hasPol := mgr.Policy(); hasPol {
+				allowScope = pol.ScopeAllowed
+			}
 			ml := lenses.NewSQLiteMentorLens(mgr.Store(), embedding.NewLocalHashEmbedder(128))
-			if nudges, err := ml.MatchContext(ctx, mentorQuery, nil, 2); err == nil {
+			if nudges, err := ml.MatchContextScoped(ctx, mentorQuery, sdkHints, activeScope, effectiveScopeMode, allowScope, lenses.MaxMentorNudgeCards); err == nil {
 				for _, n := range nudges {
-					slot4Lines = append(slot4Lines, fmt.Sprintf("- [MENTOR] %s: %s", n.Title, compactLine(n.SecureDefault, 110)))
+					cardLine := formatGuardrailLine(n)
+					if req.IncludeWhy {
+						reason := fmt.Sprintf("mentor guardrail score=%.2f tier=%s", n.Score, n.AuthorityTier)
+						if n.Scope != "" {
+							reason += " scope=" + n.Scope
+						}
+						res.Provenance = append(res.Provenance, BriefProvenanceItem{
+							Slot:          "guardrails",
+							ID:            n.CardID,
+							Scope:         n.Scope,
+							AuthorityTier: n.AuthorityTier,
+							Reason:        reason,
+						})
+					}
+					slot4Lines = append(slot4Lines, cardLine)
 					res.MentorNudgesCount++
+					if res.MentorNudgesCount >= lenses.MaxMentorNudgeCards {
+						break
+					}
 				}
 			}
 		}
 	}
+	slot4Lines = append(slot4Lines, handoffLines...)
 
 	// Assemble with downward rollover and strict hard ceiling
 	header := fmt.Sprintf("<coppermind_brief repo=%q branch=%q>\n", repoName, branch)
@@ -357,7 +382,7 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 		{"## Invariants", slot1Lines, slot1Budget},
 		{"## Alerts & Inbox", slot2Lines, slot2Budget},
 		{"## Recent Decisions & Dead-Ends", slot3Lines, slot3Budget},
-		{"## Active Handoffs & Mentor", slot4Lines, slot4Budget},
+		{"## Guardrails", slot4Lines, slot4Budget},
 	}
 
 	var body strings.Builder
@@ -461,4 +486,111 @@ func truncateBudget(s string, max int) string {
 		return string(runes[:max])
 	}
 	return strings.TrimRight(string(runes[:max-4]), " \t") + "...\n"
+}
+
+var guardrailExtHints = map[string]string{
+	".go":    "go",
+	".py":    "python",
+	".ts":    "typescript",
+	".tsx":   "typescript",
+	".js":    "javascript",
+	".jsx":   "javascript",
+	".rs":    "rust",
+	".swift": "swift",
+	".kt":    "kotlin",
+	".sql":   "sql",
+	".yaml":  "yaml",
+	".yml":   "yaml",
+	".sh":    "shell",
+}
+
+var guardrailPathHints = []string{
+	"mcp", "sqlite", "sql", "postgres", "auth", "authz", "oauth", "crypto", "hmac",
+	"hook", "sandbox", "exec", "http", "router", "handler", "api", "rag", "prompt",
+	"llm", "parser", "filepath", "symlink", "merkle", "secret", "redact", "sanitize",
+}
+
+func buildGuardrailQueryAndHints(repoName string, touched []string, explicitSDKs []string) (string, []string) {
+	var queryParts []string
+	if strings.TrimSpace(repoName) != "" {
+		queryParts = append(queryParts, strings.TrimSpace(repoName))
+	}
+	seenSDK := make(map[string]struct{})
+	var sdkHints []string
+	addSDK := func(tok string) {
+		t := strings.ToLower(strings.TrimSpace(tok))
+		if t == "" {
+			return
+		}
+		if _, dup := seenSDK[t]; dup {
+			return
+		}
+		seenSDK[t] = struct{}{}
+		sdkHints = append(sdkHints, t)
+	}
+	const maxExplicitSDKs = 16
+	for i, s := range explicitSDKs {
+		if i >= maxExplicitSDKs {
+			break
+		}
+		addSDK(s)
+	}
+	for _, f := range touched {
+		clean := filepath.ToSlash(strings.TrimSpace(f))
+		if clean == "" {
+			continue
+		}
+		queryParts = append(queryParts, clean)
+		lower := strings.ToLower(clean)
+		if ext := strings.ToLower(filepath.Ext(lower)); ext != "" {
+			if hint, ok := guardrailExtHints[ext]; ok {
+				addSDK(hint)
+			}
+		}
+		if strings.Contains(lower, "dockerfile") {
+			addSDK("docker")
+		}
+		if strings.Contains(lower, ".github/workflows/") {
+			addSDK("actions")
+		}
+		for _, kw := range guardrailPathHints {
+			if strings.Contains(lower, kw) {
+				addSDK(kw)
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(queryParts, " ")), sdkHints
+}
+
+func formatGuardrailLine(n lenses.MentorNudge) string {
+	tag := "MENTOR"
+	if n.Derived {
+		if cTag := compactLine(n.CapsuleTag, capsule.MaxDistilledCapsuleNameLen); cTag != "" {
+			tag = "GUARDRAIL|" + capsule.TierMentorCapsule + "|" + cTag
+		} else {
+			tag = "GUARDRAIL|" + capsule.TierMentorCapsule
+		}
+	}
+	title := compactLine(n.Title, 64)
+	secDef := compactLine(n.SecureDefault, 110)
+	line := fmt.Sprintf("- [%s] %s: %s", tag, title, secDef)
+	for lenses.EstimateTokens(line) > lenses.MaxMentorNudgeTokens && len([]rune(secDef)) > 24 {
+		secDef = compactLine(secDef, len([]rune(secDef))-16)
+		line = fmt.Sprintf("- [%s] %s: %s", tag, title, secDef)
+	}
+	for lenses.EstimateTokens(line) > lenses.MaxMentorNudgeTokens && len([]rune(title)) > 16 {
+		title = compactLine(title, len([]rune(title))-8)
+		line = fmt.Sprintf("- [%s] %s: %s", tag, title, secDef)
+	}
+	if lenses.EstimateTokens(line) > lenses.MaxMentorNudgeTokens {
+		words := strings.Fields(line)
+		if len(words) > lenses.MaxMentorNudgeTokens {
+			line = strings.Join(words[:lenses.MaxMentorNudgeTokens], " ")
+		}
+		maxChars := lenses.MaxMentorNudgeTokens * charsPerToken
+		if len([]rune(line)) > maxChars {
+			line = compactLine(line, maxChars)
+		}
+	}
+	return line
 }

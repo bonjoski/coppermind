@@ -30,6 +30,7 @@ import (
 	"github.com/bonjoski/coppermind/capsules"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/pqc"
+	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/security"
 	"golang.org/x/text/unicode/norm"
 )
@@ -47,6 +48,9 @@ const (
 
 	// ProvenanceUnverifiedDraft indicates a local unsigned draft imported with --allow-unsigned.
 	ProvenanceUnverifiedDraft = "TAINT_UNVERIFIED_DRAFT"
+
+	// DistilledMentorCapsuleName is the canonical capsule name for locally distilled observation guardrails.
+	DistilledMentorCapsuleName = "local-distilled-v1"
 
 	// Hard schema and resource bounds (anti-DoS / anti-context-flooding).
 	MaxMentorSecureDefaultLen = 180
@@ -133,7 +137,58 @@ type MentorCardRecord struct {
 	MerklePrefix   string
 	AuthorityTier  string
 	Provenance     string
+	Derived        bool
+	CapsuleTag     string
+	Scope          string
 	Vector         []float32
+}
+
+// ReservedMentorDerivedTag marks locally distilled mentor cards inside triggers_json without
+// requiring a breaking SQLite schema change for read-only legacy v11 vaults.
+const ReservedMentorDerivedTag = "derived=true"
+
+// ReservedMentorScopePrefix scopes locally distilled mentor cards inside triggers_json.
+const ReservedMentorScopePrefix = "scope:"
+
+// MaxDistilledCapsuleNameLen caps distilled capsule names so guardrail tags stay compact.
+const MaxDistilledCapsuleNameLen = 64
+
+// IsDistilledCapsuleName reports whether name belongs to the reserved local-distilled-* namespace.
+func IsDistilledCapsuleName(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	return n == DistilledMentorCapsuleName || strings.HasPrefix(n, "local-distilled-")
+}
+
+// ParseMentorMetadataTags extracts reserved metadata tags (derived, capsule tag, scope)
+// ONLY for capsules in the reserved local-distilled-* namespace, preventing external capsules
+// from spoofing distilled guardrail provenance or scope headers.
+func ParseMentorMetadataTags(capsuleName string, triggers []string) (derived bool, capsuleTag, cardScope string) {
+	if !IsDistilledCapsuleName(capsuleName) {
+		return false, "", ""
+	}
+	derived = true
+	capsuleTag = strings.ToLower(strings.TrimSpace(capsuleName))
+	for _, raw := range triggers {
+		t := strings.TrimSpace(raw)
+		tl := strings.ToLower(t)
+		if strings.HasPrefix(tl, ReservedMentorScopePrefix) {
+			if sc := strings.TrimSpace(t[len(ReservedMentorScopePrefix):]); sc != "" {
+				if normSc, err := scope.Normalize(sc); err == nil && normSc != "" {
+					cardScope = normSc
+				}
+			}
+		}
+	}
+	return derived, capsuleTag, cardScope
+}
+
+// IsReservedMentorMetadataTag reports whether trigger is an internal metadata tag rather than a search trigger.
+func IsReservedMentorMetadataTag(trigger string) bool {
+	tl := strings.ToLower(strings.TrimSpace(trigger))
+	return tl == ReservedMentorDerivedTag ||
+		strings.HasPrefix(tl, ReservedMentorScopePrefix) ||
+		tl == DistilledMentorCapsuleName ||
+		strings.HasPrefix(tl, "local-distilled-")
 }
 
 // SQLiteAccessor is satisfied by sqlite.SQLiteStore for lock-free WAL reads and serialized single-writer transactions.
@@ -344,6 +399,33 @@ func isIdentifierField(fieldName string) bool {
 		fieldName == "manifest.version"
 }
 
+// HasMentorInjectionThreat checks value (raw and NFKC+homoglyph folded) for invisible/bidi runes,
+// cognitive firewall OWASP LLM01 directives, and extra mentor hijack patterns.
+func HasMentorInjectionThreat(value string) (bool, string) {
+	if value == "" {
+		return false, ""
+	}
+	if bad, r := hasInvisibleOrBidiRune(value); bad {
+		return true, fmt.Sprintf("invisible/bidi Unicode rune U+%04X", r)
+	}
+	folded := foldHomoglyphs(value)
+	for _, candidate := range []string{value, folded} {
+		fw, err := security.InspectCognitiveThreats(candidate)
+		if err != nil {
+			return true, fmt.Sprintf("cognitive threat inspection error: %v", err)
+		}
+		if fw.IsCritical || fw.TaintScore > 0 || len(fw.Flags) > 0 {
+			return true, fmt.Sprintf("OWASP LLM01 injection pattern %v", fw.Flags)
+		}
+		for _, pat := range mentorExtraHijackPatterns {
+			if pat.Regex.MatchString(candidate) {
+				return true, pat.Name
+			}
+		}
+	}
+	return false, ""
+}
+
 // inspectMentorField runs fail-closed cognitive firewall, invisible/homoglyph smuggling detection,
 // and secret quarantine against a single mentor capsule field.
 func inspectMentorField(fieldName, value string) error {
@@ -351,29 +433,10 @@ func inspectMentorField(fieldName, value string) error {
 		return nil
 	}
 
-	// 1. Reject invisible zero-width, bidi-override, and Unicode tag smuggling fail-closed.
-	if bad, r := hasInvisibleOrBidiRune(value); bad {
-		return fmt.Errorf("%w: invisible/bidi Unicode rune U+%04X detected in %s. Remediation: strip zero-width and directional control characters before importing",
-			ErrMentorFirewallBlocked, r, fieldName)
-	}
-
-	// 2. NFKC + Homoglyph skeleton scan via Coppermind cognitive firewall.
-	folded := foldHomoglyphs(value)
-	for _, candidate := range []string{value, folded} {
-		fw, err := security.InspectCognitiveThreats(candidate)
-		if err != nil {
-			return fmt.Errorf("%w: cognitive threat inspection error on %s: %v", ErrMentorFirewallBlocked, fieldName, err)
-		}
-		if fw.IsCritical || fw.TaintScore > 0 || len(fw.Flags) > 0 {
-			return fmt.Errorf("%w: OWASP LLM01 injection pattern %v detected in %s. Remediation: remove imperative directives or system delimiters from mentor card text",
-				ErrMentorFirewallBlocked, fw.Flags, fieldName)
-		}
-		for _, pat := range mentorExtraHijackPatterns {
-			if pat.Regex.MatchString(candidate) {
-				return fmt.Errorf("%w: %s detected in %s. Remediation: mentor cards must contain advisory engineering guidance only",
-					ErrMentorFirewallBlocked, pat.Name, fieldName)
-			}
-		}
+	// 1-2. Reject invisible/bidi runes, NFKC + homoglyph OWASP LLM01 patterns, and extra hijack directives fail-closed.
+	if blocked, reason := HasMentorInjectionThreat(value); blocked {
+		return fmt.Errorf("%w: %s detected in %s. Remediation: mentor cards must contain advisory engineering guidance only",
+			ErrMentorFirewallBlocked, reason, fieldName)
 	}
 
 	// 3. Fail-closed secret & credential quarantine (raw keys, tokens, high-entropy secrets).
@@ -435,6 +498,9 @@ func ValidateMentorManifest(m *MentorCapsuleManifest) error {
 	}
 	if strings.TrimSpace(m.Author) == "" {
 		return fmt.Errorf("%w: capsule author is required", ErrMentorValidation)
+	}
+	if IsDistilledCapsuleName(m.Name) && len(m.Name) > MaxDistilledCapsuleNameLen {
+		return fmt.Errorf("%w: distilled capsule name exceeds %d chars (%d)", ErrMentorValidation, MaxDistilledCapsuleNameLen, len(m.Name))
 	}
 	if err := validateAuthorityTierLock(m.AuthorityTier, "manifest"); err != nil {
 		return err
@@ -528,9 +594,27 @@ func ValidateMentorManifest(m *MentorCapsuleManifest) error {
 				return err
 			}
 		}
+		isDistilled := IsDistilledCapsuleName(m.Name)
+		scopeTagCount := 0
 		for j, trig := range card.Triggers {
 			if err := inspectMentorField(fmt.Sprintf("%s.triggers[%d]", prefix, j), trig); err != nil {
 				return err
+			}
+			trimmedTrig := strings.TrimSpace(trig)
+			tl := strings.ToLower(trimmedTrig)
+			if !isDistilled && IsReservedMentorMetadataTag(trig) {
+				return fmt.Errorf("%w: %s.triggers[%d] cannot spoof reserved metadata tag %q in non-distilled capsule %q",
+					ErrMentorTierEscalation, prefix, j, trig, m.Name)
+			}
+			if isDistilled && strings.HasPrefix(tl, ReservedMentorScopePrefix) {
+				scopeTagCount++
+				if scopeTagCount > 1 {
+					return fmt.Errorf("%w: %s defines multiple scope: metadata tags", ErrMentorValidation, prefix)
+				}
+				rawSc := strings.TrimSpace(trimmedTrig[len(ReservedMentorScopePrefix):])
+				if normSc, sErr := scope.Normalize(rawSc); sErr != nil || normSc == "" {
+					return fmt.Errorf("%w: %s has invalid scope: tag %q", ErrMentorValidation, prefix, trig)
+				}
 			}
 		}
 	}
@@ -873,6 +957,10 @@ func ImportMentorCapsuleToStore(ctx context.Context, store SQLiteAccessor, r io.
 	if err != nil {
 		return nil, err
 	}
+	if IsDistilledCapsuleName(manifest.Name) {
+		return nil, fmt.Errorf("%w: external capsule import cannot claim reserved local-distilled namespace %q",
+			ErrMentorTierEscalation, manifest.Name)
+	}
 	return PersistVerifiedMentorManifest(ctx, store, manifest, opts)
 }
 
@@ -887,8 +975,16 @@ func ImportMentorCapsuleFileToStore(ctx context.Context, store SQLiteAccessor, p
 }
 
 // PersistVerifiedMentorManifest runs VerifyMentorManifest and persists the verified cards
-// atomically through SQLite's single-writer transaction ring.
+// atomically through SQLite's single-writer transaction ring with in-tx ownership enforcement.
 func PersistVerifiedMentorManifest(ctx context.Context, store SQLiteAccessor, manifest *MentorCapsuleManifest, opts MentorImportOptions) (*ImportedMentorCapsule, error) {
+	return PersistVerifiedMentorManifestWithKeep(ctx, store, manifest, opts, nil)
+}
+
+// PersistVerifiedMentorManifestWithKeep atomically persists manifest cards inside RunWriteTx,
+// enforces card ID ownership in-transaction (preventing cross-capsule hijack / TOCTOU races),
+// and—when keepExisting is non-nil—retains existing cards owned by manifest.Name matching the
+// predicate while recomputing the capsule Merkle root and card_count over the merged set.
+func PersistVerifiedMentorManifestWithKeep(ctx context.Context, store SQLiteAccessor, manifest *MentorCapsuleManifest, opts MentorImportOptions, keepExisting func(MentorCard) bool) (*ImportedMentorCapsule, error) {
 	if store == nil {
 		return nil, fmt.Errorf("mentor capsule import requires a local SQLite store")
 	}
@@ -918,16 +1014,88 @@ func PersistVerifiedMentorManifest(ctx context.Context, store SQLiteAccessor, ma
 	}
 
 	importedAt := time.Now().UTC()
-	merklePrefix := manifest.MerkleRoot
-	if len(merklePrefix) > 12 {
-		merklePrefix = merklePrefix[:12]
-	}
+	finalMerkleRoot := manifest.MerkleRoot
+	finalCardCount := len(manifest.Cards)
 
 	err = store.RunWriteTx(ctx, func(tx *sql.Tx) error {
-		// Replace existing capsule cards atomically
-		if _, err := tx.Exec(`DELETE FROM mentor_cards WHERE capsule_name = ?`, manifest.Name); err != nil {
-			return err
+		// 1. In-tx ownership enforcement prevents TOCTOU and cross-capsule card hijacking.
+		newIDSet := make(map[string]struct{}, len(manifest.Cards))
+		for _, card := range manifest.Cards {
+			newIDSet[card.ID] = struct{}{}
+			var owner string
+			qErr := tx.QueryRow(`SELECT capsule_name FROM mentor_cards WHERE id = ?`, card.ID).Scan(&owner)
+			if qErr != nil && qErr != sql.ErrNoRows {
+				return qErr
+			}
+			if qErr == nil && owner != "" && owner != manifest.Name {
+				return fmt.Errorf("%w: card id %q already owned by capsule %q (refusing to overwrite from %q)",
+					ErrMentorTierEscalation, card.ID, owner, manifest.Name)
+			}
 		}
+
+		// 2. Partition existing cards owned by manifest.Name (merge when keepExisting != nil).
+		mergedCards := make([]MentorCard, 0, len(manifest.Cards))
+		var deleteIDs []string
+		if keepExisting != nil {
+			rows, qErr := tx.Query(`
+				SELECT id, domain, triggers_json, title, deterministic_analogy,
+				       secure_default, why_one_liner, code_snippet, kata_ref, cwe_or_owasp
+				FROM mentor_cards
+				WHERE capsule_name = ?
+				ORDER BY id ASC
+			`, manifest.Name)
+			if qErr != nil {
+				return qErr
+			}
+			for rows.Next() {
+				var c MentorCard
+				var trigJSON string
+				if sErr := rows.Scan(
+					&c.ID, &c.Domain, &trigJSON, &c.Title, &c.DeterministicEq,
+					&c.SecureDefault, &c.WhyOneLiner, &c.CodeSnippet, &c.KataRef, &c.CWEOrOWASP,
+				); sErr != nil {
+					_ = rows.Close()
+					return sErr
+				}
+				_ = json.Unmarshal([]byte(trigJSON), &c.Triggers)
+				if _, replaced := newIDSet[c.ID]; replaced {
+					continue
+				}
+				if keepExisting(c) {
+					mergedCards = append(mergedCards, c)
+				} else {
+					deleteIDs = append(deleteIDs, c.ID)
+				}
+			}
+			if rErr := rows.Err(); rErr != nil {
+				_ = rows.Close()
+				return rErr
+			}
+			_ = rows.Close()
+			mergedCards = append(mergedCards, manifest.Cards...)
+			if len(mergedCards) > MaxMentorCardsPerCapsule {
+				return fmt.Errorf("%w: merged capsule %q would contain %d cards (max %d)",
+					ErrMentorValidation, manifest.Name, len(mergedCards), MaxMentorCardsPerCapsule)
+			}
+			finalMerkleRoot = ComputeMerkleRoot(mergedCards)
+			finalCardCount = len(mergedCards)
+			for _, delID := range deleteIDs {
+				if _, err := tx.Exec(`DELETE FROM mentor_cards WHERE capsule_name = ? AND id = ?`, manifest.Name, delID); err != nil {
+					return err
+				}
+			}
+		} else {
+			if _, err := tx.Exec(`DELETE FROM mentor_cards WHERE capsule_name = ?`, manifest.Name); err != nil {
+				return err
+			}
+		}
+
+		merklePrefix := finalMerkleRoot
+		if len(merklePrefix) > 12 {
+			merklePrefix = merklePrefix[:12]
+		}
+
+		// 3. Upsert capsule metadata with accurate final Merkle root and card_count.
 		_, err := tx.Exec(`
 			INSERT INTO mentor_capsules (
 				name, version, schema_version, author, created_at, imported_at,
@@ -954,18 +1122,26 @@ func PersistVerifiedMentorManifest(ctx context.Context, store SQLiteAccessor, ma
 			importedAt.UnixNano(),
 			TierMentorCapsule,
 			provenance,
-			manifest.MerkleRoot,
+			finalMerkleRoot,
 			manifest.Signature,
 			manifest.PublicKey,
-			len(manifest.Cards),
+			finalCardCount,
 		)
 		if err != nil {
 			return err
 		}
 
+		// 4. Refresh merkle prefix on any retained cards when merging into the same capsule.
+		if keepExisting != nil {
+			if _, err := tx.Exec(`UPDATE mentor_cards SET capsule_merkle_prefix = ? WHERE capsule_name = ?`, merklePrefix, manifest.Name); err != nil {
+				return err
+			}
+		}
+
+		// 5. Upsert new cards with owner guard in ON CONFLICT.
 		for i, card := range manifest.Cards {
 			triggersJSON, _ := json.Marshal(card.Triggers)
-			_, err := tx.Exec(`
+			res, err := tx.Exec(`
 				INSERT INTO mentor_cards (
 					id, capsule_name, capsule_version, capsule_merkle_prefix,
 					domain, triggers_json, title, deterministic_analogy,
@@ -988,6 +1164,7 @@ func PersistVerifiedMentorManifest(ctx context.Context, store SQLiteAccessor, ma
 					authority_tier=excluded.authority_tier,
 					provenance=excluded.provenance,
 					vector_blob=excluded.vector_blob
+				WHERE mentor_cards.capsule_name = excluded.capsule_name
 			`,
 				card.ID,
 				manifest.Name,
@@ -1009,10 +1186,17 @@ func PersistVerifiedMentorManifest(ctx context.Context, store SQLiteAccessor, ma
 			if err != nil {
 				return err
 			}
+			if aff, aErr := res.RowsAffected(); aErr == nil && aff == 0 {
+				return fmt.Errorf("%w: card id %q ownership conflict in capsule %q",
+					ErrMentorTierEscalation, card.ID, manifest.Name)
+			}
 		}
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrMentorTierEscalation) || errors.Is(err, ErrMentorValidation) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("failed to persist mentor capsule: %w", err)
 	}
 
@@ -1027,8 +1211,8 @@ func PersistVerifiedMentorManifest(ctx context.Context, store SQLiteAccessor, ma
 		ImportedAt:    importedAt,
 		AuthorityTier: TierMentorCapsule,
 		Provenance:    provenance,
-		MerkleRoot:    manifest.MerkleRoot,
-		CardCount:     len(manifest.Cards),
+		MerkleRoot:    finalMerkleRoot,
+		CardCount:     finalCardCount,
 	}, nil
 }
 
@@ -1103,6 +1287,7 @@ func LoadAllMentorCards(ctx context.Context, store SQLiteAccessor) ([]MentorCard
 		}
 		_ = json.Unmarshal([]byte(triggersJSON), &rec.Card.Triggers)
 		rec.Card.AuthorityTier = rec.AuthorityTier
+		rec.Derived, rec.CapsuleTag, rec.Scope = ParseMentorMetadataTags(rec.CapsuleName, rec.Card.Triggers)
 		rec.Vector = decodeFloat32Vector(vecBlob)
 		records = append(records, rec)
 	}

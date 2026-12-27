@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
+	"github.com/bonjoski/coppermind/pkg/capsule"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/epvp"
+	"github.com/bonjoski/coppermind/pkg/lenses"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
 )
@@ -242,5 +244,134 @@ func TestBrief_Slot2StrictScopeIsolationBeforeLimit(t *testing.T) {
 	// Reserved merkle_epoch_* keys must be rejected by SetVaultMetadata.
 	if err := store.SetVaultMetadata(ctx, "merkle_epoch_version", "1"); err == nil {
 		t.Fatalf("expected SetVaultMetadata to reject reserved merkle_epoch_version key")
+	}
+}
+
+func TestBrief_Slot4GuardrailsScopeTokenAndLatencySLA(t *testing.T) {
+	dir := t.TempDir()
+	store, err := sqlite.NewSQLiteStore(filepath.Join(dir, "brief_guardrails.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer mgr.Close()
+
+	// Seed TIER_1 invariant and 2 resolved HIGH findings each for target and sibling scopes.
+	_, err = mgr.Remember(ctx, brain.RememberRequest{
+		SessionID:     "demo",
+		Scope:         "bonjoski/demo",
+		Category:      "architecture",
+		AuthorityTier: "TIER_1_ARCHITECTURE",
+		Content:       "Architecture rule: always confine workspace file access.",
+		Provenance:    brain.ProvenanceLocalWorkspace,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, dh := range []string{"pt-1", "pt-2"} {
+		_, err = mgr.Remember(ctx, brain.RememberRequest{
+			SessionID:  "demo",
+			Scope:      "bonjoski/demo",
+			Category:   "observation",
+			Content:    "[HIGH] security-architect: CWE-22 path traversal via os.Open in file.go #" + string(rune('a'+i)),
+			Provenance: brain.ProvenanceLocalWorkspace,
+			Derived:    true,
+			SourceLens: "security-architect",
+			Severity:   "high",
+			Status:     "resolved",
+			DedupHash:  dh,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, dh := range []string{"sib-sql-1", "sib-sql-2"} {
+		_, err = mgr.Remember(ctx, brain.RememberRequest{
+			SessionID:  "other",
+			Scope:      "bonjoski/other-repo",
+			Category:   "observation",
+			Content:    "[HIGH] security-architect: CWE-89 sql injection in sibling query.go #" + string(rune('a'+i)),
+			Provenance: brain.ProvenanceLocalWorkspace,
+			Derived:    true,
+			SourceLens: "security-architect",
+			Severity:   "high",
+			Status:     "resolved",
+			DedupHash:  dh,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rep, err := lenses.DistillMentors(ctx, mgr, lenses.DistillMentorsOptions{Project: "demo"})
+	if err != nil {
+		t.Fatalf("DistillMentors: %v", err)
+	}
+	if !rep.Persisted || rep.DistilledCount != 2 {
+		t.Fatalf("expected 2 distilled cards, got %+v", rep)
+	}
+
+	// Warm up embedded default mentor catalog once before checking <8ms SLA.
+	_, _ = Compile(ctx, mgr, BriefRequest{
+		RepoDir:      dir,
+		Scope:        "bonjoski/demo",
+		TouchedFiles: []string{"pkg/fs/open.go"},
+		DetectedSDKs: []string{"go"},
+		IncludeWhy:   true,
+	})
+
+	var best time.Duration
+	var res *BriefResult
+	for i := 0; i < 5; i++ {
+		r, cErr := Compile(ctx, mgr, BriefRequest{
+			RepoDir:      dir,
+			Scope:        "bonjoski/demo",
+			TouchedFiles: []string{"pkg/fs/open.go"},
+			DetectedSDKs: []string{"go"},
+			IncludeWhy:   true,
+			MaxTokens:    HardMaxTokens,
+		})
+		if cErr != nil {
+			t.Fatalf("Compile run %d: %v", i, cErr)
+		}
+		if i == 0 || r.Duration < best {
+			best = r.Duration
+		}
+		res = r
+	}
+
+	if res.EstimatedTokens > HardMaxTokens || len(res.Markdown) > HardMaxTokens*4 {
+		t.Fatalf("brief exceeded <=800-token ceiling: est=%d chars=%d", res.EstimatedTokens, len(res.Markdown))
+	}
+	if best >= 8*time.Millisecond {
+		t.Fatalf("brief exceeded <8ms warm SLA: best=%v", best)
+	}
+	if !strings.Contains(res.Markdown, "## Guardrails") {
+		t.Fatalf("expected Slot 4 '## Guardrails' heading, got:\n%s", res.Markdown)
+	}
+	if !strings.Contains(res.Markdown, "GUARDRAIL|"+capsule.TierMentorCapsule+"|"+lenses.DistilledMentorCapsuleName) {
+		t.Fatalf("expected distilled guardrail card in Slot 4, got:\n%s", res.Markdown)
+	}
+	if strings.Contains(res.Markdown, "parameterized SQL") || strings.Contains(res.Markdown, "Use parameterized SQL queries") {
+		t.Fatalf("sibling repo distilled SQL guardrail leaked into bonjoski/demo brief:\n%s", res.Markdown)
+	}
+	if res.MentorNudgesCount > lenses.MaxMentorNudgeCards {
+		t.Fatalf("Slot 4 exceeded max %d cards: %d", lenses.MaxMentorNudgeCards, res.MentorNudgesCount)
+	}
+
+	// Verify every individual line in ## Guardrails stays strictly <= 120 tokens.
+	if idx := strings.Index(res.Markdown, "## Guardrails\n"); idx >= 0 {
+		section := res.Markdown[idx+len("## Guardrails\n"):]
+		for _, line := range strings.Split(section, "\n") {
+			if strings.HasPrefix(line, "</coppermind_brief>") || strings.TrimSpace(line) == "" {
+				break
+			}
+			if tok := lenses.EstimateTokens(line); tok > lenses.MaxMentorNudgeTokens {
+				t.Fatalf("guardrail line exceeded %d tokens (%d): %s", lenses.MaxMentorNudgeTokens, tok, line)
+			}
+		}
 	}
 }

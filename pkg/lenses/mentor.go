@@ -6,11 +6,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/capsule"
 	"github.com/bonjoski/coppermind/pkg/embedding"
+	"github.com/bonjoski/coppermind/pkg/scope"
 )
 
 const (
@@ -41,15 +43,23 @@ type MentorNudge struct {
 	Analogy       string  `json:"analogy,omitempty"`
 	KataCommand   string  `json:"kata_command,omitempty"`
 	CWEOrOWASP    string  `json:"cwe_or_owasp,omitempty"`
+	Derived       bool    `json:"derived,omitempty"`
+	CapsuleTag    string  `json:"capsule_tag,omitempty"`
+	Scope         string  `json:"scope,omitempty"`
 	Score         float32 `json:"score,omitempty"`
 }
 
 type indexedMentorCard struct {
-	rec             capsule.MentorCardRecord
-	triggersLower   []string
-	triggerTokens   []map[string]struct{}
-	sdkHaystack     string
-	cardTokens      map[string]struct{}
+	rec           capsule.MentorCardRecord
+	triggersLower []string
+	triggerTokens []map[string]struct{}
+	sdkHaystack   string
+	cardTokens    map[string]struct{}
+}
+
+type mentorCapsuleStampState struct {
+	count         int64
+	maxImportedAt int64
 }
 
 // SQLiteMentorLens implements MentorLens against Coppermind's local SQLite WAL mentor_cards table
@@ -58,10 +68,25 @@ type SQLiteMentorLens struct {
 	store    capsule.SQLiteAccessor
 	embedder brain.Embedder
 
-	cacheMu      sync.RWMutex
-	cachedLoaded bool
-	cachedGen    uint64
-	cachedCards  []indexedMentorCard
+	cacheMu         sync.RWMutex
+	cachedLoaded    bool
+	cachedGen       uint64
+	cachedStamp     mentorCapsuleStampState
+	cachedDVCheckNs int64
+	cachedCards     []indexedMentorCard
+}
+
+const mentorDataVersionPollInterval = 250 * time.Millisecond
+
+func (l *SQLiteMentorLens) mentorCapsuleStamp(ctx context.Context) (mentorCapsuleStampState, bool) {
+	if l.store == nil || l.store.DB() == nil {
+		return mentorCapsuleStampState{}, true
+	}
+	var st mentorCapsuleStampState
+	if err := l.store.DB().QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(imported_at), 0) FROM mentor_capsules`).Scan(&st.count, &st.maxImportedAt); err != nil {
+		return mentorCapsuleStampState{}, false
+	}
+	return st, true
 }
 
 // NewSQLiteMentorLens creates a lock-free WAL mentor lens backed by the active store.
@@ -87,9 +112,10 @@ func NewSQLiteMentorLens(store brain.MemoryStore, embedder brain.Embedder) *SQLi
 
 func (l *SQLiteMentorLens) loadIndexedCards(ctx context.Context) ([]indexedMentorCard, error) {
 	gen := capsule.MentorWriteGeneration()
+	nowNs := time.Now().UnixNano()
 
 	l.cacheMu.RLock()
-	if l.cachedLoaded && l.cachedGen == gen {
+	if l.cachedLoaded && l.cachedGen == gen && (nowNs-l.cachedDVCheckNs) < int64(mentorDataVersionPollInterval) {
 		cards := l.cachedCards
 		l.cacheMu.RUnlock()
 		return cards, nil
@@ -101,7 +127,13 @@ func (l *SQLiteMentorLens) loadIndexedCards(ctx context.Context) ([]indexedMento
 	defer l.cacheMu.Unlock()
 
 	gen = capsule.MentorWriteGeneration()
-	if l.cachedLoaded && l.cachedGen == gen {
+	nowNs = time.Now().UnixNano()
+	if l.cachedLoaded && l.cachedGen == gen && (nowNs-l.cachedDVCheckNs) < int64(mentorDataVersionPollInterval) {
+		return l.cachedCards, nil
+	}
+	stamp, ok := l.mentorCapsuleStamp(ctx)
+	if l.cachedLoaded && l.cachedGen == gen && ok && l.cachedStamp == stamp {
+		l.cachedDVCheckNs = nowNs
 		return l.cachedCards, nil
 	}
 
@@ -139,20 +171,33 @@ func (l *SQLiteMentorLens) loadIndexedCards(ctx context.Context) ([]indexedMento
 	indexed := make([]indexedMentorCard, len(records))
 	for i, rec := range records {
 		c := rec.Card
-		tLower := make([]string, len(c.Triggers))
-		tToks := make([]map[string]struct{}, len(c.Triggers))
-		for j, trig := range c.Triggers {
-			tl := strings.ToLower(strings.TrimSpace(trig))
-			tLower[j] = tl
-			if strings.Contains(tl, " ") {
-				tToks[j] = tokenizeMentorText(tl)
+		if !rec.Derived && rec.CapsuleTag == "" && rec.Scope == "" {
+			rec.Derived, rec.CapsuleTag, rec.Scope = capsule.ParseMentorMetadataTags(rec.CapsuleName, c.Triggers)
+		}
+		searchableTriggers := make([]string, 0, len(c.Triggers))
+		tLower := make([]string, 0, len(c.Triggers))
+		tToks := make([]map[string]struct{}, 0, len(c.Triggers))
+		for _, trig := range c.Triggers {
+			if capsule.IsReservedMentorMetadataTag(trig) {
+				continue
 			}
+			tl := strings.ToLower(strings.TrimSpace(trig))
+			if tl == "" {
+				continue
+			}
+			searchableTriggers = append(searchableTriggers, tl)
+			tLower = append(tLower, tl)
+			var tokMap map[string]struct{}
+			if strings.Contains(tl, " ") {
+				tokMap = tokenizeMentorText(tl)
+			}
+			tToks = append(tToks, tokMap)
 		}
 		indexed[i] = indexedMentorCard{
 			rec:           rec,
 			triggersLower: tLower,
 			triggerTokens: tToks,
-			sdkHaystack:   strings.ToLower(c.Domain + " " + c.Title + " " + strings.Join(c.Triggers, " ") + " " + c.SecureDefault),
+			sdkHaystack:   strings.ToLower(c.Domain + " " + c.Title + " " + strings.Join(searchableTriggers, " ") + " " + c.SecureDefault),
 			cardTokens: tokenizeMentorText(strings.ToLower(
 				c.Domain + " " + c.Title + " " + c.DeterministicEq + " " + c.SecureDefault + " " + c.WhyOneLiner + " " + c.CWEOrOWASP,
 			)),
@@ -161,6 +206,8 @@ func (l *SQLiteMentorLens) loadIndexedCards(ctx context.Context) ([]indexedMento
 
 	l.cachedCards = indexed
 	l.cachedGen = gen
+	l.cachedStamp = stamp
+	l.cachedDVCheckNs = nowNs
 	l.cachedLoaded = true
 
 	return indexed, nil
@@ -174,11 +221,26 @@ func (l *SQLiteMentorLens) Match(query string, detectedSDKs []string, maxCards i
 // MatchContext executes hybrid trigger/keyword + cosine semantic matching lock-free over SQLite WAL
 // (automatically merging the 24 embedded curated v1.0 mentor cards by ID with imported cards).
 func (l *SQLiteMentorLens) MatchContext(ctx context.Context, query string, detectedSDKs []string, maxCards int) ([]MentorNudge, error) {
+	return l.MatchContextScoped(ctx, query, detectedSDKs, "", scope.ModeAll, nil, maxCards)
+}
+
+// MatchContextScoped executes hybrid trigger/keyword + cosine semantic matching while enforcing
+// hierarchical scope isolation and optional policy scope allowlisting for locally distilled cards.
+// Curated/signed cards with empty Scope remain visible across workspaces.
+func (l *SQLiteMentorLens) MatchContextScoped(ctx context.Context, query string, detectedSDKs []string, activeScope string, scopeMode scope.Mode, allowScope func(string) bool, maxCards int) ([]MentorNudge, error) {
 	if strings.TrimSpace(query) == "" && len(detectedSDKs) == 0 {
 		return nil, fmt.Errorf("mentor lens requires a non-empty query or detected SDKs")
 	}
 	if maxCards <= 0 || maxCards > MaxMentorNudgeCards {
 		maxCards = MaxMentorNudgeCards
+	}
+	normActive, err := scope.Normalize(activeScope)
+	if err != nil {
+		return nil, err
+	}
+	effectiveMode := scopeMode
+	if effectiveMode == "" {
+		effectiveMode = scope.ModeAncestors
 	}
 
 	indexed, err := l.loadIndexedCards(ctx)
@@ -212,6 +274,22 @@ func (l *SQLiteMentorLens) MatchContext(ctx context.Context, query string, detec
 
 	scored := make([]scoredCard, 0, len(indexed))
 	for i := range indexed {
+		cardScope := indexed[i].rec.Scope
+		if cardScope != "" {
+			if allowScope != nil && !allowScope(cardScope) {
+				continue
+			}
+			switch effectiveMode {
+			case scope.ModeAll:
+			default:
+				if normActive == "" && effectiveMode == scope.ModeAncestors {
+					continue
+				}
+				if !scope.Matches(cardScope, normActive, effectiveMode) {
+					continue
+				}
+			}
+		}
 		score := scoreIndexedMentorCard(&indexed[i], queryLower, queryTokens, sdkLower, queryVec)
 		if score <= 0.0 {
 			continue
@@ -330,6 +408,9 @@ func buildBudgetedNudge(rec capsule.MentorCardRecord, score float32) MentorNudge
 		Analogy:       strings.TrimSpace(card.DeterministicEq),
 		KataCommand:   kataCmd,
 		CWEOrOWASP:    strings.TrimSpace(card.CWEOrOWASP),
+		Derived:       rec.Derived,
+		CapsuleTag:    rec.CapsuleTag,
+		Scope:         rec.Scope,
 		Score:         score,
 	}
 

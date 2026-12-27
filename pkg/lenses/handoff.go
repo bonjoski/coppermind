@@ -47,6 +47,8 @@ const (
 	CircuitBreakerRoundThreshold = 3
 	// PresetGate2 expands to the canonical 4-lens pre-commit Gate 2 batch.
 	PresetGate2 = "gate2"
+	// PresetIdeation expands to the canonical 2-lens Phase 1/2 ideation stress-test batch.
+	PresetIdeation = "ideation"
 )
 
 // ResolveLensPreset expands a strictly allowlisted preset name into a fresh canonical lens slice.
@@ -54,8 +56,10 @@ func ResolveLensPreset(preset string) ([]string, error) {
 	switch strings.ToLower(strings.TrimSpace(preset)) {
 	case PresetGate2:
 		return []string{"drift-auditor", "red-team", "security-architect", "systems-architect"}, nil
+	case PresetIdeation:
+		return []string{"devils-advocate", "synthesizer"}, nil
 	default:
-		return nil, fmt.Errorf("%w: unknown preset %q (supported: %q)", ErrInvalidBatchArgs, strings.TrimSpace(preset), PresetGate2)
+		return nil, fmt.Errorf("%w: unknown preset %q (supported: %q, %q)", ErrInvalidBatchArgs, strings.TrimSpace(preset), PresetGate2, PresetIdeation)
 	}
 }
 

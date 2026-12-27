@@ -330,13 +330,14 @@ func runBrief(args []string) {
 	repoDir := fs.String("repo", "", "Repository directory (defaults to cwd)")
 	scopeFlag := fs.String("scope", "", "Optional hierarchical scope (e.g. platform/payments/webhooks)")
 	scopeMode := fs.String("scope-mode", "ancestors", "Scope matching mode (ancestors|exact|subtree|lineage|all)")
+	sdksFlag := fs.String("sdks", "", "Optional comma-separated SDK/framework hints for Slot 4 Guardrails")
 	maxTokens := fs.Int("max-tokens", brief.HardMaxTokens, "Token budget ceiling (max 800)")
 	format := fs.String("format", "markdown", "Output format: markdown or json (legacy alias for --json)")
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON output")
 	showWhy := fs.Bool("why", false, "Include retrieval provenance explaining why each item was selected")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output (emit brief body only)")
 	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind brief [--scope <scope>] [--scope-mode ancestors|exact|subtree|lineage|all] [--why] [--json] [-q]\n\nCompile a <8ms, <=800-token deterministic workspace context brief.")
+	parseFlagsOrExit(fs, args, "Usage: coppermind brief [--scope <scope>] [--scope-mode ancestors|exact|subtree|lineage|all] [--sdks a,b] [--why] [--json] [-q]\n\nCompile a <8ms, <=800-token deterministic workspace context brief.")
 
 	useJSON := *asJSON || strings.EqualFold(strings.TrimSpace(*format), "json")
 	fmtMode := "markdown"
@@ -350,13 +351,23 @@ func runBrief(args []string) {
 	}
 	defer mgr.Close()
 
+	var detectedSDKs []string
+	if strings.TrimSpace(*sdksFlag) != "" {
+		for _, s := range strings.Split(*sdksFlag, ",") {
+			if t := strings.TrimSpace(s); t != "" {
+				detectedSDKs = append(detectedSDKs, t)
+			}
+		}
+	}
+
 	res, err := brief.Compile(context.Background(), mgr, brief.BriefRequest{
-		RepoDir:    *repoDir,
-		Scope:      *scopeFlag,
-		ScopeMode:  *scopeMode,
-		IncludeWhy: *showWhy,
-		MaxTokens:  *maxTokens,
-		Format:     fmtMode,
+		RepoDir:      *repoDir,
+		Scope:        *scopeFlag,
+		ScopeMode:    *scopeMode,
+		IncludeWhy:   *showWhy,
+		MaxTokens:    *maxTokens,
+		DetectedSDKs: detectedSDKs,
+		Format:       fmtMode,
 	})
 	if err != nil {
 		exitForError(err, "Valid --scope-mode values: ancestors, exact, subtree, lineage, all.", useJSON)
@@ -366,7 +377,7 @@ func runBrief(args []string) {
 		fmt.Println(out)
 		return
 	}
-	if *quiet && res.InvariantsCount == 0 && res.OpenAlertsCount == 0 && res.PendingInboxCount == 0 && res.DecisionsCount == 0 {
+	if *quiet && res.InvariantsCount == 0 && res.OpenAlertsCount == 0 && res.PendingInboxCount == 0 && res.DecisionsCount == 0 && res.MentorNudgesCount == 0 {
 		return
 	}
 	fmt.Println(res.Markdown)

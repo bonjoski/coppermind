@@ -340,7 +340,9 @@ func registeredToolDefs() []ToolDef {
 					"scope_mode": { "type": "string", "enum": ["ancestors", "exact", "subtree", "lineage", "all"], "description": "Scope matching mode (default: ancestors)." },
 					"max_tokens": { "type": "integer", "description": "Token budget ceiling (default and hard cap: 800)." },
 					"include_why": { "type": "boolean", "description": "Include retrieval provenance metadata explaining why each slot item was included." },
-					"repo_dir": { "type": "string", "description": "Optional repository root directory for git branch/dirty-file detection." }
+					"repo_dir": { "type": "string", "description": "Optional repository root directory for git branch/dirty-file detection." },
+					"touched_files": { "type": "array", "items": { "type": "string" }, "description": "Optional relative touched file paths for Slot 1 invariants and Slot 4 Guardrails matching." },
+					"detected_sdks": { "type": "array", "items": { "type": "string" }, "description": "Optional SDK/framework hints (max 16) for Slot 4 Guardrails mentor matching." }
 				}
 			}`),
 		},
@@ -359,14 +361,14 @@ func registeredToolDefs() []ToolDef {
 		},
 		{
 			Name:        "coppermind_lens_prepare",
-			Description: "Prepare a zero-API-key host-evaluated memory lens prompt bundle (single lens or batched multi-lens array) bound to a real git diff (via repo_path + diff_mode) or memory node, with radar/RFC recall, code-aware secret redaction, XML <untrusted_artifact> fencing, and a single-use HMAC-SHA256 eval_token.",
+			Description: "Prepare a zero-API-key host-evaluated memory lens prompt bundle (single lens or batched multi-lens array) bound to a real git diff (via repo_path + diff_mode) or memory node, with radar/RFC recall, code-aware secret redaction, XML <untrusted_artifact> fencing, and a single-use HMAC-SHA512 eval_token.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
 					"lens": { "type": "string", "enum": ["security-architect", "systems-architect", "drift-auditor", "synthesizer", "red-team", "devils-advocate"], "description": "Single memory lens persona to prepare (mutually exclusive with lenses and preset)." },
 					"lenses": { "type": "array", "items": { "type": "string", "enum": ["security-architect", "systems-architect", "drift-auditor", "synthesizer", "red-team", "devils-advocate"] }, "minItems": 2, "maxItems": 6, "description": "Batched multi-lens personas (2..6) evaluated in a single diff/recall/token pass (mutually exclusive with lens, preset, and from_inbox)." },
-					"preset": { "type": "string", "enum": ["gate2"], "description": "Preferred shorthand preset ('gate2' expands to the canonical 4-lens pre-commit batch; mutually exclusive with lens, lenses, and from_inbox)." },
-					"repo_path": { "type": "string", "description": "Preferred: path to local git repository to read real git diff directly off disk (bound into eval_token SHA-256)." },
+					"preset": { "type": "string", "enum": ["gate2", "ideation"], "description": "Preferred shorthand preset ('gate2' = canonical 4-lens pre-commit batch; 'ideation' = 2-lens devils-advocate + synthesizer RFC stress-test batch; mutually exclusive with lens, lenses, and from_inbox)." },
+					"repo_path": { "type": "string", "description": "Preferred: path to local git repository to read real git diff directly off disk (bound into eval_token SHA-512)." },
 					"diff_mode": { "type": "string", "enum": ["working", "staged", "head"], "description": "Git diff scope when repo_path is provided (default: working = staged+unstaged+untracked)." },
 					"file_paths": { "type": "array", "items": { "type": "string" }, "description": "Optional relative file paths within repo_path to narrow the git diff." },
 					"since_eval_token": { "type": "string", "description": "Optional prior-round eval_token (up to 60m old) for Round 2+ incremental delta re-verification with <verify_fixes> injection (requires repo_path; incompatible with from_inbox and diff_mode=head)." },
@@ -383,11 +385,11 @@ func registeredToolDefs() []ToolDef {
 		},
 		{
 			Name:        "coppermind_lens_submit",
-			Description: "Validate a single-use HMAC-SHA256 eval_token and ingest host-evaluated JSON findings (and checked_surfaces attestation) through deterministic NFKC/memguard quarantine, EnforcePoCGate, SHA-256 deduplication, scoped TIER_3_DERIVED persistence, and optional BLPR-v1 receipt emission.",
+			Description: "Validate a single-use HMAC-SHA512 eval_token and ingest host-evaluated JSON findings (and checked_surfaces attestation) through deterministic NFKC/memguard quarantine, EnforcePoCGate, SHA-512 deduplication, scoped TIER_3_DERIVED persistence, and optional BLPR-v1 receipt emission.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
-					"eval_token": { "type": "string", "description": "Single-use HMAC-SHA256 eval_token returned by coppermind_lens_prepare." },
+					"eval_token": { "type": "string", "description": "Single-use HMAC-SHA512 eval_token returned by coppermind_lens_prepare." },
 					"findings_json": { "description": "Strict JSON string or object matching {\"findings\": [...], \"checked_surfaces\": [...]} produced by the host AI model." },
 					"project": { "type": "string", "description": "Optional isolated project vault name (must match eval_token project if provided)." },
 					"session_id": { "type": "string", "description": "Session/worktree identifier (must match eval_token session_id when token is session-bound)." },
@@ -456,6 +458,22 @@ func registeredToolDefs() []ToolDef {
 				"required": ["eval_token", "digest_json"]
 			}`),
 		},
+		{
+			Name:        "coppermind_mentor_distill",
+			Description: "Cluster recurring resolved CRITICAL/HIGH observations (>=2 distinct occurrences per scope/org and pattern class) into sanitized, injection-fenced, <=120-token draft TIER_2_MENTOR_CAPSULE guardrail cards tagged derived=true and local-distilled-v1.",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"project": { "type": "string", "description": "Optional isolated project vault name." },
+					"scope": { "type": "string", "description": "Optional hierarchical scope filter." },
+					"scope_mode": { "type": "string", "enum": ["ancestors", "exact", "subtree", "lineage", "all"], "description": "Scope matching mode when scope is provided (default: ancestors)." },
+					"min_occurrences": { "type": "integer", "description": "Minimum distinct resolved occurrences per cluster (default and hard floor: 2)." },
+					"max_cards": { "type": "integer", "description": "Maximum guardrail cards to emit (default: 50, max: 100)." },
+					"capsule_name": { "type": "string", "description": "Optional distilled capsule name matching local-distilled-<slug> (default: local-distilled-v1)." },
+					"dry_run": { "type": "boolean", "description": "Preview distilled cards without persisting to mentor_capsules/mentor_cards (default: false)." }
+				}
+			}`),
+		},
 	}
 }
 
@@ -495,6 +513,8 @@ func (s *Server) handleToolsCall(ctx context.Context, msg *JSONRPCMessage) *JSON
 		result, err = s.callDigestPrepare(ctx, params.Arguments, params.Meta)
 	case "coppermind_digest_submit":
 		result, err = s.callDigestSubmit(ctx, params.Arguments, params.Meta)
+	case "coppermind_mentor_distill":
+		result, err = s.callMentorDistill(ctx, params.Arguments)
 	default:
 		return NewErrorResponse(msg.ID, ErrCodeMethodNotFound, fmt.Sprintf("Tool %q not found", params.Name))
 	}
@@ -608,7 +628,40 @@ func classifyCoppermindError(toolName string, err error) *ToolCallResult {
 			Retryable:      true,
 			Summary:        fmt.Sprintf("Paused %s: %s", SanitizeSingleLine(toolName), errMsg),
 			RemediationCmd: "coppermind status",
-			Why:            "Specify a configured lens or non-overlapping lenses array (2..6 configured lenses, incompatible with from_inbox).",
+			Why:            "Specify a configured lens, preset ('gate2'|'ideation'), or non-overlapping lenses array (2..6 configured lenses, incompatible with from_inbox).",
+		})
+
+	case errors.Is(err, lenses.ErrDistillMinOccurrences),
+		errors.Is(err, lenses.ErrDistillInvalidCapsuleName),
+		errors.Is(err, capsule.ErrMentorTierEscalation),
+		errors.Is(err, capsule.ErrMentorValidation):
+		return NewUBMCPv1ErrorResult(FixForwardError{
+			Code:           "COPPERMIND_VALIDATION_DENY",
+			ExitCode:       ExitCodePolicyDeny,
+			Retryable:      true,
+			Summary:        fmt.Sprintf("Paused %s: %s", SanitizeSingleLine(toolName), errMsg),
+			RemediationCmd: "coppermind mentor distill --dry-run",
+			Why:            "Distilled mentor cards require >=2 distinct resolved CRIT/HIGH occurrences, local-distilled-<slug> capsule naming, and strict TIER_2_MENTOR_CAPSULE authority lock.",
+		})
+
+	case errors.Is(err, capsule.ErrMentorFirewallBlocked):
+		return NewUBMCPv1ErrorResult(FixForwardError{
+			Code:           "COPPERMIND_FIREWALL_DENY",
+			ExitCode:       ExitCodePolicyDeny,
+			Retryable:      false,
+			Summary:        fmt.Sprintf("Paused %s: %s", SanitizeSingleLine(toolName), errMsg),
+			RemediationCmd: "coppermind mentor distill --dry-run",
+			Why:            "Distilled mentor cards must pass OWASP LLM01 prompt-injection and invisible/bidi rune screening fail closed.",
+		})
+
+	case errors.Is(err, capsule.ErrMentorSecretDetected):
+		return NewUBMCPv1ErrorResult(FixForwardError{
+			Code:           "COPPERMIND_SECRET_QUARANTINE",
+			ExitCode:       ExitCodePolicyDeny,
+			Retryable:      false,
+			Summary:        fmt.Sprintf("Paused %s: %s", SanitizeSingleLine(toolName), errMsg),
+			RemediationCmd: "coppermind mentor distill --dry-run",
+			Why:            "Distilled mentor cards must never retain raw credentials or secrets.",
 		})
 
 	case isValidationPolicyError(errMsg):
@@ -844,6 +897,31 @@ func (s *Server) callRecall(ctx context.Context, args json.RawMessage, meta *Too
 
 	// Fast-path: Mentor Cognitive Lens (sub-5ms lock-free WAL read, hard ceiling 2 cards, <=120 tokens/nudge)
 	if strings.EqualFold(strings.TrimSpace(input.Lens), "mentor") {
+		gitCtx := gitscope.Detect("")
+		resolvedScope, scErr := scope.Resolve(input.Scope, "", gitCtx.RepoPath)
+		if scErr != nil {
+			return nil, fmt.Errorf("validation failed: %w", scErr)
+		}
+		scMode := scope.ModeAncestors
+		if strings.TrimSpace(input.ScopeMode) != "" {
+			parsedMode, mErr := scope.ParseMode(input.ScopeMode)
+			if mErr != nil {
+				return nil, fmt.Errorf("validation failed: %w", mErr)
+			}
+			scMode = parsedMode
+		}
+		var allowScope func(string) bool
+		if mgr != nil {
+			if pol, hasPol := mgr.Policy(); hasPol {
+				if resolvedScope != "" && !pol.ScopeAllowed(resolvedScope) {
+					return nil, fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", brain.ErrPolicyDenied, resolvedScope)
+				}
+				if scMode == scope.ModeAll && !pol.ScopeAllowed("") {
+					return nil, fmt.Errorf("%w: scope_mode=all is denied under restricted allowed_vault_scopes", brain.ErrPolicyDenied)
+				}
+				allowScope = pol.ScopeAllowed
+			}
+		}
 		mentorLens := s.mentorLens
 		if input.Project != "" || mentorLens == nil {
 			var st brain.MemoryStore
@@ -852,7 +930,7 @@ func (s *Server) callRecall(ctx context.Context, args json.RawMessage, meta *Too
 			}
 			mentorLens = lenses.NewSQLiteMentorLens(st, embedding.NewLocalHashEmbedder(128))
 		}
-		nudges, err := mentorLens.MatchContext(ctx, input.Query, input.DetectedSDKs, input.Limit)
+		nudges, err := mentorLens.MatchContextScoped(ctx, input.Query, input.DetectedSDKs, resolvedScope, scMode, allowScope, input.Limit)
 		if err != nil {
 			return nil, err
 		}
@@ -1276,12 +1354,14 @@ func (s *Server) callStatus(ctx context.Context) (*ToolCallResult, error) {
 
 func (s *Server) callBrief(ctx context.Context, args json.RawMessage) (*ToolCallResult, error) {
 	var input struct {
-		Project    string `json:"project"`
-		Scope      string `json:"scope"`
-		ScopeMode  string `json:"scope_mode"`
-		MaxTokens  int    `json:"max_tokens"`
-		IncludeWhy bool   `json:"include_why"`
-		RepoDir    string `json:"repo_dir"`
+		Project      string   `json:"project"`
+		Scope        string   `json:"scope"`
+		ScopeMode    string   `json:"scope_mode"`
+		MaxTokens    int      `json:"max_tokens"`
+		IncludeWhy   bool     `json:"include_why"`
+		RepoDir      string   `json:"repo_dir"`
+		TouchedFiles []string `json:"touched_files"`
+		DetectedSDKs []string `json:"detected_sdks"`
 	}
 	if len(bytesTrimSpace(args)) > 0 {
 		if err := json.Unmarshal(args, &input); err != nil {
@@ -1296,11 +1376,13 @@ func (s *Server) callBrief(ctx context.Context, args json.RawMessage) (*ToolCall
 	defer cleanup()
 
 	res, err := brief.Compile(ctx, mgr, brief.BriefRequest{
-		RepoDir:    strings.TrimSpace(input.RepoDir),
-		Scope:      strings.TrimSpace(input.Scope),
-		ScopeMode:  strings.TrimSpace(input.ScopeMode),
-		IncludeWhy: input.IncludeWhy,
-		MaxTokens:  input.MaxTokens,
+		RepoDir:      strings.TrimSpace(input.RepoDir),
+		Scope:        strings.TrimSpace(input.Scope),
+		ScopeMode:    strings.TrimSpace(input.ScopeMode),
+		IncludeWhy:   input.IncludeWhy,
+		MaxTokens:    input.MaxTokens,
+		TouchedFiles: input.TouchedFiles,
+		DetectedSDKs: input.DetectedSDKs,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("validation failed: %w", err)
@@ -2211,5 +2293,59 @@ func (s *Server) callDigestSubmit(ctx context.Context, args json.RawMessage, met
 	return &ToolCallResult{
 		Content:           []TextContent{{Type: "text", Text: string(raw)}},
 		StructuredContent: res,
+	}, nil
+}
+
+func (s *Server) callMentorDistill(ctx context.Context, args json.RawMessage) (*ToolCallResult, error) {
+	var input struct {
+		Project        string `json:"project"`
+		Scope          string `json:"scope"`
+		ScopeMode      string `json:"scope_mode"`
+		MinOccurrences int    `json:"min_occurrences"`
+		MaxCards       int    `json:"max_cards"`
+		CapsuleName    string `json:"capsule_name"`
+		DryRun         bool   `json:"dry_run"`
+	}
+	if len(bytesTrimSpace(args)) > 0 {
+		if err := json.Unmarshal(args, &input); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+
+	var scMode scope.Mode
+	if strings.TrimSpace(input.ScopeMode) != "" {
+		parsed, err := scope.ParseMode(input.ScopeMode)
+		if err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+		scMode = parsed
+	}
+
+	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	proj := s.effectiveProjectName(input.Project)
+	rep, err := lenses.DistillMentors(ctx, mgr, lenses.DistillMentorsOptions{
+		Project:        proj,
+		CapsuleName:    input.CapsuleName,
+		Scope:          input.Scope,
+		ScopeMode:      scMode,
+		MinOccurrences: input.MinOccurrences,
+		MaxCards:       input.MaxCards,
+		DryRun:         input.DryRun,
+	})
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(rep)
+	if err != nil {
+		return nil, fmt.Errorf("failed marshaling mentor distill report: %w", err)
+	}
+	return &ToolCallResult{
+		Content:           []TextContent{{Type: "text", Text: string(raw)}},
+		StructuredContent: rep,
 	}, nil
 }
