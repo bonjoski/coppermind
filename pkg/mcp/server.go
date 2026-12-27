@@ -1242,6 +1242,17 @@ func (s *Server) callStatus(ctx context.Context) (*ToolCallResult, error) {
 	if s.worker != nil {
 		metrics := s.worker.Metrics()
 		workerStatus = fmt.Sprintf("Active (Processed: %d, Failed: %d)", metrics.TasksProcessed, metrics.TasksFailed)
+		if len(metrics.Failures) > 0 {
+			limit := len(metrics.Failures)
+			if limit > 5 {
+				limit = 5
+			}
+			var parts []string
+			for _, f := range metrics.Failures[:limit] {
+				parts = append(parts, fmt.Sprintf("%s x%d (last: %s)", f.Reason, f.Count, f.LastError))
+			}
+			workerStatus += "\n  Failures: " + strings.Join(parts, "; ")
+		}
 	}
 
 	status := fmt.Sprintf(

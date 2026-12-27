@@ -19,12 +19,15 @@ import (
 
 // Compile-time parity assertions ensuring PostgresStore implements every Profile A capability interface.
 var (
-	_ storage.GraphStore       = (*PostgresStore)(nil)
-	_ storage.IndexedFileStore = (*PostgresStore)(nil)
-	_ storage.InboxStore       = (*PostgresStore)(nil)
-	_ storage.VectorAdminStore = (*PostgresStore)(nil)
-	_ storage.ExplorerStore    = (*PostgresStore)(nil)
-	_ storage.CartridgeStore   = (*PostgresStore)(nil)
+	_ storage.GraphStore                = (*PostgresStore)(nil)
+	_ storage.IndexedFileStore          = (*PostgresStore)(nil)
+	_ storage.InboxStore                = (*PostgresStore)(nil)
+	_ storage.ScopedInboxStore          = (*PostgresStore)(nil)
+	_ storage.ScopeModeObservationStore = (*PostgresStore)(nil)
+	_ storage.MetadataStore             = (*PostgresStore)(nil)
+	_ storage.VectorAdminStore          = (*PostgresStore)(nil)
+	_ storage.ExplorerStore             = (*PostgresStore)(nil)
+	_ storage.CartridgeStore            = (*PostgresStore)(nil)
 )
 
 // --- ACT-R Access Tracking ---
@@ -537,39 +540,68 @@ func (s *PostgresStore) EnqueuePendingTicket(ctx context.Context, ticket storage
 	if ticket.CreatedAt.IsZero() {
 		ticket.CreatedAt = time.Now()
 	}
+	if ticket.Scope != "" {
+		normScope, err := scope.Normalize(ticket.Scope)
+		if err != nil {
+			return err
+		}
+		ticket.Scope = normScope
+	}
 	sinksJSON, _ := json.Marshal(ticket.MatchedSinks)
 	if ticket.MatchedSinks == nil {
 		sinksJSON = []byte("[]")
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO pending_lens_tickets (
-			id, lens_name, commit_sha, memory_id, repo_name, branch_name, summary, matched_sinks_json, status, created_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			id, lens_name, commit_sha, memory_id, repo_name, branch_name, summary, scope, matched_sinks_json, status, created_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT DO NOTHING
 	`, ticket.ID, ticket.LensName, ticket.CommitSHA, ticket.MemoryID, ticket.RepoName, ticket.BranchName,
-		ticket.Summary, sinksJSON, ticket.Status, ticket.CreatedAt.UnixNano())
+		ticket.Summary, ticket.Scope, sinksJSON, ticket.Status, ticket.CreatedAt.UnixNano())
 	return err
 }
 
 // ListPendingTickets returns inbox tickets filtered by optional lensName and status.
 func (s *PostgresStore) ListPendingTickets(ctx context.Context, lensName, status string, limit int) ([]storage.PendingLensTicket, error) {
+	return s.ListPendingTicketsScoped(ctx, lensName, status, "", scope.ModeAll, limit)
+}
+
+// ListPendingTicketsScoped returns inbox tickets filtered by lensName, status, and hierarchical
+// (targetScope, mode) strictly in SQL BEFORE ORDER BY / LIMIT.
+func (s *PostgresStore) ListPendingTicketsScoped(ctx context.Context, lensName, status, targetScope string, mode scope.Mode, limit int) ([]storage.PendingLensTicket, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}
-	query := `SELECT id, lens_name, commit_sha, memory_id, repo_name, branch_name, summary, matched_sinks_json, status, created_at, resolved_at FROM pending_lens_tickets WHERE 1=1`
+	normScope, err := scope.Normalize(targetScope)
+	if err != nil {
+		return nil, err
+	}
+	parsedMode, err := scope.ParseMode(string(mode))
+	if err != nil {
+		return nil, err
+	}
+	if normScope == "" && parsedMode == scope.ModeAncestors {
+		parsedMode = scope.ModeExact
+	}
+	const scopeExpr = "COALESCE(NULLIF(t.scope, ''), m.scope, '')"
+	query := `SELECT t.id, t.lens_name, t.commit_sha, t.memory_id, t.repo_name, t.branch_name, t.summary, ` + scopeExpr + `, t.matched_sinks_json, t.status, t.created_at, t.resolved_at
+		FROM pending_lens_tickets t
+		LEFT JOIN memory_nodes m ON m.id = t.memory_id
+		WHERE 1=1`
 	var args []any
 	idx := 1
 	if lensName != "" && lensName != "all" {
-		query += fmt.Sprintf(" AND lens_name = $%d", idx)
+		query += fmt.Sprintf(" AND t.lens_name = $%d", idx)
 		args = append(args, lensName)
 		idx++
 	}
 	if status != "" {
-		query += fmt.Sprintf(" AND status = $%d", idx)
+		query += fmt.Sprintf(" AND t.status = $%d", idx)
 		args = append(args, status)
 		idx++
 	}
-	query += fmt.Sprintf(" ORDER BY created_at ASC LIMIT $%d", idx)
+	query, args, idx = appendPostgresScopeExprPredicate(query, args, idx, scopeExpr, normScope, parsedMode)
+	query += fmt.Sprintf(" ORDER BY t.created_at ASC LIMIT $%d", idx)
 	args = append(args, limit)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -584,7 +616,7 @@ func (s *PostgresStore) ListPendingTickets(ctx context.Context, lensName, status
 		var sinksJSON []byte
 		var createdNano int64
 		var resolvedNano sql.NullInt64
-		if err := rows.Scan(&t.ID, &t.LensName, &t.CommitSHA, &t.MemoryID, &t.RepoName, &t.BranchName, &t.Summary, &sinksJSON, &t.Status, &createdNano, &resolvedNano); err != nil {
+		if err := rows.Scan(&t.ID, &t.LensName, &t.CommitSHA, &t.MemoryID, &t.RepoName, &t.BranchName, &t.Summary, &t.Scope, &sinksJSON, &t.Status, &createdNano, &resolvedNano); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal(sinksJSON, &t.MatchedSinks)
@@ -596,6 +628,26 @@ func (s *PostgresStore) ListPendingTickets(ctx context.Context, lensName, status
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// GetVaultMetadata returns the persisted value for key from vault_metadata (empty string if absent).
+func (s *PostgresStore) GetVaultMetadata(ctx context.Context, key string) (string, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM vault_metadata WHERE key = $1`, key).Scan(&val)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return val, err
+}
+
+// SetVaultMetadata upserts key/value in vault_metadata.
+// Rejects reserved merkle_epoch_* keys fail-closed so callers cannot clobber epoch pins.
+func (s *PostgresStore) SetVaultMetadata(ctx context.Context, key, value string) error {
+	if strings.HasPrefix(strings.TrimSpace(key), "merkle_epoch_") {
+		return fmt.Errorf("security policy violation: reserved vault_metadata key %q", key)
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO vault_metadata (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, key, value)
+	return err
 }
 
 // PeekOldestPendingTicket returns the oldest pending ticket for lensName (or any lens if empty).

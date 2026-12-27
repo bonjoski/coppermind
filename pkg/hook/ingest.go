@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -245,6 +246,7 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 		lensCfg = lenses.DefaultConfig()
 	}
 	if inboxStore, ok := mgr.Store().(storage.InboxStore); ok && lensCfg != nil {
+		gate2Passed := isSigned && allGate2LensesPassed(zeroFindingLenses)
 		for i := range lensCfg.Lenses {
 			lc := &lensCfg.Lenses[i]
 			if lc.Name == "" {
@@ -258,8 +260,14 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 			if lc.PrefilterRegex == "" {
 				continue
 			}
+			lowerLens := strings.ToLower(lc.Name)
 			// Skip enqueuing duplicate post-commit ticket if this lens already passed pre-commit (non-degraded).
-			if preAuditedLenses[strings.ToLower(lc.Name)] {
+			if preAuditedLenses[lowerLens] {
+				continue
+			}
+			// Suppress redundant post-commit devils-advocate/synthesizer tickets on cryptographically
+			// signed commits where all 4 required Gate 2 lenses passed strictly with "=0".
+			if gate2Passed && (lowerLens == "devils-advocate" || lowerLens == "synthesizer") {
 				continue
 			}
 			summary := fmt.Sprintf("Commit %.8s (%s): %s", commitSHA, branchName, commitMsg)
@@ -273,6 +281,7 @@ func IngestCommit(ctx context.Context, mgr *brain.Manager, repoRoot string, lens
 				RepoName:     repoName,
 				BranchName:   branchName,
 				Summary:      summary,
+				Scope:        node.Scope,
 				MatchedSinks: []string{lc.Name + "_prefilter"},
 				Status:       "pending",
 				CreatedAt:    time.Now(),
@@ -305,24 +314,308 @@ func resolveSignedCommitWorkingObservations(ctx context.Context, mgr *brain.Mana
 	if repoRootSHA == "" {
 		return 0
 	}
-	stages := []string{lenses.AuditStagePreCommitStaged}
-	if statusOut, sErr := runGit(ctx, repoRoot, "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "--untracked-files=all"); sErr == nil && strings.TrimSpace(statusOut) == "" {
-		stages = []string{lenses.AuditStagePreCommitWorking, lenses.AuditStagePreCommitStaged}
-	}
 	lensList := make([]string, 0, len(zeroFindingLenses))
 	for l := range zeroFindingLenses {
 		lensList = append(lensList, l)
 	}
-	resolved, rErr := resolver.ResolveWorkingObservations(ctx, storage.WorkingResolveFilter{
+
+	statusOut, sErr := runGit(ctx, repoRoot, "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "-z", "--untracked-files=all")
+	if sErr == nil && statusOut == "" {
+		// Completely clean worktree: resolve both pre_commit_working and pre_commit_staged.
+		resolved, rErr := resolver.ResolveWorkingObservations(ctx, storage.WorkingResolveFilter{
+			Scope:          targetScope,
+			RepoRootSHA256: repoRootSHA,
+			Lenses:         lensList,
+			AuditStages:    []string{lenses.AuditStagePreCommitWorking, lenses.AuditStagePreCommitStaged},
+		})
+		if rErr != nil {
+			return 0
+		}
+		return resolved
+	}
+
+	// Always resolve pre_commit_staged on signed zero-finding commits.
+	stagedResolved, _ := resolver.ResolveWorkingObservations(ctx, storage.WorkingResolveFilter{
 		Scope:          targetScope,
 		RepoRootSHA256: repoRootSHA,
 		Lenses:         lensList,
-		AuditStages:    stages,
+		AuditStages:    []string{lenses.AuditStagePreCommitStaged},
 	})
-	if rErr != nil {
-		return 0
+	if sErr != nil {
+		// Git status failed -> fail closed (never touch pre_commit_working).
+		return stagedResolved
 	}
-	return resolved
+
+	// When unrelated untracked/dirty files exist, resolve pre_commit_working observations ONLY
+	// if every normalized EntryPoint / linked file: edge is strictly inside HEAD files and NOT dirty.
+	headOut, hErr := runGit(ctx, repoRoot, "diff-tree", "--root", "--no-commit-id", "--name-only", "-z", "-r", "HEAD")
+	if hErr != nil {
+		return stagedResolved
+	}
+	headSet := parseNameOnlyZPaths(headOut)
+	if len(headSet) == 0 {
+		return stagedResolved
+	}
+	dirtySet, dirtyDirs := parsePorcelainZPaths(statusOut)
+	workingFilter := storage.WorkingResolveFilter{
+		Scope:          targetScope,
+		RepoRootSHA256: repoRootSHA,
+		Lenses:         lensList,
+		AuditStages:    []string{lenses.AuditStagePreCommitWorking},
+	}
+	candidates, lErr := resolver.ListWorkingObservations(ctx, workingFilter)
+	if lErr != nil || len(candidates) == 0 {
+		return stagedResolved
+	}
+	graphStore, _ := mgr.Store().(storage.GraphStore)
+	var eligibleIDs []string
+	for _, n := range candidates {
+		if observationRefsSubsetOfCleanHead(ctx, graphStore, n, headSet, dirtySet, dirtyDirs) {
+			eligibleIDs = append(eligibleIDs, n.ID)
+		}
+	}
+	if len(eligibleIDs) == 0 {
+		return stagedResolved
+	}
+	workingFilter.RestrictToIDs = true
+	workingFilter.AllowedIDs = eligibleIDs
+	workingResolved, _ := resolver.ResolveWorkingObservations(ctx, workingFilter)
+	return stagedResolved + workingResolved
+}
+
+var requiredGate2Lenses = []string{
+	"security-architect",
+	"systems-architect",
+	"drift-auditor",
+	"red-team",
+}
+
+func allGate2LensesPassed(zeroFindingLenses map[string]bool) bool {
+	for _, lens := range requiredGate2Lenses {
+		if !zeroFindingLenses[lens] {
+			return false
+		}
+	}
+	return true
+}
+
+func parseNameOnlyZPaths(out string) map[string]bool {
+	res := make(map[string]bool)
+	for _, entry := range strings.Split(out, "\x00") {
+		if norm := normalizeRepoRelPath(entry); norm != "" {
+			res[norm] = true
+		}
+	}
+	return res
+}
+
+func parsePorcelainZPaths(out string) (map[string]bool, []string) {
+	dirty := make(map[string]bool)
+	var dirs []string
+	parts := strings.Split(out, "\x00")
+	for i := 0; i < len(parts); i++ {
+		entry := parts[i]
+		if len(entry) < 4 {
+			continue
+		}
+		x, y := entry[0], entry[1]
+		p := entry[3:]
+		addDirty := func(raw string) {
+			if strings.HasSuffix(raw, "/") {
+				if norm := normalizeRepoRelPath(strings.TrimSuffix(raw, "/")); norm != "" {
+					dirs = append(dirs, norm+"/")
+				}
+				return
+			}
+			if norm := normalizeRepoRelPath(raw); norm != "" {
+				dirty[norm] = true
+			}
+		}
+		addDirty(p)
+		if (x == 'R' || x == 'C' || y == 'R' || y == 'C') && i+1 < len(parts) {
+			i++
+			addDirty(parts[i])
+		}
+	}
+	return dirty, dirs
+}
+
+func normalizeRepoRelPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	slash := strings.ReplaceAll(filepath.ToSlash(trimmed), "\\", "/")
+	cleaned := path.Clean(slash)
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return ""
+	}
+	return cleaned
+}
+
+var (
+	reTrailingLineNote  = regexp.MustCompile(`\s+\(lines?\s+\d+(?:\s*[-,]\s*\d+)*\)$`)
+	reLineFragmentSuf   = regexp.MustCompile(`^L\d+(?:-L?\d+)?$`)
+	reLineColonSuf      = regexp.MustCompile(`^L?\d+(?:-L?\d+)?$`)
+	reSymbolOrLineSuf   = regexp.MustCompile(`^(?:\(\*[A-Za-z_][A-Za-z0-9_]*\)\.)?[A-Za-z_][A-Za-z0-9_.]*(?::L?\d+(?:-L?\d+)?)?$`)
+)
+
+func extractEntryPointRefs(raw string) ([]string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, true
+	}
+	var segments []string
+	var cur strings.Builder
+	parenDepth := 0
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			segments = append(segments, s)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		switch ch {
+		case '(':
+			parenDepth++
+			cur.WriteByte(ch)
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			cur.WriteByte(ch)
+		case '&':
+			if parenDepth == 0 {
+				flush()
+				continue
+			}
+			cur.WriteByte(ch)
+		case ',', ';':
+			if parenDepth == 0 {
+				flush()
+				continue
+			}
+			cur.WriteByte(ch)
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	flush()
+
+	if len(segments) == 0 {
+		return nil, false
+	}
+	refs := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		// Strip ONLY strictly allowlisted trailing line notes like "(lines 10, 12)" or "(line 42)".
+		// Any other parenthetical text fails closed so secondary file paths can never be hidden.
+		if loc := reTrailingLineNote.FindStringIndex(seg); loc != nil {
+			seg = strings.TrimSpace(seg[:loc[0]])
+		}
+		if strings.Contains(seg, " (") {
+			return nil, false
+		}
+		filePart := seg
+		if idx := strings.IndexAny(seg, ":#"); idx > 0 {
+			sep := seg[idx]
+			filePart = seg[:idx]
+			suffix := seg[idx+1:]
+			if suffix == "" {
+				return nil, false
+			}
+			if sep == '#' {
+				if !reLineFragmentSuf.MatchString(suffix) {
+					return nil, false
+				}
+			} else if !reLineColonSuf.MatchString(suffix) && !reSymbolOrLineSuf.MatchString(suffix) {
+				return nil, false
+			}
+		}
+		if strings.ContainsAny(filePart, ":+#()") {
+			return nil, false
+		}
+		norm := normalizeRepoRelPath(filePart)
+		if norm == "" {
+			return nil, false
+		}
+		refs = append(refs, norm)
+	}
+	return refs, true
+}
+
+func extractEntryPointFromContent(content string) string {
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(strings.ToLower(trimmed), "entry point:") {
+			return strings.TrimSpace(trimmed[len("entry point:"):])
+		}
+	}
+	return ""
+}
+
+func observationRefsSubsetOfCleanHead(
+	ctx context.Context,
+	graphStore storage.GraphStore,
+	n *brain.MemoryNode,
+	headSet map[string]bool,
+	dirtySet map[string]bool,
+	dirtyDirs []string,
+) bool {
+	if n == nil || !n.Derived || n.Status != "open" {
+		return false
+	}
+	var refs []string
+	epRaw := ""
+	if n.Metadata != nil {
+		epRaw = strings.TrimSpace(n.Metadata["entry_point"])
+	}
+	if epRaw == "" {
+		epRaw = extractEntryPointFromContent(n.Content)
+	}
+	if epRaw != "" {
+		epRefs, ok := extractEntryPointRefs(epRaw)
+		if !ok {
+			return false
+		}
+		refs = append(refs, epRefs...)
+	}
+	if graphStore != nil {
+		edges, err := graphStore.GetEdgesForNode(ctx, n.ID)
+		if err != nil {
+			// Fail closed if linked file: edges cannot be inspected.
+			return false
+		}
+		for _, e := range edges {
+			if strings.HasPrefix(e.TargetEntity, "file:") {
+				norm := normalizeRepoRelPath(strings.TrimPrefix(e.TargetEntity, "file:"))
+				if norm == "" {
+					return false
+				}
+				refs = append(refs, norm)
+			}
+		}
+	}
+	if len(refs) == 0 {
+		return false
+	}
+	for _, ref := range refs {
+		if !headSet[ref] || dirtySet[ref] {
+			return false
+		}
+		for dirtyPath := range dirtySet {
+			if strings.HasPrefix(ref, dirtyPath+"/") {
+				return false
+			}
+		}
+		for _, dir := range dirtyDirs {
+			if strings.HasPrefix(ref, dir) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 var (

@@ -287,6 +287,7 @@ func initSchema(db *sql.DB) error {
 		repo_name TEXT NOT NULL DEFAULT '',
 		branch_name TEXT NOT NULL DEFAULT '',
 		summary TEXT NOT NULL,
+		scope TEXT NOT NULL DEFAULT '',
 		matched_sinks_json TEXT NOT NULL DEFAULT '[]',
 		status TEXT NOT NULL DEFAULT 'pending',
 		created_at INTEGER NOT NULL,
@@ -351,6 +352,8 @@ func initSchema(db *sql.DB) error {
 	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_memory_lifecycle_status ON memory_nodes(lifecycle_status)")
 	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_memory_content_sha256 ON memory_nodes(content_sha256)")
 	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_memory_embedding_model ON memory_nodes(embedding_model)")
+	_, _ = db.Exec("ALTER TABLE pending_lens_tickets ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
+	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_pending_lens_scope ON pending_lens_tickets(scope)")
 
 	var userVer int
 	_ = db.QueryRow("PRAGMA user_version").Scan(&userVer)
@@ -1639,8 +1642,25 @@ func (s *SQLiteStore) ListObservations(ctx context.Context, sessionID string, le
 // ListObservationsScoped retrieves observations with SQL-level scope (exact/subtree) and severity
 // filtering applied strictly BEFORE ORDER BY / LIMIT.
 func (s *SQLiteStore) ListObservationsScoped(ctx context.Context, sessionID, targetScope, lensName, status, minSeverity string, limit int) ([]*brain.MemoryNode, error) {
+	return s.ListObservationsByScopeMode(ctx, sessionID, targetScope, scope.ModeSubtree, lensName, status, minSeverity, limit)
+}
+
+// ListObservationsByScopeMode retrieves observations with explicit SQL-level (targetScope, mode)
+// and severity filtering applied strictly BEFORE ORDER BY / LIMIT.
+func (s *SQLiteStore) ListObservationsByScopeMode(ctx context.Context, sessionID, targetScope string, mode scope.Mode, lensName, status, minSeverity string, limit int) ([]*brain.MemoryNode, error) {
 	if limit <= 0 {
 		limit = 50
+	}
+	normScope, err := scope.Normalize(targetScope)
+	if err != nil {
+		return nil, err
+	}
+	parsedMode, err := scope.ParseMode(string(mode))
+	if err != nil {
+		return nil, err
+	}
+	if normScope == "" && parsedMode == scope.ModeAncestors {
+		parsedMode = scope.ModeExact
 	}
 	query := "SELECT " + sqliteMemoryColumns + " FROM memory_nodes WHERE derived = 1"
 	var args []interface{}
@@ -1648,13 +1668,7 @@ func (s *SQLiteStore) ListObservationsScoped(ctx context.Context, sessionID, tar
 		query += " AND session_id = ?"
 		args = append(args, sessionID)
 	}
-	if strings.TrimSpace(targetScope) != "" {
-		normScope, err := scope.Normalize(targetScope)
-		if err != nil {
-			return nil, err
-		}
-		query, args = appendSQLiteScopePredicate(query, args, normScope, scope.ModeSubtree)
-	}
+	query, args = appendSQLiteScopePredicate(query, args, normScope, parsedMode)
 	if lensName != "" && lensName != "all" {
 		query += " AND source_lens = ?"
 		args = append(args, lensName)

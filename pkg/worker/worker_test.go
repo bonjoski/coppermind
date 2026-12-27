@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -184,5 +185,90 @@ func TestCognitiveWorker_ReflectionPipeline(t *testing.T) {
 	}
 	if len(indexResults) == 0 {
 		t.Fatalf("worker failed to index git tree within deadline")
+	}
+}
+
+func TestCognitiveWorker_AggregatesRedactsAndPersistsFailures(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "worker_fail.db")
+	store, err := sqlite.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	broker := queue.NewEmbeddedBroker(16)
+	defer broker.Close()
+	rtr := router.NewLiteLLMRouter("http://127.0.0.1:54321/v1", "")
+
+	cw := NewCognitiveWorker(broker, mgr, rtr)
+	// Trigger two uninitialized-lens failures and one error containing a synthetic credential.
+	_ = cw.processTask(ctx, &queue.TaskEnvelope{ID: "t1", Type: queue.TaskReflectLens})
+	_ = cw.processTask(ctx, &queue.TaskEnvelope{ID: "t2", Type: queue.TaskReflectLens})
+	_ = cw.processTask(ctx, &queue.TaskEnvelope{ID: "t3", Type: queue.TaskType("bad_secret_sk-proj-1234567890abcdef1234567890abcdef")})
+
+	m := cw.Metrics()
+	if m.TasksFailed != 3 || len(m.Failures) != 2 {
+		t.Fatalf("expected 3 failed tasks across 2 reasons, got failed=%d failures=%+v", m.TasksFailed, m.Failures)
+	}
+	if m.Failures[0].Reason != "lens_engine_uninitialized" || m.Failures[0].Count != 2 {
+		t.Fatalf("unexpected top failure: %+v", m.Failures[0])
+	}
+	if strings.Contains(m.Failures[1].LastError, "sk-proj-1234567890") || m.Failures[1].TaskType != "unknown" {
+		t.Fatalf("secret leaked or unallowlisted task_type persisted in worker failure summary: %+v", m.Failures[1])
+	}
+
+	rawMeta, err := store.GetVaultMetadata(ctx, FailureStatsMetadataKey)
+	if err != nil || rawMeta == "" {
+		t.Fatalf("expected persisted worker failure metadata, got raw=%q err=%v", rawMeta, err)
+	}
+	if strings.Contains(rawMeta, "sk-proj-1234567890") {
+		t.Fatalf("secret leaked into vault_metadata: %s", rawMeta)
+	}
+
+	// Verify a fresh worker instance loads and accumulates persisted counts.
+	cw2 := NewCognitiveWorker(broker, mgr, rtr)
+	_ = cw2.processTask(ctx, &queue.TaskEnvelope{ID: "t4", Type: queue.TaskReflectLens})
+	m2 := cw2.Metrics()
+	if m2.Failures[0].Reason != "lens_engine_uninitialized" || m2.Failures[0].Count != 3 {
+		t.Fatalf("expected accumulated count=3 across restart, got %+v", m2.Failures)
+	}
+
+	// Verify cancelled caller ctx does NOT wipe pre-existing persisted failure stats.
+	cw3 := NewCognitiveWorker(broker, mgr, rtr)
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_ = cw3.processTask(cancelCtx, &queue.TaskEnvelope{ID: "t5", Type: queue.TaskReflectLens})
+	m3 := cw3.Metrics()
+	if m3.Failures[0].Count != 4 {
+		t.Fatalf("expected cancelled ctx to preserve and increment persisted count to 4, got %+v", m3.Failures)
+	}
+
+	// Verify concurrent failures serialize cleanly without stale count regression.
+	cwConc := NewCognitiveWorker(broker, mgr, rtr)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_ = cwConc.processTask(ctx, &queue.TaskEnvelope{ID: "c", Type: queue.TaskReflectLens})
+		}(i)
+	}
+	wg.Wait()
+	persistedAfterConc, _ := store.GetVaultMetadata(ctx, FailureStatsMetadataKey)
+	dec := DecodeFailureSummaries(persistedAfterConc)
+	if len(dec) == 0 || dec[0].Count != 12 {
+		t.Fatalf("expected persisted count=12 after 8 concurrent failures (4+8), got %+v", dec)
+	}
+
+	// Verify DecodeFailureSummaries strips ANSI/control chars, allowlists task_type, and caps size.
+	poisoned := `[{"reason":"x\u001b[2J","task_type":"custom_bad","count":9,"last_error":"boom\u001b[31mFAKE\u0007\u0008","last_at":"2026-12-26T12:00:00Z"}]`
+	clean := DecodeFailureSummaries(poisoned)
+	if len(clean) != 1 || clean[0].TaskType != "unknown" || strings.ContainsAny(clean[0].LastError, "\x1b\x07\x08") || strings.Contains(clean[0].Reason, "\x1b") {
+		t.Fatalf("DecodeFailureSummaries failed to sanitize poisoned entry: %+v", clean)
+	}
+	if oversized := DecodeFailureSummaries(`"` + strings.Repeat("a", maxFailureStatsJSONBytes+1) + `"`); oversized != nil {
+		t.Fatalf("expected oversized failure stats JSON rejected")
 	}
 }

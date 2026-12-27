@@ -226,10 +226,18 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 	// Slot 2: Open High/Critical Observations + Pending Zero-Key Lens Inbox
 	var slot2Lines []string
 	if mgr != nil {
-		obs, _ := mgr.ListObservations(ctx, "", "", "open", "high", 4)
 		pol, hasPol := mgr.Policy()
+		var obs []*brain.MemoryNode
+		if scopedStore, ok := mgr.Store().(storage.ScopeModeObservationStore); ok {
+			obs, _ = scopedStore.ListObservationsByScopeMode(ctx, "", activeScope, effectiveScopeMode, "", "open", "high", 4)
+		} else {
+			obs, _ = mgr.ListObservations(ctx, "", "", "open", "high", 4)
+		}
 		for _, o := range obs {
 			if hasPol && !pol.ScopeAllowed(o.Scope) {
+				continue
+			}
+			if activeScope != "" && !scope.Matches(o.Scope, activeScope, effectiveScopeMode) {
 				continue
 			}
 			res.OpenAlertsCount++
@@ -237,11 +245,27 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 		}
 	}
 	if inboxStore != nil {
-		tickets, _ := inboxStore.ListPendingTickets(ctx, "", "pending", 10)
-		res.PendingInboxCount = len(tickets)
-		if len(tickets) > 0 {
+		var tickets []storage.PendingLensTicket
+		if scopedInbox, ok := mgr.Store().(storage.ScopedInboxStore); ok {
+			tickets, _ = scopedInbox.ListPendingTicketsScoped(ctx, "", "pending", activeScope, effectiveScopeMode, 10)
+		} else {
+			tickets, _ = inboxStore.ListPendingTickets(ctx, "", "pending", 10)
+		}
+		pol, hasPol := mgr.Policy()
+		filteredTickets := make([]storage.PendingLensTicket, 0, len(tickets))
+		for _, t := range tickets {
+			if hasPol && !pol.ScopeAllowed(t.Scope) {
+				continue
+			}
+			if activeScope != "" && !scope.Matches(t.Scope, activeScope, effectiveScopeMode) {
+				continue
+			}
+			filteredTickets = append(filteredTickets, t)
+		}
+		res.PendingInboxCount = len(filteredTickets)
+		if len(filteredTickets) > 0 {
 			slot2Lines = append(slot2Lines, fmt.Sprintf("- [INBOX] %d pending commit lens ticket(s); oldest (%s): %s",
-				len(tickets), tickets[0].LensName, compactLine(tickets[0].Summary, 110)))
+				len(filteredTickets), filteredTickets[0].LensName, compactLine(filteredTickets[0].Summary, 110)))
 		}
 	}
 

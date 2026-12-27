@@ -131,3 +131,40 @@ func TestDoctor_DaemonUDSHygieneAndSymlinkRefusal(t *testing.T) {
 		t.Errorf("expected FAIL closed on symlink daemon control path, got %s (%s)", lastSym.Status, lastSym.Message)
 	}
 }
+
+func TestDoctor_SurfacesPersistedWorkerFailureSummaries(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	cleanCwd := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("COPPERMIND_PROFILE", "local")
+	t.Setenv("COPPERMIND_PROJECT", "")
+
+	dbPath := filepath.Join(tmpDir, "coppermind.db")
+	store, err := sqlite.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := `[{"reason":"lens_engine_uninitialized","task_type":"reflect_lens","count":16,"last_error":"lens engine is not initialized on worker","last_at":"2026-12-26T12:00:00Z"}]`
+	if err := store.SetVaultMetadata(ctx, "worker_failure_stats_json", payload); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+
+	rep := RunDiagnosticsWithOptions(ctx, DoctorOptions{DataDir: tmpDir, Cwd: cleanCwd})
+	if len(rep.WorkerFailures) != 1 || rep.WorkerFailures[0].Count != 16 || rep.WorkerFailures[0].Reason != "lens_engine_uninitialized" {
+		t.Fatalf("expected WorkerFailures populated with lens_engine_uninitialized x16, got %+v", rep.WorkerFailures)
+	}
+	found := false
+	for _, p := range rep.Pillars {
+		if strings.HasPrefix(p.Name, "7.") {
+			found = true
+			if p.Status != StatusWarn || !strings.Contains(p.Message, "16") || !strings.Contains(p.Message, "lens_engine_uninitialized") {
+				t.Fatalf("unexpected Pillar 7 status/message: %s - %s", p.Status, p.Message)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("Pillar 7 missing from doctor report")
+	}
+}

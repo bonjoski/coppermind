@@ -10,6 +10,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/embedding"
+	"github.com/bonjoski/coppermind/pkg/graph"
 	"github.com/bonjoski/coppermind/pkg/lenses"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
@@ -424,4 +425,228 @@ func TestIngestCommit_FailsClosedOnCorruptedGitConfigScan(t *testing.T) {
 	if _, err := IngestCommit(context.Background(), mgr, repoDir, lenses.DefaultConfig()); err == nil {
 		t.Fatalf("SECURITY FAILURE: IngestCommit succeeded fail-open when git config filter scan failed!")
 	}
+}
+
+func TestAllGate2LensesPassed_FailClosed(t *testing.T) {
+	fullPass := parseZeroFindingLenses("security-architect=0, systems-architect=0, drift-auditor=0, red-team=0 (scope=bonjoski/demo)")
+	if !allGate2LensesPassed(fullPass) {
+		t.Fatalf("expected all 4 exact =0 Gate 2 lenses to pass, got %v", fullPass)
+	}
+
+	cases := []struct {
+		name    string
+		trailer string
+	}{
+		{"partial_missing_systems", "security-architect=0, drift-auditor=0, red-team=0"},
+		{"nonzero_finding", "security-architect=0, systems-architect=0, drift-auditor=0, red-team=1"},
+		{"compound_suffix", "security-architect=0, systems-architect=0, drift-auditor=0c/0h/1m/0l, red-team=0"},
+		{"degraded_manual", "degraded-manual (security-architect=0, systems-architect=0, drift-auditor=0, red-team=0)"},
+		{"conflicting_duplicate", "security-architect=0, systems-architect=0, drift-auditor=0, red-team=1\nred-team=0"},
+		{"empty", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed := parseZeroFindingLenses(tc.trailer)
+			if allGate2LensesPassed(parsed) {
+				t.Fatalf("expected %s trailer to fail closed, parsed=%v", tc.name, parsed)
+			}
+		})
+	}
+}
+
+func TestResolveSignedCommitWorkingObservations_HeadFileScoped(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	run("init")
+	_ = os.WriteFile(filepath.Join(dir, "clean_head.go"), []byte("package main\nfunc Handle() {}\n"), 0600)
+	_ = os.WriteFile(filepath.Join(dir, "re_edited.go"), []byte("package main\nfunc Edit() {}\n"), 0600)
+	run("add", "clean_head.go", "re_edited.go")
+	run("-c", "commit.gpgsign=false", "commit", "-m", "feat: commit clean_head and re_edited")
+	// Attempt to hide untracked file via repo config; leave re_edited.go dirty too!
+	_ = exec.Command("git", "-C", dir, "config", "status.showUntrackedFiles", "no").Run()
+	_ = os.WriteFile(filepath.Join(dir, "re_edited.go"), []byte("package main\nfunc Edit() { println(1) }\n"), 0600)
+	_ = os.WriteFile(filepath.Join(dir, "unrelated_dirty.go"), []byte("package main\n"), 0600)
+
+	dbPath := filepath.Join(t.TempDir(), "head_scoped.db")
+	store, err := sqlite.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	ctx := context.Background()
+	repoSHA := lenses.ComputeRepoRootSHA256(dir)
+
+	seed := func(stage, entryPoint, content string) string {
+		t.Helper()
+		meta := map[string]string{
+			"audit_stage":      stage,
+			"repo_root_sha256": repoSHA,
+			"diff_sha256":      "sha_" + entryPoint + "_" + stage + "_" + content[:4],
+		}
+		if entryPoint != "" {
+			meta["entry_point"] = entryPoint
+		}
+		obs, err := mgr.Remember(ctx, brain.RememberRequest{
+			SessionID:  "default",
+			Scope:      "bonjoski/demo",
+			Category:   "observation",
+			Content:    content,
+			Provenance: brain.ProvenanceLocalWorkspace,
+			Derived:    true,
+			SourceLens: "security-architect",
+			Severity:   "high",
+			Status:     "open",
+			Metadata:   meta,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return obs.ID
+	}
+
+	idStaged := seed(lenses.AuditStagePreCommitStaged, "unrelated_dirty.go:1", "[HIGH] staged obs")
+	idCleanEP := seed(lenses.AuditStagePreCommitWorking, "clean_head.go:Handle (lines 10, 12)", "[HIGH] clean ep obs")
+	idCleanEdge := seed(lenses.AuditStagePreCommitWorking, "", "[HIGH] edge obs referencing clean_head.go")
+	idDirtyHead := seed(lenses.AuditStagePreCommitWorking, "re_edited.go:42", "[HIGH] dirty head file obs")
+	idMultiPartial := seed(lenses.AuditStagePreCommitWorking, "clean_head.go:10 & unrelated_dirty.go:5", "[HIGH] multi partial obs")
+	idMixedEdge := seed(lenses.AuditStagePreCommitWorking, "clean_head.go:10", "[HIGH] mixed edge obs")
+	idTraversal := seed(lenses.AuditStagePreCommitWorking, "../escape.go:1", "[HIGH] traversal obs")
+	idNoRef := seed(lenses.AuditStagePreCommitWorking, "", "[HIGH] no ref obs")
+
+	// Wait briefly to ensure Remember() graph extraction finishes or store explicit file: edges.
+	_ = store.StoreEdges(ctx, nil)
+	// Attach explicit file: graph edge to idCleanEdge (clean) and idMixedEdge (dirty sibling).
+	// Use sqlite StoreEdges directly with graph.Edge via a local helper.
+	if err := storeTestFileEdge(ctx, store, idCleanEdge, "file:clean_head.go"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeTestFileEdge(ctx, store, idMixedEdge, "file:unrelated_dirty.go"); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved := resolveSignedCommitWorkingObservations(ctx, mgr, dir, "bonjoski/demo", map[string]bool{"security-architect": true})
+	if resolved != 3 {
+		t.Errorf("expected 3 resolved (idStaged + idCleanEP + idCleanEdge), got %d", resolved)
+	}
+
+	for _, tc := range []struct {
+		name string
+		id   string
+		want string
+	}{
+		{"idStaged", idStaged, "resolved"},
+		{"idCleanEP", idCleanEP, "resolved"},
+		{"idCleanEdge", idCleanEdge, "resolved"},
+		{"idDirtyHead", idDirtyHead, "open"},
+		{"idMultiPartial", idMultiPartial, "open"},
+		{"idMixedEdge", idMixedEdge, "open"},
+		{"idTraversal", idTraversal, "open"},
+		{"idNoRef", idNoRef, "open"},
+	} {
+		if n, _ := store.GetByID(ctx, tc.id); n == nil || n.Status != tc.want {
+			t.Errorf("%s (%s): got status=%v, want %s", tc.name, tc.id, func() string {
+				if n == nil {
+					return "<nil>"
+				}
+				return n.Status
+			}(), tc.want)
+		}
+	}
+}
+
+func TestExtractEntryPointRefs_And_ParsePorcelainZPaths(t *testing.T) {
+	refs, ok := extractEntryPointRefs("pkg/a.go:(*Srv).Run (lines 1, 2) & pkg/b.go#L12-L20, pkg\\c.go:42")
+	if !ok || len(refs) != 3 || refs[0] != "pkg/a.go" || refs[1] != "pkg/b.go" || refs[2] != "pkg/c.go" {
+		t.Fatalf("unexpected extractEntryPointRefs result: refs=%v ok=%v", refs, ok)
+	}
+	if _, ok := extractEntryPointRefs("../secret.go:1"); ok {
+		t.Fatalf("expected path traversal entry_point rejected")
+	}
+	for _, bypass := range []string{
+		"clean_head.go (see unrelated_dirty.go:42)",
+		"clean_head.go:Handle (calls unrelated_dirty.go:Leak)",
+		"clean_head.go:Handle+unrelated_dirty.go:Bar",
+		"clean_head.go:10 and unrelated_dirty.go:5",
+		"clean_head.go:",
+		"clean_head.go#badfrag",
+	} {
+		if got, ok := extractEntryPointRefs(bypass); ok {
+			t.Errorf("expected bypass entry_point %q rejected fail-closed, got %v", bypass, got)
+		}
+	}
+
+	dirty, dirs := parsePorcelainZPaths("R  new name.go\x00old name.go\x00?? untrack dir/\x00 M edited.go\x00")
+	if !dirty["new name.go"] || !dirty["old name.go"] || !dirty["edited.go"] {
+		t.Fatalf("expected rename and modified files marked dirty, got %v", dirty)
+	}
+	if len(dirs) != 1 || dirs[0] != "untrack dir/" {
+		t.Fatalf("expected untracked dir prefix tracked, got %v", dirs)
+	}
+}
+
+func TestIngestCommit_UnsignedTrailerKeepsDevilsAdvocateQueuedAndSetsScope(t *testing.T) {
+	repoDir := t.TempDir()
+	runGitCmd := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGitCmd("init")
+	_ = os.WriteFile(filepath.Join(repoDir, ".coppermind.yaml"), []byte("scope: bonjoski/demo\n"), 0600)
+	_ = os.WriteFile(filepath.Join(repoDir, "design.md"), []byte("# design decision proposal\n"), 0600)
+	runGitCmd("add", ".")
+	runGitCmd("-c", "commit.gpgsign=false", "commit", "-m", "feat: design decision\n\nCoppermind-Lenses: security-architect=0, systems-architect=0, drift-auditor=0, red-team=0 (scope=bonjoski/demo)")
+
+	dbPath := filepath.Join(t.TempDir(), "hook_da.db")
+	store, err := sqlite.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	ctx := context.Background()
+
+	if _, err := IngestCommit(ctx, mgr, repoDir, lenses.DefaultConfig()); err != nil {
+		t.Fatalf("IngestCommit: %v", err)
+	}
+	tkts, err := store.ListPendingTickets(ctx, "devils-advocate", "pending", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tkts) != 1 {
+		t.Fatalf("expected unsigned commit to still queue devils-advocate ticket, got %d", len(tkts))
+	}
+	if tkts[0].Scope != "bonjoski/demo" {
+		t.Fatalf("expected enqueued ticket scope bonjoski/demo, got %q", tkts[0].Scope)
+	}
+}
+
+func storeTestFileEdge(ctx context.Context, store *sqlite.SQLiteStore, sourceID, targetEntity string) error {
+	return store.StoreEdges(ctx, []graph.Edge{
+		{
+			ID:           "edge_" + sourceID + "_" + targetEntity,
+			SourceID:     sourceID,
+			TargetEntity: targetEntity,
+			Relation:     graph.RelTouchesFile,
+		},
+	})
 }

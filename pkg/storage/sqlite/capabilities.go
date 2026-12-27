@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
@@ -11,6 +12,10 @@ import (
 )
 
 func appendSQLiteScopePredicate(query string, args []any, targetScope string, mode scope.Mode) (string, []any) {
+	return appendSQLiteScopeExprPredicate(query, args, "scope", targetScope, mode)
+}
+
+func appendSQLiteScopeExprPredicate(query string, args []any, expr, targetScope string, mode scope.Mode) (string, []any) {
 	if targetScope == "" && mode != scope.ModeExact {
 		return query, args
 	}
@@ -22,20 +27,20 @@ func appendSQLiteScopePredicate(query string, args []any, targetScope string, mo
 	}
 	switch mode {
 	case scope.ModeExact:
-		return query + " AND scope = ?", append(args, targetScope)
+		return query + " AND " + expr + " = ?", append(args, targetScope)
 	case scope.ModeAncestors:
 		anc := scope.Ancestors(targetScope)
 		placeholders := strings.TrimRight(strings.Repeat("?,", len(anc)), ",")
 		for _, a := range anc {
 			args = append(args, a)
 		}
-		return query + " AND scope IN (" + placeholders + ")", args
+		return query + " AND " + expr + " IN (" + placeholders + ")", args
 	case scope.ModeSubtree:
 		if targetScope == "" {
 			return query, args
 		}
 		lo, hi := scope.SubtreeBounds(targetScope)
-		return query + " AND (scope = ? OR (scope >= ? AND scope < ?))", append(args, targetScope, lo, hi)
+		return query + " AND (" + expr + " = ? OR (" + expr + " >= ? AND " + expr + " < ?))", append(args, targetScope, lo, hi)
 	case scope.ModeLineage:
 		if targetScope == "" {
 			return query, args
@@ -46,7 +51,7 @@ func appendSQLiteScopePredicate(query string, args []any, targetScope string, mo
 			args = append(args, a)
 		}
 		lo, hi := scope.SubtreeBounds(targetScope)
-		return query + " AND (scope IN (" + placeholders + ") OR (scope >= ? AND scope < ?))", append(args, lo, hi)
+		return query + " AND (" + expr + " IN (" + placeholders + ") OR (" + expr + " >= ? AND " + expr + " < ?))", append(args, lo, hi)
 	default:
 		return query, args
 	}
@@ -54,12 +59,15 @@ func appendSQLiteScopePredicate(query string, args []any, targetScope string, mo
 
 // Compile-time parity assertions ensuring SQLiteStore implements every capability interface.
 var (
-	_ storage.GraphStore       = (*SQLiteStore)(nil)
-	_ storage.IndexedFileStore = (*SQLiteStore)(nil)
-	_ storage.InboxStore       = (*SQLiteStore)(nil)
-	_ storage.VectorAdminStore = (*SQLiteStore)(nil)
-	_ storage.ExplorerStore    = (*SQLiteStore)(nil)
-	_ storage.CartridgeStore   = (*SQLiteStore)(nil)
+	_ storage.GraphStore                = (*SQLiteStore)(nil)
+	_ storage.IndexedFileStore          = (*SQLiteStore)(nil)
+	_ storage.InboxStore                = (*SQLiteStore)(nil)
+	_ storage.ScopedInboxStore          = (*SQLiteStore)(nil)
+	_ storage.ScopeModeObservationStore = (*SQLiteStore)(nil)
+	_ storage.MetadataStore             = (*SQLiteStore)(nil)
+	_ storage.VectorAdminStore          = (*SQLiteStore)(nil)
+	_ storage.ExplorerStore             = (*SQLiteStore)(nil)
+	_ storage.CartridgeStore            = (*SQLiteStore)(nil)
 )
 
 // ListTimeline returns chronological active/superseded non-derived memories ordered newest first.
@@ -256,4 +264,26 @@ func (s *SQLiteStore) ListExistingContentHashes(ctx context.Context) (map[string
 		}
 	}
 	return hashes, rows.Err()
+}
+
+// GetVaultMetadata returns the persisted value for key from vault_metadata (empty string if absent).
+func (s *SQLiteStore) GetVaultMetadata(ctx context.Context, key string) (string, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM vault_metadata WHERE key = ?`, key).Scan(&val)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return val, err
+}
+
+// SetVaultMetadata upserts key/value in vault_metadata through the single-writer ring.
+// Rejects reserved merkle_epoch_* keys fail-closed so callers cannot clobber epoch pins.
+func (s *SQLiteStore) SetVaultMetadata(ctx context.Context, key, value string) error {
+	if strings.HasPrefix(strings.TrimSpace(key), "merkle_epoch_") {
+		return fmt.Errorf("security policy violation: reserved vault_metadata key %q", key)
+	}
+	return s.RunWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO vault_metadata (key, value) VALUES (?, ?)`, key, value)
+		return err
+	})
 }

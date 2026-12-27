@@ -19,6 +19,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/project"
 	"github.com/bonjoski/coppermind/pkg/security"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
+	"github.com/bonjoski/coppermind/pkg/worker"
 	_ "github.com/lib/pq"
 	_ "modernc.org/sqlite"
 )
@@ -74,9 +75,10 @@ type DoctorReport struct {
 	SchemaVersion    int            `json:"schema_version"`
 	Scope            string         `json:"scope,omitempty"`
 	ScopeSource      string         `json:"scope_source,omitempty"`
-	PendingInbox     int            `json:"pending_inbox"`
-	PendingProposals int            `json:"pending_proposals"`
-	FixesApplied     []string       `json:"fixes_applied,omitempty"`
+	PendingInbox     int                     `json:"pending_inbox"`
+	PendingProposals int                     `json:"pending_proposals"`
+	WorkerFailures   []worker.FailureSummary `json:"worker_failures,omitempty"`
+	FixesApplied     []string                `json:"fixes_applied,omitempty"`
 	Healthy          bool           `json:"healthy"`
 	HasWarnings      bool           `json:"has_warnings"`
 	HasFailures      bool           `json:"has_failures"`
@@ -342,12 +344,30 @@ func RunDiagnosticsWithOptions(ctx context.Context, opts DoctorOptions) *DoctorR
 		time.Since(start),
 	))
 
-	// Pillar 7: Message Broker (Embedded Local Topic Bus)
+	// Pillar 7: Message Broker (Embedded Local Topic Bus) & Persisted Worker Failure Telemetry
 	start = time.Now()
+	pillar7Status := StatusPass
+	pillar7Msg := "Embedded local async topic broker active"
+	if db != nil {
+		var rawFailures string
+		if qErr := db.QueryRowContext(ctx, "SELECT value FROM vault_metadata WHERE key = ?", worker.FailureStatsMetadataKey).Scan(&rawFailures); qErr == nil && strings.TrimSpace(rawFailures) != "" {
+			if failures := worker.DecodeFailureSummaries(rawFailures); len(failures) > 0 {
+				report.WorkerFailures = failures
+				var totalFailed uint64
+				for _, f := range failures {
+					totalFailed += f.Count
+				}
+				top := failures[0]
+				pillar7Status = StatusWarn
+				pillar7Msg = fmt.Sprintf("Embedded local async topic broker active (%d recorded worker failure(s) across %d reason(s); top=%s x%d: %s)",
+					totalFailed, len(failures), top.Reason, top.Count, top.LastError)
+			}
+		}
+	}
 	report.Pillars = append(report.Pillars, makePillar(
 		"7. Async Memory Task Bus",
-		StatusPass,
-		"Embedded local async topic broker active",
+		pillar7Status,
+		pillar7Msg,
 		time.Since(start),
 	))
 

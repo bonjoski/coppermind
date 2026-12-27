@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/storage"
 )
 
@@ -31,6 +32,13 @@ func (s *SQLiteStore) EnqueuePendingTicket(ctx context.Context, ticket PendingLe
 	if ticket.CreatedAt.IsZero() {
 		ticket.CreatedAt = time.Now()
 	}
+	if ticket.Scope != "" {
+		normScope, err := scope.Normalize(ticket.Scope)
+		if err != nil {
+			return err
+		}
+		ticket.Scope = normScope
+	}
 	sinksJSON, _ := json.Marshal(ticket.MatchedSinks)
 	if ticket.MatchedSinks == nil {
 		sinksJSON = []byte("[]")
@@ -39,31 +47,54 @@ func (s *SQLiteStore) EnqueuePendingTicket(ctx context.Context, ticket PendingLe
 	return s.RunWriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`
 			INSERT INTO pending_lens_tickets (
-				id, lens_name, commit_sha, memory_id, repo_name, branch_name, summary, matched_sinks_json, status, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				id, lens_name, commit_sha, memory_id, repo_name, branch_name, summary, scope, matched_sinks_json, status, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT DO NOTHING
 		`, ticket.ID, ticket.LensName, ticket.CommitSHA, ticket.MemoryID, ticket.RepoName, ticket.BranchName,
-			ticket.Summary, string(sinksJSON), ticket.Status, ticket.CreatedAt.UnixNano())
+			ticket.Summary, ticket.Scope, string(sinksJSON), ticket.Status, ticket.CreatedAt.UnixNano())
 		return err
 	})
 }
 
 // ListPendingTickets returns inbox tickets filtered by optional lensName and status.
 func (s *SQLiteStore) ListPendingTickets(ctx context.Context, lensName, status string, limit int) ([]PendingLensTicket, error) {
+	return s.ListPendingTicketsScoped(ctx, lensName, status, "", scope.ModeAll, limit)
+}
+
+// ListPendingTicketsScoped returns inbox tickets filtered by lensName, status, and hierarchical
+// (targetScope, mode) strictly in SQL BEFORE ORDER BY / LIMIT. Legacy tickets with empty t.scope
+// fall back to their linked memory_nodes.scope via LEFT JOIN.
+func (s *SQLiteStore) ListPendingTicketsScoped(ctx context.Context, lensName, status, targetScope string, mode scope.Mode, limit int) ([]PendingLensTicket, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}
-	query := `SELECT id, lens_name, commit_sha, memory_id, repo_name, branch_name, summary, matched_sinks_json, status, created_at, resolved_at FROM pending_lens_tickets WHERE 1=1`
+	normScope, err := scope.Normalize(targetScope)
+	if err != nil {
+		return nil, err
+	}
+	parsedMode, err := scope.ParseMode(string(mode))
+	if err != nil {
+		return nil, err
+	}
+	if normScope == "" && parsedMode == scope.ModeAncestors {
+		parsedMode = scope.ModeExact
+	}
+	const scopeExpr = "COALESCE(NULLIF(t.scope, ''), m.scope, '')"
+	query := `SELECT t.id, t.lens_name, t.commit_sha, t.memory_id, t.repo_name, t.branch_name, t.summary, ` + scopeExpr + `, t.matched_sinks_json, t.status, t.created_at, t.resolved_at
+		FROM pending_lens_tickets t
+		LEFT JOIN memory_nodes m ON m.id = t.memory_id
+		WHERE 1=1`
 	var args []any
 	if lensName != "" && lensName != "all" {
-		query += " AND lens_name = ?"
+		query += " AND t.lens_name = ?"
 		args = append(args, lensName)
 	}
 	if status != "" {
-		query += " AND status = ?"
+		query += " AND t.status = ?"
 		args = append(args, status)
 	}
-	query += " ORDER BY created_at ASC LIMIT ?"
+	query, args = appendSQLiteScopeExprPredicate(query, args, scopeExpr, normScope, parsedMode)
+	query += " ORDER BY t.created_at ASC LIMIT ?"
 	args = append(args, limit)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -78,7 +109,7 @@ func (s *SQLiteStore) ListPendingTickets(ctx context.Context, lensName, status s
 		var sinksJSON string
 		var createdNano int64
 		var resolvedNano sql.NullInt64
-		if err := rows.Scan(&t.ID, &t.LensName, &t.CommitSHA, &t.MemoryID, &t.RepoName, &t.BranchName, &t.Summary, &sinksJSON, &t.Status, &createdNano, &resolvedNano); err != nil {
+		if err := rows.Scan(&t.ID, &t.LensName, &t.CommitSHA, &t.MemoryID, &t.RepoName, &t.BranchName, &t.Summary, &t.Scope, &sinksJSON, &t.Status, &createdNano, &resolvedNano); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(sinksJSON), &t.MatchedSinks)

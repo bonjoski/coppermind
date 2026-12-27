@@ -2555,6 +2555,7 @@ func runStatus(args []string) {
 	journalMode := "uninitialized"
 	schemaVer := 0
 	var dbBytes, walBytes, shmBytes int64
+	var workerFailures []worker.FailureSummary
 	embedModel, embedDim := embedding.InspectConfiguredModel()
 
 	if vCtx.Profile == "cluster" {
@@ -2572,6 +2573,11 @@ func runStatus(args []string) {
 		embedModel = mgr.EmbedderModelName()
 		embedDim = mgr.Embedder().Dimension()
 		schemaVer = version.SchemaVersion
+		if metaStore, ok := mgr.Store().(storage.MetadataStore); ok {
+			if raw, gErr := metaStore.GetVaultMetadata(context.Background(), worker.FailureStatsMetadataKey); gErr == nil {
+				workerFailures = worker.DecodeFailureSummaries(raw)
+			}
+		}
 	} else {
 		var dbExists bool
 		var sidecarErr error
@@ -2604,12 +2610,16 @@ func runStatus(args []string) {
 			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE lifecycle_status = 'PROPOSED'").Scan(&vCtx.PendingProposals)
 			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE derived = 0 AND authority_tier = 'TIER_3_EPISODIC' AND (lifecycle_status = 'ACTIVE' OR lifecycle_status = '' OR lifecycle_status IS NULL)").Scan(&episodicAwaitingConsolidate)
 			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE expires_at IS NOT NULL AND expires_at > 0 AND expires_at < ?", time.Now().UTC().UnixNano()).Scan(&vacuumableRecords)
+			var rawFailures string
+			if qErr := db.QueryRow("SELECT value FROM vault_metadata WHERE key = ?", worker.FailureStatsMetadataKey).Scan(&rawFailures); qErr == nil && strings.TrimSpace(rawFailures) != "" {
+				workerFailures = worker.DecodeFailureSummaries(rawFailures)
+			}
 			_ = db.Close()
 		}
 	}
 
 	if *asJSON {
-		printJSON(map[string]any{
+		payload := map[string]any{
 			"profile":                       vCtx.Profile,
 			"vault_name":                    activeProj,
 			"data_dir":                      vCtx.DataDir,
@@ -2631,7 +2641,11 @@ func runStatus(args []string) {
 			"embedding_model":               embedModel,
 			"embedding_dim":                 embedDim,
 			"version":                       version.Version,
-		})
+		}
+		if len(workerFailures) > 0 {
+			payload["worker_failures"] = workerFailures
+		}
+		printJSON(payload)
 		return
 	}
 
@@ -2676,6 +2690,15 @@ func runStatus(args []string) {
 	fmt.Printf("• Curation Queues: %d inbox ticket(s), %d open observation(s), %d proposal(s), %d episodic awaiting consolidate (%d vacuumable)\n",
 		vCtx.PendingInbox, openObservations, vCtx.PendingProposals, episodicAwaitingConsolidate, vacuumableRecords)
 	fmt.Printf("• Embedding Engine: %s (%d-dim)\n", embedModel, embedDim)
+	if len(workerFailures) > 0 {
+		var totalFailed uint64
+		for _, f := range workerFailures {
+			totalFailed += f.Count
+		}
+		top := workerFailures[0]
+		fmt.Printf("• Worker Failures: %d across %d reason(s) — top: %s x%d (last: %s)\n",
+			totalFailed, len(workerFailures), top.Reason, top.Count, top.LastError)
+	}
 	fmt.Println("• Interface: Model Context Protocol (MCP) over STDIO")
 }
 

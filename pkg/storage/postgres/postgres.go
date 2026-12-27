@@ -242,13 +242,16 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 		repo_name VARCHAR(128) DEFAULT '',
 		branch_name VARCHAR(128) DEFAULT '',
 		summary TEXT NOT NULL,
+		scope TEXT COLLATE "C" NOT NULL DEFAULT '',
 		matched_sinks_json JSONB DEFAULT '[]'::jsonb,
 		status VARCHAR(32) NOT NULL DEFAULT 'pending',
 		created_at BIGINT NOT NULL,
 		resolved_at BIGINT,
 		UNIQUE (lens_name, memory_id)
 	);
+	ALTER TABLE pending_lens_tickets ADD COLUMN IF NOT EXISTS scope TEXT COLLATE "C" NOT NULL DEFAULT '';
 	CREATE INDEX IF NOT EXISTS idx_pg_pending_tickets_status ON pending_lens_tickets(status, lens_name, created_at);
+	CREATE INDEX IF NOT EXISTS idx_pg_pending_tickets_scope ON pending_lens_tickets(scope);
 	`, s.dimension)
 
 	_, err := s.db.ExecContext(ctx, schema)
@@ -474,6 +477,10 @@ func (s *PostgresStore) insertPgEpochV3AnchorTx(ctx context.Context, tx *sql.Tx,
 }
 
 func appendPostgresScopePredicate(query string, args []any, idx int, targetScope string, mode scope.Mode) (string, []any, int) {
+	return appendPostgresScopeExprPredicate(query, args, idx, "scope", targetScope, mode)
+}
+
+func appendPostgresScopeExprPredicate(query string, args []any, idx int, expr, targetScope string, mode scope.Mode) (string, []any, int) {
 	if targetScope == "" && mode != scope.ModeExact {
 		return query, args, idx
 	}
@@ -485,25 +492,25 @@ func appendPostgresScopePredicate(query string, args []any, idx int, targetScope
 	}
 	switch mode {
 	case scope.ModeExact:
-		query += fmt.Sprintf(" AND scope = $%d", idx)
+		query += fmt.Sprintf(" AND %s = $%d", expr, idx)
 		args = append(args, targetScope)
 		return query, args, idx + 1
 	case scope.ModeAncestors:
-		query += fmt.Sprintf(" AND scope = ANY($%d)", idx)
+		query += fmt.Sprintf(" AND %s = ANY($%d)", expr, idx)
 		args = append(args, pq.Array(scope.Ancestors(targetScope)))
 		return query, args, idx + 1
 	case scope.ModeSubtree:
 		if targetScope == "" {
 			return query, args, idx
 		}
-		query += fmt.Sprintf(" AND (scope = $%d OR starts_with(scope, $%d))", idx, idx+1)
+		query += fmt.Sprintf(" AND (%s = $%d OR starts_with(%s, $%d))", expr, idx, expr, idx+1)
 		args = append(args, targetScope, targetScope+"/")
 		return query, args, idx + 2
 	case scope.ModeLineage:
 		if targetScope == "" {
 			return query, args, idx
 		}
-		query += fmt.Sprintf(" AND (scope = ANY($%d) OR starts_with(scope, $%d))", idx, idx+1)
+		query += fmt.Sprintf(" AND (%s = ANY($%d) OR starts_with(%s, $%d))", expr, idx, expr, idx+1)
 		args = append(args, pq.Array(scope.Ancestors(targetScope)), targetScope+"/")
 		return query, args, idx + 2
 	default:
@@ -1528,8 +1535,25 @@ func (s *PostgresStore) ListObservations(ctx context.Context, sessionID string, 
 // ListObservationsScoped retrieves observations with SQL-level scope (exact/subtree) and severity
 // filtering applied strictly BEFORE ORDER BY / LIMIT.
 func (s *PostgresStore) ListObservationsScoped(ctx context.Context, sessionID, targetScope, lensName, status, minSeverity string, limit int) ([]*brain.MemoryNode, error) {
+	return s.ListObservationsByScopeMode(ctx, sessionID, targetScope, scope.ModeSubtree, lensName, status, minSeverity, limit)
+}
+
+// ListObservationsByScopeMode retrieves observations with explicit SQL-level (targetScope, mode)
+// and severity filtering applied strictly BEFORE ORDER BY / LIMIT.
+func (s *PostgresStore) ListObservationsByScopeMode(ctx context.Context, sessionID, targetScope string, mode scope.Mode, lensName, status, minSeverity string, limit int) ([]*brain.MemoryNode, error) {
 	if limit <= 0 {
 		limit = 50
+	}
+	normScope, err := scope.Normalize(targetScope)
+	if err != nil {
+		return nil, err
+	}
+	parsedMode, err := scope.ParseMode(string(mode))
+	if err != nil {
+		return nil, err
+	}
+	if normScope == "" && parsedMode == scope.ModeAncestors {
+		parsedMode = scope.ModeExact
 	}
 	query := fmt.Sprintf(`
 	SELECT %s
@@ -1543,13 +1567,7 @@ func (s *PostgresStore) ListObservationsScoped(ctx context.Context, sessionID, t
 		args = append(args, sessionID)
 		idx++
 	}
-	if strings.TrimSpace(targetScope) != "" {
-		normScope, err := scope.Normalize(targetScope)
-		if err != nil {
-			return nil, err
-		}
-		query, args, idx = appendPostgresScopePredicate(query, args, idx, normScope, scope.ModeSubtree)
-	}
+	query, args, idx = appendPostgresScopePredicate(query, args, idx, normScope, parsedMode)
 	if lensName != "" && lensName != "all" {
 		query += fmt.Sprintf(" AND source_lens = $%d", idx)
 		args = append(args, lensName)

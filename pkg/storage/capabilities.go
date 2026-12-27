@@ -27,6 +27,7 @@ type PendingLensTicket struct {
 	RepoName     string     `json:"repo_name,omitempty"`
 	BranchName   string     `json:"branch_name,omitempty"`
 	Summary      string     `json:"summary"`
+	Scope        string     `json:"scope,omitempty"`
 	MatchedSinks []string   `json:"matched_sinks,omitempty"`
 	Status       string     `json:"status"` // pending | completed | dismissed
 	CreatedAt    time.Time  `json:"created_at"`
@@ -117,10 +118,28 @@ type InboxStore interface {
 	PrunePendingTickets(ctx context.Context, lensName string, olderThan *time.Time, dryRun bool) (int, error)
 }
 
+// ScopedInboxStore extends InboxStore with SQL-level (scope, scopeMode) filtering
+// applied strictly BEFORE ORDER BY / LIMIT.
+type ScopedInboxStore interface {
+	ListPendingTicketsScoped(ctx context.Context, lensName, status, targetScope string, mode scope.Mode, limit int) ([]PendingLensTicket, error)
+}
+
 // ScopedObservationStore extends observation listing with SQL-level hierarchical scope filtering
 // applied BEFORE ORDER BY / LIMIT.
 type ScopedObservationStore interface {
 	ListObservationsScoped(ctx context.Context, sessionID, targetScope, lensName, status, minSeverity string, limit int) ([]*brain.MemoryNode, error)
+}
+
+// ScopeModeObservationStore extends observation listing with explicit (scope, scopeMode)
+// SQL filtering applied strictly BEFORE ORDER BY / LIMIT.
+type ScopeModeObservationStore interface {
+	ListObservationsByScopeMode(ctx context.Context, sessionID, targetScope string, mode scope.Mode, lensName, status, minSeverity string, limit int) ([]*brain.MemoryNode, error)
+}
+
+// MetadataStore provides lightweight key/value persistence in vault_metadata.
+type MetadataStore interface {
+	GetVaultMetadata(ctx context.Context, key string) (string, error)
+	SetVaultMetadata(ctx context.Context, key, value string) error
 }
 
 // WorkingResolveFilter scopes automatic pre-commit working-tree observation resolution strictly
