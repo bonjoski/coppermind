@@ -53,6 +53,26 @@ func TestAdversarial_ExplorerLoopbackDNSRebindingAuthAndCSRF(t *testing.T) {
 		t.Fatalf("SECURITY VIOLATION: DNS rebinding Host header not blocked (status=%d)", rec.Code)
 	}
 
+	// 2b. Unauthenticated DCR (/register, /register/., /%72egister, /register/clients) & cross-origin GET MUST return 403.
+	for _, regPath := range []string{"/register", "/register/.", "/%72egister", "/register/clients", "/register;v=1"} {
+		reqDCR := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9999"+regPath, strings.NewReader(`{"client_name":"rogue"}`))
+		reqDCR.Host = "127.0.0.1:9999"
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, reqDCR)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("SECURITY VIOLATION: explorer %s status=%d, want 403", regPath, rec.Code)
+		}
+	}
+	reqCrossGet := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9999/api/v1/health", nil)
+	reqCrossGet.Host = "127.0.0.1:9999"
+	reqCrossGet.Header.Set("Origin", "https://attacker.example")
+	reqCrossGet.Header.Set("Authorization", "Bearer "+ws.Token())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqCrossGet)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY VIOLATION: cross-origin GET not blocked (status=%d)", rec.Code)
+	}
+
 	// 3. Missing auth token MUST return 401
 	reqUnauth := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9999/api/v1/health", nil)
 	reqUnauth.Host = "127.0.0.1:9999"

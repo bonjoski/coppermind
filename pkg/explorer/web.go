@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -157,6 +159,24 @@ func (w *WebServer) securityMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// 1.5. Reject unauthenticated Dynamic Client Registration probes (/register, subpaths, matrix params, encoded variants -> 403)
+		if isExplorerRegisterPath(r.URL.Path) || isExplorerRegisterPath(r.URL.RawPath) {
+			http.Error(rw, "Forbidden: dynamic client registration is disabled", http.StatusForbidden)
+			return
+		}
+
+		// 1.6. Reject non-empty cross-origin Origin headers on ALL methods (anti-CSRF / zero wildcard CORS)
+		if origins := r.Header.Values("Origin"); len(origins) > 1 {
+			http.Error(rw, "Forbidden: duplicate Origin header", http.StatusForbidden)
+			return
+		} else if len(origins) == 1 && origins[0] != "" {
+			expectedOrigin := "http://" + r.Host
+			if origins[0] != expectedOrigin {
+				http.Error(rw, "Forbidden: cross-origin request blocked", http.StatusForbidden)
+				return
+			}
+		}
+
 		// 2. Strict CSP & security headers (zero external scripts/styles/connections)
 		rw.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
 		rw.Header().Set("X-Frame-Options", "DENY")
@@ -210,6 +230,37 @@ func (w *WebServer) securityMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(rw, r)
 	})
+}
+
+func isExplorerRegisterPath(rawPath string) bool {
+	if rawPath == "" {
+		return false
+	}
+	for i := 0; i < len(rawPath); i++ {
+		if rawPath[i] < 0x20 || rawPath[i] == 0x7f {
+			return true
+		}
+	}
+	decoded, err := url.PathUnescape(rawPath)
+	if err != nil {
+		return strings.Contains(strings.ToLower(rawPath), "register")
+	}
+	for i := 0; i < len(decoded); i++ {
+		if decoded[i] < 0x20 || decoded[i] == 0x7f {
+			return true
+		}
+	}
+	clean := strings.ToLower(path.Clean("/" + strings.ReplaceAll(decoded, `\`, "/")))
+	for _, seg := range strings.Split(clean, "/") {
+		if seg == "" {
+			continue
+		}
+		seg, _, _ = strings.Cut(seg, ";")
+		if seg == "register" {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *WebServer) isAuthenticated(r *http.Request) bool {
