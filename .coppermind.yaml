@@ -5,3 +5,4 @@ paths:
   pkg/mcp: bonjoski/coppermind/mcp
   pkg/lenses: bonjoski/coppermind/lenses
   pkg/capsule: bonjoski/coppermind/capsule
+require_test_proof: true
