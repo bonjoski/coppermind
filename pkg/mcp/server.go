@@ -17,6 +17,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/brief"
 	"github.com/bonjoski/coppermind/pkg/capsule"
+	"github.com/bonjoski/coppermind/pkg/coverage"
 	"github.com/bonjoski/coppermind/pkg/digest"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/gitscope"
@@ -476,6 +477,21 @@ func registeredToolDefs() []ToolDef {
 				}
 			}`),
 		},
+		{
+			Name:        "coppermind_coverage_summary",
+			Description: "Read-only summary of latest local code coverage, overall delta vs. adoption baseline and previous snapshot, and diff-line coverage for the active scope.",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"project": { "type": "string", "description": "Optional isolated project vault name." },
+					"scope": { "type": "string", "description": "Optional hierarchical scope filter (auto-resolved from repo_dir or cwd .coppermind.yaml when omitted)." },
+					"scope_mode": { "type": "string", "enum": ["exact", "ancestors", "subtree", "lineage", "all"], "description": "Scope matching mode (default: exact)." },
+					"repo_dir": { "type": "string", "description": "Optional local repository root to scope repo_root_sha256 and .coppermind.yaml." },
+					"base_ref": { "type": "string", "description": "Optional git base_ref filter." },
+					"limit": { "type": "integer", "description": "Maximum recent snapshots to return (default: 10, max: 50)." }
+				}
+			}`),
+		},
 	}
 }
 
@@ -517,6 +533,8 @@ func (s *Server) handleToolsCall(ctx context.Context, msg *JSONRPCMessage) *JSON
 		result, err = s.callDigestSubmit(ctx, params.Arguments, params.Meta)
 	case "coppermind_mentor_distill":
 		result, err = s.callMentorDistill(ctx, params.Arguments)
+	case "coppermind_coverage_summary":
+		result, err = s.callCoverageSummary(ctx, params.Arguments)
 	default:
 		return NewErrorResponse(msg.ID, ErrCodeMethodNotFound, fmt.Sprintf("Tool %q not found", params.Name))
 	}
@@ -2382,5 +2400,82 @@ func (s *Server) callMentorDistill(ctx context.Context, args json.RawMessage) (*
 	return &ToolCallResult{
 		Content:           []TextContent{{Type: "text", Text: string(raw)}},
 		StructuredContent: rep,
+	}, nil
+}
+
+func (s *Server) callCoverageSummary(ctx context.Context, args json.RawMessage) (*ToolCallResult, error) {
+	var input struct {
+		Project   string `json:"project"`
+		Scope     string `json:"scope"`
+		ScopeMode string `json:"scope_mode"`
+		RepoDir   string `json:"repo_dir"`
+		BaseRef   string `json:"base_ref"`
+		Limit     int    `json:"limit"`
+	}
+	if len(bytesTrimSpace(args)) > 0 {
+		if err := json.Unmarshal(args, &input); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+
+	scMode := scope.ModeExact
+	if strings.TrimSpace(input.ScopeMode) != "" {
+		parsed, err := scope.ParseMode(input.ScopeMode)
+		if err != nil {
+			return nil, fmt.Errorf("validation failed: %w", err)
+		}
+		scMode = parsed
+	}
+
+	repoDir := strings.TrimSpace(input.RepoDir)
+	resolvedScope, _, err := coverage.ResolveScopeAndGit(ctx, input.Scope, repoDir)
+	if err != nil {
+		return nil, fmt.Errorf("validation failed: %w", err)
+	}
+
+	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	if mgr == nil || mgr.Store() == nil {
+		return nil, fmt.Errorf("coverage store is unavailable")
+	}
+	var allowScope func(string) bool
+	if pol, ok := mgr.Policy(); ok {
+		if !pol.ScopeAllowed(resolvedScope) {
+			return nil, fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", brain.ErrPolicyDenied, resolvedScope)
+		}
+		if scMode == scope.ModeAll && !pol.ScopeAllowed("") {
+			return nil, fmt.Errorf("%w: scope_mode=all is denied under restricted allowed_vault_scopes", brain.ErrPolicyDenied)
+		}
+		allowScope = pol.ScopeAllowed
+	}
+
+	covStore, ok := mgr.Store().(storage.CoverageStore)
+	if !ok {
+		return nil, fmt.Errorf("coverage summary requires local SQLite WAL storage")
+	}
+
+	summary, err := coverage.GetSummary(ctx, covStore, coverage.SummaryOptions{
+		Scope:      resolvedScope,
+		ScopeMode:  scMode,
+		AllowScope: allowScope,
+		RepoRoot:   repoDir,
+		BaseRef:    strings.TrimSpace(input.BaseRef),
+		Limit:      input.Limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		return nil, fmt.Errorf("failed marshaling coverage summary: %w", err)
+	}
+	return &ToolCallResult{
+		Content:           []TextContent{{Type: "text", Text: string(raw)}},
+		StructuredContent: summary,
 	}, nil
 }

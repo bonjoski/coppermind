@@ -31,7 +31,7 @@ import (
 )
 
 // CurrentSchemaVersion is persisted in SQLite PRAGMA user_version.
-const CurrentSchemaVersion = 11
+const CurrentSchemaVersion = 12
 
 const sqliteMemoryColumns = "id, session_id, category, content, vector_blob, provenance, taint_score, metadata_json, created_at, updated_at, prev_hash, hash, expires_at, derived, source_lens, parent_ids_json, severity, status, dedup_hash, authority_tier, lifecycle_status, author_identity, author_role, superseded_by_id, supersedes_id, rationale, advisory_ref, embedding_model, embedding_dim, access_count, last_accessed_at, content_sha256, scope"
 
@@ -313,6 +313,42 @@ func initSchema(db *sql.DB) error {
 		public_key TEXT NOT NULL DEFAULT '',
 		created_at INTEGER NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS coverage_snapshots (
+		id TEXT PRIMARY KEY,
+		scope TEXT NOT NULL DEFAULT '',
+		repo_root_sha256 TEXT NOT NULL,
+		commit_sha TEXT NOT NULL DEFAULT '',
+		base_ref TEXT NOT NULL DEFAULT '',
+		format TEXT NOT NULL,
+		is_baseline INTEGER NOT NULL DEFAULT 0,
+		total_lines_hit INTEGER NOT NULL DEFAULT 0,
+		total_lines_total INTEGER NOT NULL DEFAULT 0,
+		total_line_pct REAL NOT NULL DEFAULT 0,
+		diff_lines_total INTEGER NOT NULL DEFAULT 0,
+		diff_lines_covered INTEGER NOT NULL DEFAULT 0,
+		diff_line_pct REAL DEFAULT NULL,
+		content_sha256 TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_coverage_snapshots_dedup
+		ON coverage_snapshots(scope, repo_root_sha256, commit_sha, format);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_coverage_snapshots_single_baseline
+		ON coverage_snapshots(scope, repo_root_sha256) WHERE is_baseline = 1;
+	CREATE INDEX IF NOT EXISTS idx_coverage_snapshots_scope_created
+		ON coverage_snapshots(scope, created_at DESC);
+
+	CREATE TABLE IF NOT EXISTS coverage_file_metrics (
+		snapshot_id TEXT NOT NULL,
+		rel_path TEXT NOT NULL,
+		lines_hit INTEGER NOT NULL DEFAULT 0,
+		lines_total INTEGER NOT NULL DEFAULT 0,
+		uncovered_json TEXT NOT NULL DEFAULT '[]',
+		PRIMARY KEY (snapshot_id, rel_path),
+		FOREIGN KEY (snapshot_id) REFERENCES coverage_snapshots(id) ON DELETE CASCADE
+	);
+	CREATE INDEX IF NOT EXISTS idx_coverage_file_metrics_snapshot_path
+		ON coverage_file_metrics(snapshot_id, rel_path);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		return err

@@ -179,6 +179,8 @@ func main() {
 		runIngestDebrief(cmdArgs)
 	case "digest":
 		runDigest(cmdArgs)
+	case "coverage":
+		runCoverage(cmdArgs)
 	case "status":
 		runStatus(cmdArgs)
 	case "completion":

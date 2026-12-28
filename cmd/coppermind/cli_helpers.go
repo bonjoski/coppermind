@@ -11,12 +11,14 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/capsule"
+	"github.com/bonjoski/coppermind/pkg/coverage"
 	"github.com/bonjoski/coppermind/pkg/daemon"
 	"github.com/bonjoski/coppermind/pkg/digest"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/flightdeck"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/security"
+	"github.com/bonjoski/coppermind/pkg/storage"
 )
 
 const (
@@ -282,7 +284,14 @@ func isPolicyError(err error) bool {
 		errors.Is(err, digest.ErrUnsafePermissions) ||
 		errors.Is(err, digest.ErrNonLoopbackURL) ||
 		errors.Is(err, digest.ErrOfflineBlocked) ||
-		errors.Is(err, digest.ErrRedirectBlocked) {
+		errors.Is(err, digest.ErrRedirectBlocked) ||
+		errors.Is(err, coverage.ErrSymlinkRefused) ||
+		errors.Is(err, coverage.ErrProfileTooLarge) ||
+		errors.Is(err, coverage.ErrNonRegularFile) ||
+		errors.Is(err, coverage.ErrUnsafePath) ||
+		errors.Is(err, coverage.ErrTooManyRecords) ||
+		errors.Is(err, coverage.ErrDiffTruncated) ||
+		errors.Is(err, storage.ErrBaselineImmutable) {
 		return true
 	}
 	low := strings.ToLower(err.Error())

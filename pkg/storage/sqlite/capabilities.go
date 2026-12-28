@@ -68,6 +68,7 @@ var (
 	_ storage.VectorAdminStore          = (*SQLiteStore)(nil)
 	_ storage.ExplorerStore             = (*SQLiteStore)(nil)
 	_ storage.CartridgeStore            = (*SQLiteStore)(nil)
+	_ storage.CoverageStore             = (*SQLiteStore)(nil)
 )
 
 // ListTimeline returns chronological active/superseded non-derived memories ordered newest first.

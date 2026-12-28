@@ -199,6 +199,12 @@ func validateRelativeGitPaths(paths []string) ([]string, error) {
 	return out, nil
 }
 
+// RunHardenedGit executes git directly (zero shell) with hardened config overrides blocking
+// external diff/textconv/fsmonitor/hooks/filter/pager execution from untrusted .git/config files.
+func RunHardenedGit(ctx context.Context, dir string, args ...string) (string, bool, error) {
+	return runHardenedGit(ctx, dir, args...)
+}
+
 // runHardenedGit executes git directly (zero shell) with hardened config overrides blocking
 // external diff/textconv/fsmonitor/hooks/filter/pager execution from untrusted .git/config files.
 func runHardenedGit(ctx context.Context, dir string, args ...string) (string, bool, error) {

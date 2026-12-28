@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
@@ -181,4 +182,60 @@ type ExplorerStore interface {
 type CartridgeStore interface {
 	QueryActiveNodesForCartridge(ctx context.Context, filter CartridgeFilter) ([]*brain.MemoryNode, error)
 	ListExistingContentHashes(ctx context.Context) (map[string]bool, error)
+}
+
+// ErrBaselineImmutable is returned when attempting to overwrite or demote an immutable
+// baseline coverage snapshot without explicit --reset-baseline --confirm flags.
+var ErrBaselineImmutable = errors.New("immutable baseline coverage snapshot already exists for (scope, repo_root_sha256); pass --reset-baseline --confirm to replace")
+
+// CoverageFileMetricRecord persists per-file line coverage metrics for a coverage snapshot.
+type CoverageFileMetricRecord struct {
+	SnapshotID     string `json:"snapshot_id"`
+	RelPath        string `json:"rel_path"`
+	LinesHit       int    `json:"lines_hit"`
+	LinesTotal     int    `json:"lines_total"`
+	UncoveredLines []int  `json:"uncovered_lines,omitempty"`
+}
+
+// CoverageSnapshotRecord persists a single local Go coverprofile or LCOV coverage snapshot.
+type CoverageSnapshotRecord struct {
+	ID               string                     `json:"id"`
+	Scope            string                     `json:"scope"`
+	RepoRootSHA256   string                     `json:"repo_root_sha256"`
+	CommitSHA        string                     `json:"commit_sha"`
+	BaseRef          string                     `json:"base_ref"`
+	Format           string                     `json:"format"`
+	IsBaseline       bool                       `json:"is_baseline"`
+	TotalLinesHit    int                        `json:"total_lines_hit"`
+	TotalLinesTotal  int                        `json:"total_lines_total"`
+	TotalLinePct     float64                    `json:"total_line_pct"`
+	DiffLinesTotal   int                        `json:"diff_lines_total"`
+	DiffLinesCovered int                        `json:"diff_lines_covered"`
+	DiffLinePct      *float64                   `json:"diff_line_pct"`
+	ContentSHA256    string                     `json:"content_sha256"`
+	CreatedAt        time.Time                  `json:"created_at"`
+	Files            []CoverageFileMetricRecord `json:"files,omitempty"`
+}
+
+// CoverageUpsertOptions controls baseline immutability enforcement during snapshot upserts.
+type CoverageUpsertOptions struct {
+	ResetBaseline bool
+	ConfirmReset  bool
+}
+
+// CoverageQueryFilter scopes coverage snapshot queries with hierarchical scope isolation.
+type CoverageQueryFilter struct {
+	Scope          string
+	ScopeMode      scope.Mode
+	RepoRootSHA256 string
+	BaseRef        string
+	Limit          int
+}
+
+// CoverageStore persists and queries local coverage snapshots and per-file metrics.
+type CoverageStore interface {
+	UpsertCoverageSnapshot(ctx context.Context, rec CoverageSnapshotRecord, opts CoverageUpsertOptions) (*CoverageSnapshotRecord, error)
+	ListCoverageSnapshots(ctx context.Context, filter CoverageQueryFilter) ([]CoverageSnapshotRecord, error)
+	GetBaselineCoverageSnapshot(ctx context.Context, targetScope, repoRootSHA256 string) (*CoverageSnapshotRecord, error)
+	GetCoverageFileMetrics(ctx context.Context, snapshotID string) ([]CoverageFileMetricRecord, error)
 }
