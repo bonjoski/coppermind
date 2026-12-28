@@ -13,7 +13,7 @@ var (
 	Version = "1.0.0"
 
 	// SchemaVersion is the current SQLite vault schema version (PRAGMA user_version).
-	SchemaVersion = 12
+	SchemaVersion = 13
 
 	// Commit is the git commit SHA injected at build time via -ldflags.
 	Commit = "dev"

@@ -377,7 +377,7 @@ func runBrief(args []string) {
 		fmt.Println(out)
 		return
 	}
-	if *quiet && res.InvariantsCount == 0 && res.OpenAlertsCount == 0 && res.PendingInboxCount == 0 && res.DecisionsCount == 0 && res.MentorNudgesCount == 0 {
+	if *quiet && res.InvariantsCount == 0 && res.OpenAlertsCount == 0 && res.PendingInboxCount == 0 && res.DecisionsCount == 0 && res.MentorNudgesCount == 0 && res.TestGapHotspotCount == 0 {
 		return
 	}
 	fmt.Println(res.Markdown)

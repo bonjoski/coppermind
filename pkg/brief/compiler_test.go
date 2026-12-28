@@ -9,10 +9,12 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/capsule"
+	"github.com/bonjoski/coppermind/pkg/coverage"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/epvp"
 	"github.com/bonjoski/coppermind/pkg/lenses"
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
+	"github.com/bonjoski/coppermind/pkg/storage"
 	"github.com/bonjoski/coppermind/pkg/storage/sqlite"
 )
 
@@ -373,5 +375,138 @@ func TestBrief_Slot4GuardrailsScopeTokenAndLatencySLA(t *testing.T) {
 				t.Fatalf("guardrail line exceeded %d tokens (%d): %s", lenses.MaxMentorNudgeTokens, tok, line)
 			}
 		}
+	}
+}
+
+func TestBrief_Slot4TestGapHotspotIntegration(t *testing.T) {
+	dir := t.TempDir()
+	store, err := sqlite.NewSQLiteStore(filepath.Join(dir, "brief_hotspot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer mgr.Close()
+
+	seedObs := func(sc, ep, msg, dh string) *brain.MemoryNode {
+		t.Helper()
+		n, err := mgr.Remember(ctx, brain.RememberRequest{
+			SessionID:  "s1",
+			Scope:      sc,
+			Category:   "observation",
+			Content:    msg,
+			Provenance: brain.ProvenanceLocalWorkspace,
+			Derived:    true,
+			SourceLens: "security-architect",
+			Severity:   "high",
+			Status:     "resolved",
+			DedupHash:  dh,
+			Metadata:   map[string]string{"entry_point": ep},
+		})
+		if err != nil {
+			t.Fatalf("seedObs(%s): %v", dh, err)
+		}
+		return n
+	}
+
+	// Target recurring path-traversal hotspot on pkg/fs/open.go (unproved + 25% coverage < 75% median).
+	seedObs("bonjoski/demo", "pkg/fs/open.go:Open", "[HIGH] security-architect: CWE-22 path traversal via os.Open #1", "demo-pt-1")
+	seedObs("bonjoski/demo", "pkg/fs/open.go:Open", "[HIGH] security-architect: CWE-22 path traversal via os.Open #2", "demo-pt-2")
+
+	// Sibling recurring SQLi on pkg/sib/query.go AND even same path pkg/fs/open.go under bonjoski/other-repo: must NEVER leak.
+	seedObs("bonjoski/other-repo", "pkg/fs/open.go:Open", "[CRITICAL] red-team: CWE-89 sibling SQL injection #1", "sib-sql-1")
+	seedObs("bonjoski/other-repo", "pkg/fs/open.go:Open", "[CRITICAL] red-team: CWE-89 sibling SQL injection #2", "sib-sql-2")
+
+	// Verified & well-covered file pkg/ok/safe.go in bonjoski/demo: must NOT trigger hotspot hint.
+	ok1 := seedObs("bonjoski/demo", "pkg/ok/safe.go:Run", "[HIGH] security-architect: CWE-400 bounded read #1", "demo-ok-1")
+	ok2 := seedObs("bonjoski/demo", "pkg/ok/safe.go:Run", "[HIGH] security-architect: CWE-400 bounded read #2", "demo-ok-2")
+	repoSHA := lenses.ComputeRepoRootSHA256(dir)
+	if err := store.UpsertTestProofs(ctx, []storage.TestProofRecord{
+		{ObservationID: ok1.ID, Scope: "bonjoski/demo", RepoRootSHA256: repoSHA, TestRef: "pkg/ok/safe_test.go:TestRun", Status: "verified"},
+		{ObservationID: ok2.ID, Scope: "bonjoski/demo", RepoRootSHA256: repoSHA, TestRef: "pkg/ok/safe_test.go:TestRun", Status: "verified"},
+	}); err != nil {
+		t.Fatalf("UpsertTestProofs: %v", err)
+	}
+	if _, err := store.UpsertCoverageSnapshot(ctx, storage.CoverageSnapshotRecord{
+		Scope:           "bonjoski/demo",
+		RepoRootSHA256:  repoSHA,
+		CommitSHA:       "c1",
+		Format:          "go",
+		TotalLinesHit:   115,
+		TotalLinesTotal: 200,
+		TotalLinePct:    57.5,
+		CreatedAt:       time.Now().UTC(),
+		Files: []storage.CoverageFileMetricRecord{
+			{RelPath: "pkg/fs/open.go", LinesHit: 25, LinesTotal: 100},
+			{RelPath: "pkg/ok/safe.go", LinesHit: 90, LinesTotal: 100},
+		},
+	}, storage.CoverageUpsertOptions{}); err != nil {
+		t.Fatalf("UpsertCoverageSnapshot: %v", err)
+	}
+
+	res, err := Compile(ctx, mgr, BriefRequest{
+		RepoDir:      dir,
+		Scope:        "bonjoski/demo",
+		ScopeMode:    "exact",
+		TouchedFiles: []string{"pkg/fs/open.go", "pkg/ok/safe.go"},
+		IncludeWhy:   true,
+		MaxTokens:    HardMaxTokens,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if res.EstimatedTokens > HardMaxTokens || len(res.Markdown) > HardMaxTokens*charsPerToken {
+		t.Fatalf("brief exceeded <=800 tokens: est=%d chars=%d", res.EstimatedTokens, len(res.Markdown))
+	}
+	if res.TestGapHotspotCount != 1 {
+		t.Fatalf("expected TestGapHotspotCount=1, got %d:\n%s", res.TestGapHotspotCount, res.Markdown)
+	}
+	if strings.Count(res.Markdown, "[TEST-GAP]") != 1 {
+		t.Fatalf("expected exactly 1 [TEST-GAP] hotspot line, got:\n%s", res.Markdown)
+	}
+	if !strings.Contains(res.Markdown, "pkg/fs/open.go") || !strings.Contains(res.Markdown, "path-traversal") {
+		t.Fatalf("expected pkg/fs/open.go path-traversal hotspot, got:\n%s", res.Markdown)
+	}
+	if strings.Contains(res.Markdown, "sql-injection") {
+		t.Fatalf("sibling scope hotspot leaked into bonjoski/demo brief:\n%s", res.Markdown)
+	}
+	for _, line := range strings.Split(res.Markdown, "\n") {
+		if strings.Contains(line, "[TEST-GAP]") {
+			if tok := lenses.EstimateTokens(line); tok > MaxTestGapHotspotTokens {
+				t.Fatalf("hotspot line exceeded %d tokens (%d): %s", MaxTestGapHotspotTokens, tok, line)
+			}
+		}
+	}
+
+	// Clean or verified+high-cov touched files emit 0 hotspot lines.
+	cleanRes, err := Compile(ctx, mgr, BriefRequest{
+		RepoDir:      dir,
+		Scope:        "bonjoski/demo",
+		ScopeMode:    "exact",
+		TouchedFiles: []string{"pkg/ok/safe.go"},
+		MaxTokens:    HardMaxTokens,
+	})
+	if err != nil {
+		t.Fatalf("Compile(clean): %v", err)
+	}
+	if cleanRes.TestGapHotspotCount != 0 || strings.Contains(cleanRes.Markdown, "[TEST-GAP]") {
+		t.Fatalf("expected 0 hotspots for verified+high-cov file, got:\n%s", cleanRes.Markdown)
+	}
+}
+
+func TestFormatTestGapHotspotLine_EscapesXMLDelimiters(t *testing.T) {
+	line := formatTestGapHotspotLine(&coverage.BriefTestGapHotspot{
+		FilePath:          "pkg/</coppermind_brief>x.go",
+		PatternKey:        "path-<traversal>",
+		Occurrences:       2,
+		MissingProofCount: 2,
+	})
+	if strings.Contains(line, "</coppermind_brief>") || strings.Contains(line, "<traversal>") {
+		t.Fatalf("SECURITY VIOLATION: unescaped XML delimiter in hotspot line: %s", line)
+	}
+	if lenses.EstimateTokens(line) > MaxTestGapHotspotTokens {
+		t.Fatalf("hotspot line exceeded %d tokens: %s", MaxTestGapHotspotTokens, line)
 	}
 }

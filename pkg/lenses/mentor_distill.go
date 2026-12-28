@@ -855,6 +855,12 @@ func templateForPattern(patternKey string) patternTemplate {
 	}
 }
 
+// NormalizeObservationPatternKey maps sanitized finding content and metadata deterministically
+// to a canonical security/reliability pattern key shared across mentor distillation and test gap audits.
+func NormalizeObservationPatternKey(sanitizedContent string, meta map[string]string) string {
+	return normalizeObservationPatternKey(sanitizedContent, meta)
+}
+
 func normalizeObservationPatternKey(sanitizedContent string, meta map[string]string) string {
 	// 1. Prefer explicit CWE tag in metadata or content.
 	if meta != nil {

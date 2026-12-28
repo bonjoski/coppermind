@@ -11,6 +11,7 @@ import (
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/capsule"
+	"github.com/bonjoski/coppermind/pkg/coverage"
 	"github.com/bonjoski/coppermind/pkg/embedding"
 	"github.com/bonjoski/coppermind/pkg/gitscope"
 	"github.com/bonjoski/coppermind/pkg/lenses"
@@ -21,7 +22,9 @@ import (
 const (
 	// HardMaxTokens enforces the strict <=800-token ceiling (~3,200 chars).
 	HardMaxTokens = 800
-	charsPerToken = 4
+	// MaxTestGapHotspotTokens bounds the optional Slot 4 recurring test-gap hotspot line.
+	MaxTestGapHotspotTokens = 40
+	charsPerToken           = 4
 )
 
 // BriefRequest configures deterministic live context compilation.
@@ -53,11 +56,12 @@ type BriefResult struct {
 	ScopeMode         string                `json:"scope_mode,omitempty"`
 	TouchedFiles      []string              `json:"touched_files,omitempty"`
 	InvariantsCount   int                   `json:"invariants_count"`
-	OpenAlertsCount   int                   `json:"open_alerts_count"`
-	PendingInboxCount int                   `json:"pending_inbox_count"`
-	DecisionsCount    int                   `json:"decisions_count"`
-	MentorNudgesCount int                   `json:"mentor_nudges_count"`
-	Provenance        []BriefProvenanceItem `json:"provenance,omitempty"`
+	OpenAlertsCount     int                   `json:"open_alerts_count"`
+	PendingInboxCount   int                   `json:"pending_inbox_count"`
+	DecisionsCount      int                   `json:"decisions_count"`
+	MentorNudgesCount   int                   `json:"mentor_nudges_count"`
+	TestGapHotspotCount int                   `json:"test_gap_hotspot_count,omitempty"`
+	Provenance          []BriefProvenanceItem `json:"provenance,omitempty"`
 	EstimatedTokens   int                   `json:"estimated_tokens"`
 	Duration          time.Duration         `json:"duration"`
 	Markdown          string                `json:"markdown"`
@@ -362,6 +366,37 @@ func Compile(ctx context.Context, mgr *brain.Manager, req BriefRequest) (*BriefR
 		}
 	}
 	slot4Lines = append(slot4Lines, handoffLines...)
+	if mgr != nil && mgr.Store() != nil && len(touched) > 0 {
+		var allowScope func(string) bool
+		if pol, hasPol := mgr.Policy(); hasPol {
+			allowScope = pol.ScopeAllowed
+		}
+		hsRepoRoot := repoDir
+		if gitCtx.IsGit && gitCtx.RepoPath != "" {
+			hsRepoRoot = gitCtx.RepoPath
+		}
+		if hs, hsErr := coverage.FindBriefTestGapHotspot(ctx, mgr.Store(), coverage.BriefHotspotOptions{
+			Scope:        activeScope,
+			ScopeMode:    effectiveScopeMode,
+			AllowScope:   allowScope,
+			RepoRoot:     hsRepoRoot,
+			TouchedFiles: touched,
+		}); hsErr == nil && hs != nil {
+			hsLine := formatTestGapHotspotLine(hs)
+			if hsLine != "" {
+				slot4Lines = append(slot4Lines, hsLine)
+				res.TestGapHotspotCount = 1
+				if req.IncludeWhy {
+					reason := fmt.Sprintf("recurring %s (%dx CRIT/HIGH, unverified=%d, below_median=%t)", hs.PatternKey, hs.Occurrences, hs.UnverifiedCount, hs.BelowMedian)
+					res.Provenance = append(res.Provenance, BriefProvenanceItem{
+						Slot:   "guardrails",
+						Scope:  hs.Scope,
+						Reason: reason,
+					})
+				}
+			}
+		}
+	}
 
 	// Assemble with downward rollover and strict hard ceiling
 	header := fmt.Sprintf("<coppermind_brief repo=%q branch=%q>\n", repoName, branch)
@@ -588,6 +623,48 @@ func formatGuardrailLine(n lenses.MentorNudge) string {
 			line = strings.Join(words[:lenses.MaxMentorNudgeTokens], " ")
 		}
 		maxChars := lenses.MaxMentorNudgeTokens * charsPerToken
+		if len([]rune(line)) > maxChars {
+			line = compactLine(line, maxChars)
+		}
+	}
+	return line
+}
+
+func formatTestGapHotspotLine(hs *coverage.BriefTestGapHotspot) string {
+	if hs == nil {
+		return ""
+	}
+	details := []string{fmt.Sprintf("%dx CRIT/HIGH", hs.Occurrences)}
+	if hs.MissingProofCount > 0 {
+		details = append(details, "no test proof")
+	} else if hs.UnverifiedCount > 0 {
+		details = append(details, "unverified proof")
+	}
+	if hs.FileCoveragePct != nil && hs.BelowMedian && hs.RepoMedianPct != nil {
+		details = append(details, fmt.Sprintf("%.0f%% cov < %.0f%% med", *hs.FileCoveragePct, *hs.RepoMedianPct))
+	} else if hs.FileCoveragePct != nil {
+		details = append(details, fmt.Sprintf("%.0f%% cov", *hs.FileCoveragePct))
+	}
+	xmlEsc := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	fileStr := xmlEsc.Replace(compactLine(hs.FilePath, 48))
+	patStr := xmlEsc.Replace(compactLine(hs.PatternKey, 28))
+	detailStr := strings.Join(details, ", ")
+	line := fmt.Sprintf("- [TEST-GAP] %s: %s (%s)", fileStr, patStr, detailStr)
+	for lenses.EstimateTokens(line) > MaxTestGapHotspotTokens && len([]rune(fileStr)) > 16 {
+		fileStr = compactLine(fileStr, len([]rune(fileStr))-8)
+		line = fmt.Sprintf("- [TEST-GAP] %s: %s (%s)", fileStr, patStr, detailStr)
+	}
+	for lenses.EstimateTokens(line) > MaxTestGapHotspotTokens && len([]rune(patStr)) > 12 {
+		patStr = compactLine(patStr, len([]rune(patStr))-6)
+		line = fmt.Sprintf("- [TEST-GAP] %s: %s (%s)", fileStr, patStr, detailStr)
+	}
+	if lenses.EstimateTokens(line) > MaxTestGapHotspotTokens {
+		words := strings.Fields(line)
+		for len(words) > 4 && lenses.EstimateTokens(strings.Join(words, " ")) > MaxTestGapHotspotTokens {
+			words = words[:len(words)-1]
+		}
+		line = strings.Join(words, " ")
+		maxChars := MaxTestGapHotspotTokens * charsPerToken
 		if len([]rune(line)) > maxChars {
 			line = compactLine(line, maxChars)
 		}

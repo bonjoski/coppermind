@@ -54,6 +54,7 @@ var cliCommands = []CommandSpec{
 	{Name: "ingest-debrief", Tier: "Knowledge Flow & Ingestion", Summary: "Ingest Tinmind debrief --json findings (16 MiB cap, TIER_3_EPISODIC)", AgentSafe: true},
 	{Name: "digest", Tier: "Knowledge Flow & Ingestion", Summary: "Aggregate 14-30d security blind spots & synthesize coaching digest", AgentSafe: true},
 	{Name: "coverage", Tier: "Knowledge Flow & Ingestion", Summary: "Ingest Go coverprofile/LCOV snapshots & compute baseline/diff-line coverage deltas", AgentSafe: true, SubActions: []string{"ingest", "diff"}},
+	{Name: "tests", Tier: "Knowledge Flow & Ingestion", Summary: "Audit recurring-class regression test gaps joined with local coverage metrics", AgentSafe: true, SubActions: []string{"gaps"}},
 	{Name: "graph", Tier: "Knowledge Flow & Ingestion", Summary: "Inspect 1-2 hop knowledge graph edges and file impact (neighbors, impact)", AgentSafe: true, SubActions: []string{"neighbors", "impact"}},
 	{Name: "hook", Tier: "Knowledge Flow & Ingestion", Summary: "Manage Git episodic capture & pkg/memguard diff hooks", AgentSafe: true, SubActions: []string{"install", "uninstall", "status", "check", "verify-diff", "ingest-commit"}},
 	{Name: "inbox", Tier: "Knowledge Flow & Ingestion", Summary: "Inspect, dismiss, or prune zero-API-key pending commit lens review tickets", AgentSafe: true, SubActions: []string{"list", "dismiss", "prune"}},

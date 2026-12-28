@@ -187,7 +187,41 @@ func tryAutoResolveWorkingObservationsWithDiff(
 		}
 	}
 
-	return resolver.ResolveWorkingObservations(ctx, filter)
+	var recs []storage.TestProofRecord
+	if len(result.TestProofs) > 0 {
+		recs = make([]storage.TestProofRecord, 0, len(result.TestProofs))
+		for _, p := range result.TestProofs {
+			if strings.TrimSpace(p.ObservationID) == "" {
+				continue
+			}
+			recs = append(recs, storage.TestProofRecord{
+				ObservationID:  p.ObservationID,
+				Scope:          claims.Scope,
+				RepoRootSHA256: claims.RepoRootSHA256,
+				TestRef:        p.TestRef,
+				WaiverReason:   p.WaiverReason,
+				Status:         p.Status,
+				Reason:         p.Reason,
+			})
+		}
+	}
+
+	if proofResolver, ok := mgr.Store().(storage.WorkingObservationProofResolver); ok {
+		return proofResolver.ResolveWorkingObservationsWithProofs(ctx, filter, recs)
+	}
+
+	resolved, err := resolver.ResolveWorkingObservations(ctx, filter)
+	if err != nil {
+		return 0, err
+	}
+	if resolved > 0 && len(recs) > 0 {
+		if tpStore, ok := mgr.Store().(storage.TestProofStore); ok {
+			if pErr := tpStore.UpsertTestProofs(ctx, recs); pErr != nil {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("test_proof_persist_failed: %v", pErr))
+			}
+		}
+	}
+	return resolved, nil
 }
 
 func isCritHighOpenNode(n *brain.MemoryNode) bool {

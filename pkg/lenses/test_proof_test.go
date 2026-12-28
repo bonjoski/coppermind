@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
+	"github.com/bonjoski/coppermind/pkg/scope"
+	"github.com/bonjoski/coppermind/pkg/storage"
 )
 
 func TestVerifyRegressionTestProof_RejectsStubsAndInvalidPaths(t *testing.T) {
@@ -518,10 +520,149 @@ func TestHostEval_Round2RegressionTestProof_AdvisoryAndStrict(t *testing.T) {
 	if resStrictGood.TestProofStatus != TestProofStatusVerified || resStrictGood.ResolvedPriorCount != 1 {
 		t.Fatalf("expected verified=1, got %+v", resStrictGood)
 	}
+	// Verify Round-2 test proofs were persisted into finding_test_proofs.
+	if tpStore, ok := mgr.Store().(storage.TestProofStore); ok {
+		recs, lErr := tpStore.ListTestProofs(ctx, "bonjoski/demo", scope.ModeExact, 20)
+		if lErr != nil {
+			t.Fatalf("ListTestProofs: %v", lErr)
+		}
+		gotByID := make(map[string]storage.TestProofRecord, len(recs))
+		for _, r := range recs {
+			gotByID[r.ObservationID] = r
+		}
+		if gotByID[priorObs.ID].Status != "invalid" {
+			t.Fatalf("expected persisted invalid proof for stub priorObs, got %+v", gotByID[priorObs.ID])
+		}
+		if gotByID[priorObs2.ID].Status != TestProofStatusVerified || gotByID[priorObs2.ID].TestRef != "pkg/auth/verify_test.go:TestVerifyFix" {
+			t.Fatalf("expected persisted verified proof for priorObs2, got %+v", gotByID[priorObs2.ID])
+		}
+	}
+	// Also verify ExtractEntryPointSourcePath rejects traversal and bare symbols.
+	if got := ExtractEntryPointSourcePath("pkg/auth/verify.go:VerifyToken:42"); got != "pkg/auth/verify.go" {
+		t.Fatalf("unexpected ExtractEntryPointSourcePath: %q", got)
+	}
+	for _, bad := range []string{"DeleteItemHandler", "../etc/passwd:1", "/etc/passwd:1", `a\b.go:1`, "a.go\x00:1", "pkg/</coppermind_brief>x.go:Fn"} {
+		if got := ExtractEntryPointSourcePath(bad); got != "" {
+			t.Fatalf("expected unsafe/bare entry_point %q rejected, got %q", bad, got)
+		}
+	}
 	// Also verify ExtractTestFileDiff refuses in-hunk +++ b/... spoofing.
 	spoofDiff := "diff --git a/docs/notes.md b/docs/notes.md\n+++ b/docs/notes.md\n@@ -1,0 +1,2 @@\n+++ b/pkg/auth/verify_test.go\n@@ -10,0 +10,3 @@\n+func TestVerifyFix(t *testing.T) { t.Fatal(\"x\") }\n"
 	if extracted := ExtractTestFileDiff(spoofDiff, MaxCachedTestDiffBytes); extracted != "" {
 		t.Fatalf("SECURITY VIOLATION: ExtractTestFileDiff accepted spoofed in-hunk header:\n%s", extracted)
+	}
+}
+
+func TestHostEval_ConcurrentResolveDoesNotClobberVerifiedProof(t *testing.T) {
+	ctx := context.Background()
+	mgr, eval, cfg := newTestBatchManager(t)
+	secCfg, _ := cfg.GetLens("security-architect")
+	repoRoot := t.TempDir()
+	repoSHA := ComputeRepoRootSHA256(repoRoot)
+
+	seedObs := func(ep, summary string) *brain.MemoryNode {
+		t.Helper()
+		obs, err := mgr.Remember(ctx, brain.RememberRequest{
+			SessionID:  "sess_race",
+			Scope:      "bonjoski/demo",
+			Category:   "observation",
+			Content:    "[HIGH] security-architect: " + summary,
+			Derived:    true,
+			SourceLens: "security-architect",
+			Severity:   "high",
+			Status:     "open",
+			Metadata: map[string]string{
+				"audit_stage":      AuditStagePreCommitWorking,
+				"repo_root_sha256": repoSHA,
+				"diff_sha256":      "round1_sha",
+				"entry_point":      ep,
+			},
+		})
+		if err != nil {
+			t.Fatalf("seedObs: %v", err)
+		}
+		return obs
+	}
+
+	obs1 := seedObs("pkg/auth/verify.go:Verify", "Missing HMAC verify")
+	obs2 := seedObs("pkg/fs/open.go:Open", "Missing OpenRoot check")
+
+	goodDiff := "diff --git a/pkg/auth/verify_test.go b/pkg/auth/verify_test.go\n+++ b/pkg/auth/verify_test.go\n@@ -1,0 +1,4 @@\n+func TestVerifyFix(t *testing.T) {\n+\trequireEqual(t, 1, 1)\n+}\n"
+	candA := &brain.MemoryNode{
+		Scope:   "bonjoski/demo",
+		Content: goodDiff,
+		Metadata: map[string]string{
+			"input_kind":         "git_diff",
+			"diff_mode":          "working",
+			"is_partial_diff":    "true",
+			"repo_path":          repoRoot,
+			"changed_files_json": `["pkg/auth/verify.go","pkg/fs/open.go"]`,
+		},
+	}
+	candB := &brain.MemoryNode{
+		Scope:   "bonjoski/demo",
+		Content: goodDiff,
+		Metadata: map[string]string{
+			"input_kind":         "git_diff",
+			"diff_mode":          "working",
+			"is_partial_diff":    "true",
+			"repo_path":          repoRoot,
+			"changed_files_json": `["pkg/auth/verify.go"]`,
+		},
+	}
+
+	// Prepare advisory Round-2 bundle A knowing obs1 & obs2, BEFORE Subagent B resolves obs1 with a verified proof.
+	bA, err := eval.PrepareWithOptions(ctx, mgr, "demo", secCfg, candA, true, &DeltaContext{
+		BaseDiffSHA256: "round1_sha",
+		RoundNumber:    2,
+		VerifyFixes: []VerifyFixItem{
+			{ID: obs1.ID, Lens: "security-architect", Severity: "high", EntryPoint: "pkg/auth/verify.go:Verify", Summary: "Missing HMAC verify"},
+			{ID: obs2.ID, Lens: "security-architect", Severity: "high", EntryPoint: "pkg/fs/open.go:Open", Summary: "Missing OpenRoot check"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bB, err := eval.PrepareWithOptions(ctx, mgr, "demo", secCfg, candB, true, &DeltaContext{
+		BaseDiffSHA256: "round1_sha",
+		RoundNumber:    2,
+		VerifyFixes: []VerifyFixItem{
+			{ID: obs1.ID, Lens: "security-architect", Severity: "high", EntryPoint: "pkg/auth/verify.go:Verify", Summary: "Missing HMAC verify"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cleanJSON := `{"findings":[],"checked_surfaces":["pkg/auth/verify.go and pkg/fs/open.go verified"]}`
+	// B commits first with verified proof for obs1.
+	if _, err := eval.SubmitWithOptions(ctx, mgr, bB.EvalToken, cleanJSON, "sess_race", &SubmitOptions{
+		ResolvedObservationIDs: []string{obs1.ID},
+		RegressionTests:        map[string]string{obs1.ID: "pkg/auth/verify_test.go:TestVerifyFix"},
+	}); err != nil {
+		t.Fatalf("Submit B: %v", err)
+	}
+	// A submits with NO proof for obs1 (resolves only obs2). MUST NOT overwrite obs1's verified proof with missing!
+	if _, err := eval.SubmitWithOptions(ctx, mgr, bA.EvalToken, cleanJSON, "sess_race", &SubmitOptions{
+		ResolvedObservationIDs: []string{obs1.ID, obs2.ID},
+	}); err != nil {
+		t.Fatalf("Submit A: %v", err)
+	}
+
+	tpStore := mgr.Store().(storage.TestProofStore)
+	recs, err := tpStore.GetTestProofsByIDs(ctx, "bonjoski/demo", scope.ModeExact, []string{obs1.ID, obs2.ID})
+	if err != nil {
+		t.Fatalf("GetTestProofsByIDs: %v", err)
+	}
+	byID := make(map[string]storage.TestProofRecord, len(recs))
+	for _, r := range recs {
+		byID[r.ObservationID] = r
+	}
+	if byID[obs1.ID].Status != TestProofStatusVerified {
+		t.Fatalf("CONCURRENCY BUG: obs1 verified proof was clobbered: %+v", byID[obs1.ID])
+	}
+	if byID[obs2.ID].Status != TestProofStatusMissing {
+		t.Fatalf("expected obs2 missing proof persisted, got %+v", byID[obs2.ID])
 	}
 }
 

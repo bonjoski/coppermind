@@ -164,6 +164,12 @@ type WorkingObservationResolver interface {
 	ResolveObservationsByScope(ctx context.Context, targetScope string, before time.Time, dryRun bool) (int64, error)
 }
 
+// WorkingObservationProofResolver atomically resolves matching open working observations
+// and persists their regression-test proof records inside a single write transaction.
+type WorkingObservationProofResolver interface {
+	ResolveWorkingObservationsWithProofs(ctx context.Context, filter WorkingResolveFilter, proofs []TestProofRecord) (int64, error)
+}
+
 // VectorAdminStore reports embedding coverage and performs micro-batched vector re-indexing.
 type VectorAdminStore interface {
 	GetVectorCoverage(ctx context.Context, activeModel string) (*VectorCoverage, error)
@@ -238,4 +244,25 @@ type CoverageStore interface {
 	ListCoverageSnapshots(ctx context.Context, filter CoverageQueryFilter) ([]CoverageSnapshotRecord, error)
 	GetBaselineCoverageSnapshot(ctx context.Context, targetScope, repoRootSHA256 string) (*CoverageSnapshotRecord, error)
 	GetCoverageFileMetrics(ctx context.Context, snapshotID string) ([]CoverageFileMetricRecord, error)
+}
+
+// TestProofRecord persists a deterministic Round-2 regression-test proof or waiver outcome
+// linked to a resolved CRITICAL/HIGH finding observation.
+type TestProofRecord struct {
+	ObservationID  string    `json:"observation_id"`
+	Scope          string    `json:"scope"`
+	RepoRootSHA256 string    `json:"repo_root_sha256"`
+	TestRef        string    `json:"test_ref,omitempty"`
+	WaiverReason   string    `json:"waiver_reason,omitempty"`
+	Status         string    `json:"status"` // verified|waived|missing|invalid
+	Reason         string    `json:"reason,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// TestProofStore persists and queries deterministic regression-test proofs with SQL-level scope isolation.
+type TestProofStore interface {
+	UpsertTestProofs(ctx context.Context, records []TestProofRecord) error
+	ListTestProofs(ctx context.Context, targetScope string, mode scope.Mode, limit int) ([]TestProofRecord, error)
+	GetTestProofsByIDs(ctx context.Context, targetScope string, mode scope.Mode, observationIDs []string) ([]TestProofRecord, error)
 }

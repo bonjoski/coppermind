@@ -181,6 +181,8 @@ func main() {
 		runDigest(cmdArgs)
 	case "coverage":
 		runCoverage(cmdArgs)
+	case "tests":
+		runTests(cmdArgs)
 	case "status":
 		runStatus(cmdArgs)
 	case "completion":

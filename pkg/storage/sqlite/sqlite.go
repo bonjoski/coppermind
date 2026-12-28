@@ -31,7 +31,7 @@ import (
 )
 
 // CurrentSchemaVersion is persisted in SQLite PRAGMA user_version.
-const CurrentSchemaVersion = 12
+const CurrentSchemaVersion = 13
 
 const sqliteMemoryColumns = "id, session_id, category, content, vector_blob, provenance, taint_score, metadata_json, created_at, updated_at, prev_hash, hash, expires_at, derived, source_lens, parent_ids_json, severity, status, dedup_hash, authority_tier, lifecycle_status, author_identity, author_role, superseded_by_id, supersedes_id, rationale, advisory_ref, embedding_model, embedding_dim, access_count, last_accessed_at, content_sha256, scope"
 
@@ -349,6 +349,20 @@ func initSchema(db *sql.DB) error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_coverage_file_metrics_snapshot_path
 		ON coverage_file_metrics(snapshot_id, rel_path);
+
+	CREATE TABLE IF NOT EXISTS finding_test_proofs (
+		observation_id TEXT PRIMARY KEY,
+		scope TEXT NOT NULL DEFAULT '',
+		repo_root_sha256 TEXT NOT NULL DEFAULT '',
+		test_ref TEXT NOT NULL DEFAULT '',
+		waiver_reason TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'missing',
+		reason TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_finding_test_proofs_scope_status
+		ON finding_test_proofs(scope, status, updated_at DESC);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		return err

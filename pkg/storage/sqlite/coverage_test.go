@@ -199,8 +199,8 @@ func TestSQLiteCoverage_MigrationFromV11AndConcurrentWAL(t *testing.T) {
 	if err := store.DB().QueryRow("PRAGMA user_version").Scan(&userVer); err != nil {
 		t.Fatalf("query user_version: %v", err)
 	}
-	if userVer != 12 {
-		t.Fatalf("expected user_version=12 after migration, got %d", userVer)
+	if userVer != CurrentSchemaVersion {
+		t.Fatalf("expected user_version=%d after migration, got %d", CurrentSchemaVersion, userVer)
 	}
 
 	// N=8 parallel writers + readers stress test.

@@ -62,10 +62,112 @@ type cachedTestDiff struct {
 	createdAt time.Time
 }
 
+// CanonicalizeRepoRelPath returns a clean POSIX repo-relative path or "" if unsafe, absolute, or traversing.
+func CanonicalizeRepoRelPath(raw string) string {
+	return canonicalizeTestProofPath(raw)
+}
+
+// ExtractEntryPointSourcePath extracts and canonicalizes a repo-relative file path from an
+// observation entry_point (e.g., "pkg/auth/verify.go:Verify" -> "pkg/auth/verify.go").
+// Bare symbol names without a path separator or file extension return "".
+func ExtractEntryPointSourcePath(entryPoint string) string {
+	raw := strings.TrimSpace(entryPoint)
+	if raw == "" {
+		return ""
+	}
+	if idx := strings.IndexAny(raw, ": ("); idx > 0 {
+		raw = raw[:idx]
+	}
+	clean := canonicalizeTestProofPath(raw)
+	if clean == "" {
+		return ""
+	}
+	if !strings.Contains(clean, "/") && path.Ext(clean) == "" {
+		return ""
+	}
+	return clean
+}
+
+// PairedTestInspection summarizes confined paired-test discovery and resilience traits for a source file.
+type PairedTestInspection struct {
+	SourcePath      string
+	SourceExists    bool
+	PairedTestPath  string
+	PairedTestFound bool
+	Traits          []string
+}
+
+// OpenRepoRootFS opens repoRoot inside a symlink-resolved os.Root for confined, traversal-safe file reads.
+func OpenRepoRootFS(repoRoot string) (*os.Root, error) {
+	trimmed := strings.TrimSpace(repoRoot)
+	if trimmed == "" {
+		return nil, fmt.Errorf("empty repo root")
+	}
+	absRoot, err := filepath.Abs(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if evalRoot, rErr := filepath.EvalSymlinks(absRoot); rErr == nil {
+		absRoot = evalRoot
+	}
+	return os.OpenRoot(absRoot)
+}
+
+// InspectPairedTestTraits inspects paired test files for relSourcePath strictly inside rootFS
+// with O_NOFOLLOW | O_NONBLOCK and a 32 KiB per-file read cap.
+func InspectPairedTestTraits(rootFS *os.Root, relSourcePath string) PairedTestInspection {
+	clean := canonicalizeTestProofPath(relSourcePath)
+	if clean == "" || rootFS == nil {
+		return PairedTestInspection{}
+	}
+	res := PairedTestInspection{SourcePath: clean}
+	if fi, err := rootFS.Lstat(clean); err == nil && fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
+		res.SourceExists = true
+	}
+
+	// If the observation itself points to an allowlisted test file, inspect it directly.
+	if IsAllowlistedTestFile(clean) {
+		if content, ok := readBoundedRegularFile(rootFS, clean, MaxTestFileInspectBytes); ok {
+			res.PairedTestPath = clean
+			res.PairedTestFound = true
+			res.Traits = detectTestPatterns(content)
+		}
+		return res
+	}
+
+	seenTraits := make(map[string]struct{})
+	addTraits := func(ts []string) {
+		for _, t := range ts {
+			if _, dup := seenTraits[t]; !dup {
+				seenTraits[t] = struct{}{}
+				res.Traits = append(res.Traits, t)
+			}
+		}
+	}
+
+	for _, cand := range candidatePairedTestPaths(clean) {
+		if content, ok := readBoundedRegularFile(rootFS, cand, MaxTestFileInspectBytes); ok {
+			if !res.PairedTestFound {
+				res.PairedTestPath = cand
+				res.PairedTestFound = true
+			}
+			addTraits(detectTestPatterns(content))
+		}
+	}
+	if !res.PairedTestFound && strings.HasSuffix(strings.ToLower(clean), ".rs") {
+		if content, ok := readBoundedRegularFile(rootFS, clean, MaxTestFileInspectBytes); ok && strings.Contains(content, "#[cfg(test)]") {
+			res.PairedTestPath = clean + "#cfg_test"
+			res.PairedTestFound = true
+			addTraits(detectTestPatterns(content))
+		}
+	}
+	return res
+}
+
 // canonicalizeTestProofPath returns a clean POSIX repo-relative path or "" if unsafe/absolute/traversal.
 func canonicalizeTestProofPath(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.Contains(trimmed, "\\") || strings.HasPrefix(trimmed, "/") {
+	if trimmed == "" || strings.Contains(trimmed, "\\") || strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, "<>") {
 		return ""
 	}
 	for i := 0; i < len(trimmed); i++ {
