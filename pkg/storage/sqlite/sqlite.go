@@ -66,6 +66,7 @@ type writeRequest struct {
 type SQLiteStore struct {
 	db             *sql.DB
 	dbPath         string
+	readOnly       bool
 	writeCh        chan writeRequest
 	stopCh         chan struct{}
 	workerWg       sync.WaitGroup
@@ -127,6 +128,29 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	go store.writeWorker()
 
 	return store, nil
+}
+
+// NewReadOnlySQLiteStoreFromURI opens an existing SQLite vault strictly via a read-only URI
+// (without initializing schema, modifying permissions, or starting a write worker).
+func NewReadOnlySQLiteStoreFromURI(roDSN string) (*SQLiteStore, error) {
+	db, err := sql.Open("sqlite", roDSN)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open read-only sqlite database: %w", err)
+	}
+	db.SetMaxOpenConns(2)
+	return &SQLiteStore{
+		db:       db,
+		dbPath:   roDSN,
+		readOnly: true,
+		vecCache: newVectorCache(),
+	}, nil
+}
+
+func isMissingTableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "no such table:")
 }
 
 func initSchema(db *sql.DB) error {
@@ -543,6 +567,9 @@ func (s *SQLiteStore) DB() *sql.DB {
 
 // RunWriteTx executes fn inside a transaction serialized through the single-writer ring channel.
 func (s *SQLiteStore) RunWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	if s.readOnly {
+		return fmt.Errorf("sqlite store is read-only")
+	}
 	errCh := make(chan error, 1)
 	req := writeRequest{
 		op:       opCustomWrite,
@@ -993,6 +1020,9 @@ func (s *SQLiteStore) execDelete(nodeID string) error {
 // Runs any registered pre-write integrity hook (e.g. embedded memguard MemoryValidator)
 // BEFORE acquiring the single-writer WAL ring channel to eliminate lock contention under N=8 concurrency.
 func (s *SQLiteStore) Store(ctx context.Context, node *brain.MemoryNode) error {
+	if s.readOnly {
+		return fmt.Errorf("sqlite store is read-only")
+	}
 	if node == nil {
 		return fmt.Errorf("node cannot be nil")
 	}
@@ -1033,6 +1063,9 @@ func (s *SQLiteStore) Store(ctx context.Context, node *brain.MemoryNode) error {
 
 // Delete removes a node by ID.
 func (s *SQLiteStore) Delete(ctx context.Context, id string) error {
+	if s.readOnly {
+		return fmt.Errorf("sqlite store is read-only")
+	}
 	errCh := make(chan error, 1)
 	req := writeRequest{
 		op:     opDelete,
@@ -1075,6 +1108,9 @@ func (s *SQLiteStore) Supersede(
 	rationale, advisoryRef string,
 	authorIdentity, authorRole string,
 ) error {
+	if s.readOnly {
+		return fmt.Errorf("sqlite store is read-only")
+	}
 	if supersedingNode == nil {
 		return fmt.Errorf("superseding node cannot be nil")
 	}
@@ -1482,6 +1518,9 @@ func (s *SQLiteStore) GetObservationsForParents(ctx context.Context, parentIDs [
 
 // ResolveObservation marks an observation as resolved.
 func (s *SQLiteStore) ResolveObservation(ctx context.Context, id string) error {
+	if s.readOnly {
+		return fmt.Errorf("sqlite store is read-only")
+	}
 	query := `UPDATE memory_nodes SET status = 'resolved', updated_at = ? WHERE id = ? AND derived = 1`
 	_, err := s.db.ExecContext(ctx, query, time.Now().UnixNano(), id)
 	return err
@@ -1812,6 +1851,9 @@ func (s *SQLiteStore) PurgeExpired(ctx context.Context) (int, error) {
 
 // Vacuum compacts storage, checkpoints WAL, and reclaims disk space.
 func (s *SQLiteStore) Vacuum(ctx context.Context) error {
+	if s.readOnly {
+		return fmt.Errorf("sqlite store is read-only")
+	}
 	_, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE); VACUUM;")
 	return err
 }
@@ -2080,9 +2122,13 @@ func (s *SQLiteStore) Count(ctx context.Context, sessionPrefix string) (int, err
 func (s *SQLiteStore) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
-		close(s.stopCh)
-		s.workerWg.Wait()
-		err = s.db.Close()
+		if !s.readOnly && s.stopCh != nil {
+			close(s.stopCh)
+			s.workerWg.Wait()
+		}
+		if s.db != nil {
+			err = s.db.Close()
+		}
 	})
 	return err
 }

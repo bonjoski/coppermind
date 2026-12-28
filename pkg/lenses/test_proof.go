@@ -299,6 +299,12 @@ func candidatePairedTestPaths(relPath string) []string {
 	}
 }
 
+// DetectTestPatterns classifies static test resilience traits (table_driven, fuzz, race_safe, negative_error_check)
+// across test source or added diff text without executing tests.
+func DetectTestPatterns(content string) []string {
+	return detectTestPatterns(content)
+}
+
 func detectTestPatterns(content string) []string {
 	lower := strings.ToLower(content)
 	var traits []string
@@ -317,6 +323,11 @@ func detectTestPatterns(content string) []string {
 		traits = append(traits, "negative_error_check")
 	}
 	return traits
+}
+
+// ReadBoundedRegularFile safely reads up to maxBytes from a confined non-symlink regular file inside rootFS.
+func ReadBoundedRegularFile(rootFS *os.Root, relPath string, maxBytes int64) (string, bool) {
+	return readBoundedRegularFile(rootFS, relPath, maxBytes)
 }
 
 func readBoundedRegularFile(rootFS *os.Root, relPath string, maxBytes int64) (string, bool) {

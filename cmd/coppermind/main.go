@@ -22,6 +22,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/authz"
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/capsule"
+	"github.com/bonjoski/coppermind/pkg/coverage"
 	"github.com/bonjoski/coppermind/pkg/daemon"
 	"github.com/bonjoski/coppermind/pkg/doctor"
 	"github.com/bonjoski/coppermind/pkg/embedding"
@@ -2710,15 +2711,60 @@ func runStatus(args []string) {
 	dataDir := fs.String("data-dir", "", "Data directory")
 	projectFlag := fs.String("project", "", "Target project vault")
 	scopeFlag := fs.String("scope", "", "Optional explicit scope override")
+	scopeModeFlag := fs.String("scope-mode", "exact", "Scope matching mode for --test-health (exact|ancestors|subtree|lineage|all)")
+	repoFlag := fs.String("repo", "", "Repository root directory for --test-health")
+	testHealthFlag := fs.Bool("test-health", false, "Include longitudinal Test-Maturity Scorecard (conversion, recurrence, coverage delta, waivers, adversarial mix)")
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON status")
 	briefMode := fs.Bool("brief", false, "Emit ultra-compact single-line summary (<15ms for prompts)")
 	quiet := fs.Bool("quiet", false, "Emit compact single-line summary")
 	fs.BoolVar(quiet, "q", false, "Emit compact single-line summary (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind status [--project <vault>] [--scope <scope>] [--brief] [--json] [-q]\n\nDisplay active vault path, WAL concurrency status, resolved scope, memory counts, and pending curation queues.")
+	parseFlagsOrExit(fs, args, "Usage: coppermind status [--project <vault>] [--scope <scope>] [--test-health] [--scope-mode exact|ancestors|subtree|lineage|all] [--repo <dir>] [--brief] [--json] [-q]\n\nDisplay active vault path, WAL concurrency status, resolved scope, memory counts, pending curation queues, and optional longitudinal Test-Maturity Scorecard.")
+
+	var scMode scope.Mode
+	if *testHealthFlag {
+		parsedMode, mErr := scope.ParseMode(*scopeModeFlag)
+		if mErr != nil {
+			exitError(ExitUsage, "INVALID_SCOPE_MODE", mErr.Error(), "Use exact, ancestors, subtree, lineage, or all.", *asJSON)
+		}
+		scMode = parsedMode
+	}
 
 	vCtx, err := project.ResolveActiveVaultWithScope(*dataDir, *projectFlag, *scopeFlag, "")
 	if err != nil {
 		exitForError(err, "", *asJSON)
+	}
+
+	var (
+		allowScope     func(string) bool
+		healthRepoRoot string
+		testHealth     *coverage.TestHealthScorecard
+	)
+	if *testHealthFlag {
+		if activeEPVPSet {
+			if !activeEPVPPolicy.ScopeAllowed(vCtx.Scope) {
+				exitForError(fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", brain.ErrPolicyDenied, vCtx.Scope), "", *asJSON)
+			}
+			if scMode == scope.ModeAll && !activeEPVPPolicy.ScopeAllowed("") {
+				exitForError(fmt.Errorf("%w: scope_mode=all is denied under restricted allowed_vault_scopes", brain.ErrPolicyDenied), "", *asJSON)
+			}
+			allowScope = activeEPVPPolicy.ScopeAllowed
+		}
+		explicitRepo := strings.TrimSpace(*repoFlag)
+		if explicitRepo != "" {
+			healthRepoRoot = explicitRepo
+		} else if scMode == scope.ModeExact {
+			gitInfo := coverage.DetectGitRepo(context.Background(), "")
+			cwdManifestScope, _ := scope.ResolveFromDir("", gitInfo.RepoRoot)
+			if vCtx.Scope == cwdManifestScope && (vCtx.Scope != "" || vCtx.ScopeSource == "none") {
+				if gitInfo.IsGit && gitInfo.RepoRoot != "" {
+					healthRepoRoot = gitInfo.RepoRoot
+				} else if vCtx.Scope == "" {
+					if cwd, cErr := os.Getwd(); cErr == nil {
+						healthRepoRoot = cwd
+					}
+				}
+			}
+		}
 	}
 
 	activeProj := vCtx.VaultName
@@ -2752,6 +2798,18 @@ func runStatus(args []string) {
 			if raw, gErr := metaStore.GetVaultMetadata(context.Background(), worker.FailureStatsMetadataKey); gErr == nil {
 				workerFailures = worker.DecodeFailureSummaries(raw)
 			}
+		}
+		if *testHealthFlag {
+			th, thErr := coverage.ComputeTestHealth(context.Background(), mgr.Store(), coverage.TestHealthOptions{
+				Scope:      vCtx.Scope,
+				ScopeMode:  scMode,
+				AllowScope: allowScope,
+				RepoRoot:   healthRepoRoot,
+			})
+			if thErr != nil {
+				exitForError(thErr, "", *asJSON)
+			}
+			testHealth = th
 		}
 	} else {
 		var dbExists bool
@@ -2790,6 +2848,26 @@ func runStatus(args []string) {
 				workerFailures = worker.DecodeFailureSummaries(rawFailures)
 			}
 			_ = db.Close()
+
+			if *testHealthFlag {
+				roStore, roErr := sqlite.NewReadOnlySQLiteStoreFromURI(roDSN)
+				if roErr != nil {
+					exitForError(roErr, "", *asJSON)
+				}
+				th, thErr := coverage.ComputeTestHealth(context.Background(), roStore, coverage.TestHealthOptions{
+					Scope:      vCtx.Scope,
+					ScopeMode:  scMode,
+					AllowScope: allowScope,
+					RepoRoot:   healthRepoRoot,
+				})
+				_ = roStore.Close()
+				if thErr != nil {
+					exitForError(thErr, "", *asJSON)
+				}
+				testHealth = th
+			}
+		} else if *testHealthFlag {
+			testHealth = coverage.NewUnavailableTestHealthScorecard(vCtx.Scope, scMode)
 		}
 	}
 
@@ -2820,17 +2898,32 @@ func runStatus(args []string) {
 		if len(workerFailures) > 0 {
 			payload["worker_failures"] = workerFailures
 		}
+		if testHealth != nil {
+			payload["test_health"] = testHealth
+		}
 		printJSON(payload)
 		return
 	}
 
 	if *briefMode || *quiet {
+		healthSuffix := ""
+		if testHealth != nil {
+			conv := "unavailable"
+			if testHealth.ConversionRatePct != nil {
+				conv = fmt.Sprintf("%.1f%%", *testHealth.ConversionRatePct)
+			}
+			covDelta := "unavailable"
+			if testHealth.OverallCoverageDeltaPct != nil {
+				covDelta = fmt.Sprintf("%+.2fpp", *testHealth.OverallCoverageDeltaPct)
+			}
+			healthSuffix = fmt.Sprintf(" conv=%s cov_delta=%s", conv, covDelta)
+		}
 		if vCtx.Scope != "" {
-			fmt.Printf("%s[%s] %d wal=%t inbox=%d obs=%d proposals=%d episodic=%d vacuum=%d\n",
-				activeProj, vCtx.Scope, total, walMode, vCtx.PendingInbox, openObservations, vCtx.PendingProposals, episodicAwaitingConsolidate, vacuumableRecords)
+			fmt.Printf("%s[%s] %d wal=%t inbox=%d obs=%d proposals=%d episodic=%d vacuum=%d%s\n",
+				activeProj, vCtx.Scope, total, walMode, vCtx.PendingInbox, openObservations, vCtx.PendingProposals, episodicAwaitingConsolidate, vacuumableRecords, healthSuffix)
 		} else {
-			fmt.Printf("%s %d wal=%t inbox=%d obs=%d proposals=%d episodic=%d vacuum=%d\n",
-				activeProj, total, walMode, vCtx.PendingInbox, openObservations, vCtx.PendingProposals, episodicAwaitingConsolidate, vacuumableRecords)
+			fmt.Printf("%s %d wal=%t inbox=%d obs=%d proposals=%d episodic=%d vacuum=%d%s\n",
+				activeProj, total, walMode, vCtx.PendingInbox, openObservations, vCtx.PendingProposals, episodicAwaitingConsolidate, vacuumableRecords, healthSuffix)
 		}
 		return
 	}
@@ -2875,6 +2968,10 @@ func runStatus(args []string) {
 			totalFailed, len(workerFailures), top.Reason, top.Count, top.LastError)
 	}
 	fmt.Println("• Interface: Model Context Protocol (MCP) over STDIO")
+	if testHealth != nil {
+		fmt.Println()
+		fmt.Print(coverage.FormatTestHealthSummary(testHealth))
+	}
 }
 
 func runConfig(args []string) {

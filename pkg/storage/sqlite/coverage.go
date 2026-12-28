@@ -246,6 +246,9 @@ func (s *SQLiteStore) ListCoverageSnapshots(ctx context.Context, filter storage.
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
+		if s.readOnly && isMissingTableErr(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	defer rows.Close()
@@ -287,6 +290,9 @@ func (s *SQLiteStore) GetBaselineCoverageSnapshot(ctx context.Context, targetSco
 		return nil, nil
 	}
 	if err != nil {
+		if s.readOnly && isMissingTableErr(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	return &rec, nil
@@ -301,6 +307,9 @@ func (s *SQLiteStore) GetCoverageFileMetrics(ctx context.Context, snapshotID str
 		ORDER BY rel_path ASC
 	`, strings.TrimSpace(snapshotID))
 	if err != nil {
+		if s.readOnly && isMissingTableErr(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	defer rows.Close()

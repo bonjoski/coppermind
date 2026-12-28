@@ -324,10 +324,16 @@ func registeredToolDefs() []ToolDef {
 		},
 		{
 			Name:        "coppermind_status",
-			Description: "Inspect AI memory system health, record counts, and scratchpad state.",
+			Description: "Inspect AI memory system health, record counts, scratchpad state, and longitudinal Test-Maturity Scorecard.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
-				"properties": {}
+				"properties": {
+					"project": { "type": "string", "description": "Optional isolated project vault name (e.g. github, personal, work)." },
+					"scope": { "type": "string", "description": "Optional canonical hierarchical scope within the vault." },
+					"scope_mode": { "type": "string", "enum": ["exact", "ancestors", "subtree", "lineage", "all"], "description": "Scope matching mode for test-health scorecard (default: exact)." },
+					"repo_dir": { "type": "string", "description": "Optional repository root directory for static adversarial test mix inspection." },
+					"include_test_health": { "type": "boolean", "description": "Include longitudinal Test-Maturity Scorecard summary (default: true)." }
+				}
 			}`),
 		},
 		{
@@ -516,7 +522,7 @@ func (s *Server) handleToolsCall(ctx context.Context, msg *JSONRPCMessage) *JSON
 	case "coppermind_dispatch_task":
 		result, err = s.callDispatchTask(ctx, params.Arguments)
 	case "coppermind_status":
-		result, err = s.callStatus(ctx)
+		result, err = s.callStatus(ctx, params.Arguments)
 	case "coppermind_brief":
 		result, err = s.callBrief(ctx, params.Arguments)
 	case "coppermind_lens_prepare":
@@ -1339,12 +1345,31 @@ func (s *Server) callDispatchTask(ctx context.Context, args json.RawMessage) (*T
 	}, nil
 }
 
-func (s *Server) callStatus(ctx context.Context) (*ToolCallResult, error) {
-	totalMemories, err := s.manager.Count(ctx, "")
+func (s *Server) callStatus(ctx context.Context, args json.RawMessage) (*ToolCallResult, error) {
+	var input struct {
+		Project           string `json:"project"`
+		Scope             string `json:"scope"`
+		ScopeMode         string `json:"scope_mode"`
+		RepoDir           string `json:"repo_dir"`
+		IncludeTestHealth *bool  `json:"include_test_health"`
+	}
+	if len(bytesTrimSpace(args)) > 0 {
+		if err := json.Unmarshal(args, &input); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+
+	mgr, cleanup, err := s.getManagerForProject(input.Project)
 	if err != nil {
 		return nil, err
 	}
-	keys := s.manager.Scratchpad().Keys(ctx)
+	defer cleanup()
+
+	totalMemories, err := mgr.Count(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	keys := mgr.Scratchpad().Keys(ctx)
 
 	workerStatus := "Inactive"
 	if s.worker != nil {
@@ -1363,6 +1388,84 @@ func (s *Server) callStatus(ctx context.Context) (*ToolCallResult, error) {
 		}
 	}
 
+	includeHealth := input.IncludeTestHealth == nil || *input.IncludeTestHealth
+	var testHealth *coverage.TestHealthScorecard
+	if includeHealth && mgr.Store() != nil {
+		scMode := scope.ModeExact
+		if strings.TrimSpace(input.ScopeMode) != "" {
+			parsed, pErr := scope.ParseMode(input.ScopeMode)
+			if pErr != nil {
+				return nil, fmt.Errorf("validation failed: %w", pErr)
+			}
+			scMode = parsed
+		}
+
+		explicitRepo := strings.TrimSpace(input.RepoDir)
+		explicitScope := strings.TrimSpace(input.Scope)
+		var (
+			resolvedScope string
+			repoRoot      string
+		)
+		if explicitRepo != "" {
+			var gitInfo coverage.GitRepoInfo
+			resolvedScope, gitInfo, err = coverage.ResolveScopeAndGit(ctx, explicitScope, explicitRepo)
+			if err != nil {
+				return nil, fmt.Errorf("validation failed: %w", err)
+			}
+			if gitInfo.IsGit && gitInfo.RepoRoot != "" {
+				repoRoot = gitInfo.RepoRoot
+			} else {
+				repoRoot = explicitRepo
+			}
+		} else if explicitScope != "" {
+			resolvedScope, err = scope.Normalize(explicitScope)
+			if err != nil {
+				return nil, fmt.Errorf("validation failed: %w", err)
+			}
+			if scMode == scope.ModeExact {
+				gitInfo := coverage.DetectGitRepo(ctx, "")
+				cwdManifestScope, _ := scope.ResolveFromDir("", gitInfo.RepoRoot)
+				if cwdManifestScope != "" && resolvedScope == cwdManifestScope && gitInfo.IsGit && gitInfo.RepoRoot != "" {
+					repoRoot = gitInfo.RepoRoot
+				}
+			}
+		} else {
+			cwdScope, gitInfo, sErr := coverage.ResolveScopeAndGit(ctx, "", "")
+			if sErr != nil {
+				return nil, fmt.Errorf("validation failed: %w", sErr)
+			}
+			resolvedScope = cwdScope
+			if scMode == scope.ModeExact && gitInfo.IsGit && gitInfo.RepoRoot != "" {
+				cwdManifestScope, _ := scope.ResolveFromDir("", gitInfo.RepoRoot)
+				if resolvedScope == cwdManifestScope {
+					repoRoot = gitInfo.RepoRoot
+				}
+			}
+		}
+
+		var allowScope func(string) bool
+		if pol, ok := mgr.Policy(); ok {
+			if !pol.ScopeAllowed(resolvedScope) {
+				return nil, fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", brain.ErrPolicyDenied, resolvedScope)
+			}
+			if scMode == scope.ModeAll && !pol.ScopeAllowed("") {
+				return nil, fmt.Errorf("%w: scope_mode=all is denied under restricted allowed_vault_scopes", brain.ErrPolicyDenied)
+			}
+			allowScope = pol.ScopeAllowed
+		}
+
+		testHealth, err = coverage.ComputeTestHealth(ctx, mgr.Store(), coverage.TestHealthOptions{
+			Scope:      resolvedScope,
+			ScopeMode:  scMode,
+			AllowScope: allowScope,
+			RepoRoot:   repoRoot,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	uptimeStr := time.Since(s.startTime).Round(time.Second).String()
 	status := fmt.Sprintf(
 		"Coppermind Memory Status:\n"+
 			"• Total Stored Memories: %d\n"+
@@ -1374,11 +1477,26 @@ func (s *Server) callStatus(ctx context.Context) (*ToolCallResult, error) {
 		totalMemories,
 		len(keys),
 		workerStatus,
-		time.Since(s.startTime).Round(time.Second),
+		uptimeStr,
 	)
+	if testHealth != nil {
+		status += "\n\n" + strings.TrimRight(coverage.FormatTestHealthSummary(testHealth), "\n")
+	}
+
+	structured := map[string]any{
+		"total_memories":         totalMemories,
+		"active_scratchpad_keys": len(keys),
+		"worker_status":          workerStatus,
+		"uptime":                 uptimeStr,
+	}
+	if testHealth != nil {
+		structured["scope"] = testHealth.Scope
+		structured["test_health"] = testHealth
+	}
 
 	return &ToolCallResult{
-		Content: []TextContent{{Type: "text", Text: status}},
+		Content:           []TextContent{{Type: "text", Text: status}},
+		StructuredContent: structured,
 	}, nil
 }
 

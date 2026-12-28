@@ -246,3 +246,84 @@ func ComputeDiffLineCoverage(profile *ParsedProfile, addedByFile map[string][]in
 	p := roundPct(float64(covered) * 100.0 / float64(total))
 	return total, covered, &p
 }
+
+// ParseUnifiedDiffAddedTextByTestFile extracts added (+) line contents keyed by canonical
+// repo-relative test file path from unified git diff output.
+func ParseUnifiedDiffAddedTextByTestFile(diffText string) map[string]string {
+	out := make(map[string]string)
+	if strings.TrimSpace(diffText) == "" {
+		return out
+	}
+
+	builders := make(map[string]*strings.Builder)
+	var curFile string
+	remainingNew := 0
+
+	for _, rawLine := range strings.Split(diffText, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if remainingNew > 0 && curFile != "" {
+			if strings.HasPrefix(line, "+") {
+				b := builders[curFile]
+				if b == nil {
+					b = &strings.Builder{}
+					builders[curFile] = b
+				}
+				b.WriteString(line[1:])
+				b.WriteByte('\n')
+				remainingNew--
+				continue
+			}
+			if strings.HasPrefix(line, " ") {
+				remainingNew--
+				continue
+			}
+			if strings.HasPrefix(line, "-") || strings.HasPrefix(line, `\`) {
+				continue
+			}
+			remainingNew = 0
+		}
+
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			curFile = ""
+			remainingNew = 0
+		case strings.HasPrefix(line, "+++ "):
+			remainingNew = 0
+			target := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+			if target == "/dev/null" {
+				curFile = ""
+				continue
+			}
+			target = strings.TrimPrefix(target, "b/")
+			if err := hasTraversalOrControl(target); err != nil {
+				curFile = ""
+				continue
+			}
+			clean := path.Clean(filepath.ToSlash(target))
+			if !lenses.IsAllowlistedTestFile(clean) {
+				curFile = ""
+				continue
+			}
+			curFile = clean
+		case strings.HasPrefix(line, "--- "):
+			remainingNew = 0
+		case strings.HasPrefix(line, "@@ "):
+			remainingNew = 0
+			if curFile == "" {
+				continue
+			}
+			_, count, ok := parseUnifiedHunkNewSpan(line)
+			if !ok || count == 0 {
+				continue
+			}
+			remainingNew = count
+		}
+	}
+
+	for f, b := range builders {
+		if b.Len() > 0 {
+			out[f] = b.String()
+		}
+	}
+	return out
+}

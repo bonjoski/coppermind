@@ -317,6 +317,9 @@ func normalizeProofQueryScope(targetScope string, mode scope.Mode) (string, scop
 func (s *SQLiteStore) queryTestProofRows(ctx context.Context, query string, args ...any) ([]storage.TestProofRecord, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
+		if s.readOnly && isMissingTableErr(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	defer rows.Close()

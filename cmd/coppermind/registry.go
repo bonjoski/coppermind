@@ -35,7 +35,7 @@ var cliCommands = []CommandSpec{
 	{Name: "remember", Tier: "Core Daily", Summary: "Store an architectural fact, decision, or runbook (supports '-' stdin)", Core: true, AgentSafe: true},
 	{Name: "recall", Tier: "Core Daily", Summary: "Hybrid BM25+vector search over stored memories (--json, --why, --scope-mode)", Core: true, AgentSafe: true},
 	{Name: "brief", Tier: "Core Daily", Summary: "Compile <8ms <=800-token deterministic workspace context brief", Core: true, AgentSafe: true},
-	{Name: "status", Tier: "Core Daily", Summary: "Display active vault path, WAL state, scope, memory & 4-queue counts", Core: true, AgentSafe: true},
+	{Name: "status", Tier: "Core Daily", Summary: "Display active vault path, WAL state, scope, memory & 4-queue counts (--test-health scorecard)", Core: true, AgentSafe: true},
 	{Name: "doctor", Tier: "Core Daily", Summary: "Run 14-pillar local/cluster diagnostic suite (--fix, --strict, --json)", Core: true, AgentSafe: true},
 	{Name: "scratchpad", Tier: "Core Daily", Summary: "Manage fast in-memory working state & CAS handoffs", AgentSafe: true, SubActions: []string{"get", "set", "cas", "keys", "handoff"}},
 
