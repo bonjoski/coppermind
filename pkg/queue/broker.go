@@ -5,13 +5,74 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/bonjoski/coppermind/pkg/security"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
+
+const (
+	defaultEmbeddedMaxHandlers = 64
+	maxBrokerErrRunes          = 256
+	maxBrokerErrRawBytes       = 4096
+)
+
+// ErrQueueFull is returned when a re-entrant Publish from inside an active
+// EmbeddedBroker handler encounters a full buffer, preventing circular self-deadlock.
+var ErrQueueFull = errors.New("broker queue is full")
+
+type inHandlerContextKey struct{}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func sanitizeBrokerError(err error) error {
+	if err == nil {
+		return nil
+	}
+	raw := truncateUTF8Bytes(err.Error(), maxBrokerErrRawBytes)
+	res, sErr := security.SanitizeMemory(raw)
+	var msg string
+	if sErr != nil {
+		msg = security.RedactionLabel(sErr)
+	} else if res != nil {
+		msg = res.SanitizedText
+	}
+	growCap := len(msg)
+	if growCap > maxBrokerErrRunes*4 {
+		growCap = maxBrokerErrRunes * 4
+	}
+	var b strings.Builder
+	b.Grow(growCap)
+	count := 0
+	for _, r := range msg {
+		if count >= maxBrokerErrRunes {
+			break
+		}
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		count++
+	}
+	return errors.New(strings.TrimSpace(b.String()))
+}
 
 // TaskType represents standard background cognitive jobs.
 type TaskType string
@@ -52,8 +113,15 @@ type EmbeddedBroker struct {
 		topic string
 		task  *TaskEnvelope
 	}
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	ctx           context.Context
+	cancel        context.CancelFunc
+	stopCh        chan struct{}
+	closeOnce     sync.Once
+	errCloseOnce  sync.Once
+	wg            sync.WaitGroup
+	errCh         chan error
+	droppedErrors atomic.Int64
+	handlerSem    chan struct{}
 }
 
 // NewEmbeddedBroker creates an in-memory queue broker.
@@ -61,13 +129,19 @@ func NewEmbeddedBroker(bufferSize int) *EmbeddedBroker {
 	if bufferSize <= 0 {
 		bufferSize = 256
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ctx = context.WithValue(ctx, inHandlerContextKey{}, true)
 	b := &EmbeddedBroker{
 		subscribers: make(map[string][]TaskHandler),
 		taskCh: make(chan struct {
 			topic string
 			task  *TaskEnvelope
 		}, bufferSize),
-		stopCh: make(chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
+		stopCh:     make(chan struct{}),
+		errCh:      make(chan error, 64),
+		handlerSem: make(chan struct{}, defaultEmbeddedMaxHandlers),
 	}
 
 	b.wg.Add(1)
@@ -75,10 +149,43 @@ func NewEmbeddedBroker(bufferSize int) *EmbeddedBroker {
 	return b
 }
 
+// Errors returns a buffered channel receiving sanitized task handler errors.
+// Wrapped error identity is stripped during sanitization and truncation.
+// The channel is closed after Close() waits for all in-flight handlers to exit.
+func (b *EmbeddedBroker) Errors() <-chan error {
+	return b.errCh
+}
+
+// DroppedErrors returns the number of handler errors dropped because errCh was full.
+func (b *EmbeddedBroker) DroppedErrors() int64 {
+	return b.droppedErrors.Load()
+}
+
+func (b *EmbeddedBroker) recordError(err error) {
+	if err == nil {
+		return
+	}
+	sanitized := sanitizeBrokerError(err)
+	select {
+	case b.errCh <- sanitized:
+	default:
+		b.droppedErrors.Add(1)
+	}
+}
+
 func (b *EmbeddedBroker) dispatcher() {
 	defer b.wg.Done()
 	for {
+		// Prioritize shutdown before dequeuing additional buffered tasks.
 		select {
+		case <-b.stopCh:
+			return
+		default:
+		}
+
+		select {
+		case <-b.stopCh:
+			return
 		case item := <-b.taskCh:
 			b.mu.RLock()
 			var matchedHandlers []TaskHandler
@@ -90,12 +197,25 @@ func (b *EmbeddedBroker) dispatcher() {
 			b.mu.RUnlock()
 
 			for _, h := range matchedHandlers {
+				select {
+				case <-b.stopCh:
+					return
+				case b.handlerSem <- struct{}{}:
+				}
+				b.wg.Add(1)
 				go func(handler TaskHandler, task *TaskEnvelope) {
-					_ = handler(context.Background(), task)
+					defer b.wg.Done()
+					defer func() { <-b.handlerSem }()
+					defer func() {
+						if r := recover(); r != nil {
+							b.recordError(fmt.Errorf("task handler panicked: %v", r))
+						}
+					}()
+					if err := handler(b.ctx, task); err != nil {
+						b.recordError(err)
+					}
 				}(h, item.task)
 			}
-		case <-b.stopCh:
-			return
 		}
 	}
 }
@@ -142,7 +262,20 @@ func matchTopicParts(pattern, topic []string) bool {
 }
 
 // Publish queues a task onto the topic.
+// When called re-entrantly from an active handler context and the buffer is full,
+// Publish returns ErrQueueFull instead of blocking to avoid circular self-deadlock
+// with the bounded handler semaphore.
 func (b *EmbeddedBroker) Publish(ctx context.Context, topic string, task *TaskEnvelope) error {
+	select {
+	case <-b.stopCh:
+		return fmt.Errorf("broker is stopped")
+	default:
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	if task.ID == "" {
 		task.ID = generateTaskID()
 	}
@@ -150,16 +283,29 @@ func (b *EmbeddedBroker) Publish(ctx context.Context, topic string, task *TaskEn
 		task.CreatedAt = time.Now()
 	}
 
-	select {
-	case b.taskCh <- struct {
+	item := struct {
 		topic string
 		task  *TaskEnvelope
-	}{topic: topic, task: task}:
+	}{topic: topic, task: task}
+
+	if ctx.Value(inHandlerContextKey{}) != nil {
+		select {
+		case <-b.stopCh:
+			return fmt.Errorf("broker is stopped")
+		case b.taskCh <- item:
+			return nil
+		default:
+			return ErrQueueFull
+		}
+	}
+
+	select {
+	case <-b.stopCh:
+		return fmt.Errorf("broker is stopped")
+	case b.taskCh <- item:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-b.stopCh:
-		return fmt.Errorf("broker is stopped")
 	}
 }
 
@@ -172,10 +318,17 @@ func (b *EmbeddedBroker) Subscribe(_ context.Context, topic string, handler Task
 	return nil
 }
 
-// Close shuts down the dispatcher.
+// Close cancels the broker context, shuts down the dispatcher, waits for all
+// in-flight task handlers to exit, and closes Errors().
 func (b *EmbeddedBroker) Close() error {
-	close(b.stopCh)
+	b.closeOnce.Do(func() {
+		b.cancel()
+		close(b.stopCh)
+	})
 	b.wg.Wait()
+	b.errCloseOnce.Do(func() {
+		close(b.errCh)
+	})
 	return nil
 }
 
