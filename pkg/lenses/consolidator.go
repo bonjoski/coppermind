@@ -222,18 +222,25 @@ func (e *DefaultHostEvaluator) SubmitConsolidation(ctx context.Context, mgr *bra
 	if mgr == nil {
 		return nil, fmt.Errorf("brain manager is required")
 	}
-	claims, err := e.verifyAndRedeemConsolidationToken(evalToken, projectName, sessionID)
+	claims, err := e.verifyConsolidationToken(evalToken, projectName, sessionID)
 	if err != nil {
 		return nil, err
 	}
 
 	extracted := extractJSON(rawJSON)
 	if strings.TrimSpace(extracted) == "" {
+		e.recordInvalidJSONAttempt(claims.TokenID, claims.ExpiresAt, e.now())
 		return nil, fmt.Errorf("%w: expected JSON object {\"learnings\":[...],\"contradictions\":[...]}", ErrInvalidFindingsJSON)
 	}
 	var payload ConsolidationSubmission
 	if err := json.Unmarshal([]byte(extracted), &payload); err != nil {
+		e.recordInvalidJSONAttempt(claims.TokenID, claims.ExpiresAt, e.now())
 		return nil, fmt.Errorf("%w: %v", ErrInvalidFindingsJSON, err)
+	}
+
+	// Atomically redeem the single-use eval_token with a fresh clock read (prevents expiry-spanning double-spend).
+	if err := e.consumeTokenReplay(claims.TokenID, claims.ExpiresAt, e.now()); err != nil {
+		return nil, err
 	}
 
 	allowedCands := make(map[string]bool, len(claims.CandidateIDs))
@@ -375,7 +382,7 @@ func (e *DefaultHostEvaluator) signConsolidationToken(claims ConsolidationTokenC
 	return consolidateTokenPrefix + "." + encoded + "." + sig, nil
 }
 
-func (e *DefaultHostEvaluator) verifyAndRedeemConsolidationToken(token, projectName, sessionID string) (*ConsolidationTokenClaims, error) {
+func (e *DefaultHostEvaluator) verifyConsolidationToken(token, projectName, sessionID string) (*ConsolidationTokenClaims, error) {
 	parts := strings.Split(strings.TrimSpace(token), ".")
 	if len(parts) != 3 || parts[0] != consolidateTokenPrefix {
 		return nil, ErrEvalTokenInvalid
@@ -396,7 +403,7 @@ func (e *DefaultHostEvaluator) verifyAndRedeemConsolidationToken(token, projectN
 		return nil, ErrEvalTokenInvalid
 	}
 	now := e.now()
-	if now.After(claims.ExpiresAt) {
+	if claims.ExpiresAt.IsZero() || !now.Before(claims.ExpiresAt) {
 		return nil, ErrEvalTokenExpired
 	}
 	if projectName != "" && claims.Project != "" && projectName != claims.Project {
@@ -410,9 +417,9 @@ func (e *DefaultHostEvaluator) verifyAndRedeemConsolidationToken(token, projectN
 		return nil, ErrEvalTokenInvalid
 	}
 
-	// Single-use replay protection using existing 16-shard cache with bounded expired-entry sweep
-	if err := e.consumeTokenReplay(claims.TokenID, claims.ExpiresAt, now); err != nil {
-		return nil, err
+	// Read-only replay pre-check so malformed JSON submissions don't burn the token.
+	if e.isTokenReplayed(claims.TokenID, now) {
+		return nil, ErrEvalTokenReplayed
 	}
 	return &claims, nil
 }

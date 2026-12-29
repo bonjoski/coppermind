@@ -521,3 +521,257 @@ func TestHostEval_RecallsSiblingEndpointsAndProjectContext(t *testing.T) {
 		t.Errorf("expected submit_tool=%q, got %q", HostEvalSubmitTool, bundle.SubmitTool)
 	}
 }
+
+func TestHostEval_InvalidJSONDoesNotConsumeEvalToken(t *testing.T) {
+	ctx := context.Background()
+	mgr := newTestHostEvalBrain(t)
+	cfg := DefaultConfig()
+	secLens, ok := cfg.GetLens("security-architect")
+	if !ok {
+		t.Fatal("missing security-architect lens")
+	}
+
+	ev, err := NewDefaultHostEvaluator(mgr, "retry-proj", cfg)
+	if err != nil {
+		t.Fatalf("NewDefaultHostEvaluator failed: %v", err)
+	}
+
+	cand := &brain.MemoryNode{
+		ID:        "mem_retry_auth",
+		SessionID: "sess_retry",
+		Category:  "code",
+		Content:   `func (h *Handler) AuthCheck(w http.ResponseWriter, r *http.Request) { exec.Command("sh", "-c", r.URL.Query().Get("c")) }`,
+		CreatedAt: time.Now().UTC(),
+	}
+
+	bundle, err := ev.Prepare(ctx, secLens, cand, false)
+	if err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+
+	// 1. Invalid JSON fails without consuming the eval_token.
+	if _, err := ev.Submit(ctx, bundle.EvalToken, "not valid json at all", "sess_retry"); !errors.Is(err, ErrInvalidFindingsJSON) {
+		t.Fatalf("expected ErrInvalidFindingsJSON, got %v", err)
+	}
+
+	// 2. Retrying with the exact same eval_token and valid JSON succeeds.
+	validFindings := `{"findings":[],"checked_surfaces":["auth_check.go:AuthCheck command injection check"]}`
+	res, err := ev.Submit(ctx, bundle.EvalToken, validFindings, "sess_retry")
+	if err != nil {
+		t.Fatalf("expected retry with same eval_token to succeed, got %v", err)
+	}
+	if res == nil || res.CheckedSurfacesCount != 1 {
+		t.Fatalf("unexpected retry submission result: %+v", res)
+	}
+
+	// 3. Replaying the redeemed token with valid JSON returns ErrEvalTokenReplayed.
+	if _, err := ev.Submit(ctx, bundle.EvalToken, validFindings, "sess_retry"); !errors.Is(err, ErrEvalTokenReplayed) {
+		t.Fatalf("expected ErrEvalTokenReplayed on valid replay, got %v", err)
+	}
+
+	// 4. Replaying the redeemed token with invalid JSON still returns ErrEvalTokenReplayed (read-only pre-check).
+	if _, err := ev.Submit(ctx, bundle.EvalToken, "still not json", "sess_retry"); !errors.Is(err, ErrEvalTokenReplayed) {
+		t.Fatalf("expected ErrEvalTokenReplayed on invalid-JSON replay, got %v", err)
+	}
+
+	// 5. N=8 concurrent submissions with valid JSON on a fresh token yield 1 success and 7 ErrEvalTokenReplayed.
+	raceBundle, err := ev.Prepare(ctx, secLens, cand, false)
+	if err != nil {
+		t.Fatalf("Prepare raceBundle failed: %v", err)
+	}
+	var wg sync.WaitGroup
+	var wins, replays int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, sErr := ev.Submit(ctx, raceBundle.EvalToken, validFindings, "sess_retry")
+			switch {
+			case sErr == nil:
+				atomic.AddInt32(&wins, 1)
+			case errors.Is(sErr, ErrEvalTokenReplayed):
+				atomic.AddInt32(&replays, 1)
+			default:
+				t.Errorf("unexpected concurrent submit error: %v", sErr)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins != 1 || replays != 7 {
+		t.Fatalf("expected 1 win and 7 replays under N=8 concurrency, got wins=%d replays=%d", wins, replays)
+	}
+
+	// 6. Malformed JSON retry cap burns token on attempt MaxInvalidJSONRetries.
+	capBundle, err := ev.Prepare(ctx, secLens, cand, false)
+	if err != nil {
+		t.Fatalf("Prepare capBundle failed: %v", err)
+	}
+	for i := 1; i <= MaxInvalidJSONRetries; i++ {
+		if _, err := ev.Submit(ctx, capBundle.EvalToken, "bad-json", "sess_retry"); !errors.Is(err, ErrInvalidFindingsJSON) {
+			t.Fatalf("attempt %d: expected ErrInvalidFindingsJSON, got %v", i, err)
+		}
+	}
+	if _, err := ev.Submit(ctx, capBundle.EvalToken, validFindings, "sess_retry"); !errors.Is(err, ErrEvalTokenReplayed) {
+		t.Fatalf("expected ErrEvalTokenReplayed after hitting retry cap, got %v", err)
+	}
+}
+
+func TestConsolidation_InvalidJSONDoesNotConsumeEvalToken(t *testing.T) {
+	ctx := context.Background()
+	mgr := newTestHostEvalBrain(t)
+	cfg := DefaultConfig()
+
+	for i := 0; i < 2; i++ {
+		if _, err := mgr.Remember(ctx, brain.RememberRequest{
+			SessionID:     "sess_cons",
+			Scope:         "bonjoski/coppermind",
+			Category:      "note",
+			Content:       fmt.Sprintf("Episodic note %d about eval_token validation order.", i),
+			AuthorityTier: "TIER_3_EPISODIC",
+		}); err != nil {
+			t.Fatalf("seed episodic note %d failed: %v", i, err)
+		}
+	}
+
+	ev, err := NewDefaultHostEvaluator(mgr, "cons-proj", cfg)
+	if err != nil {
+		t.Fatalf("NewDefaultHostEvaluator failed: %v", err)
+	}
+
+	bundle, err := ev.PrepareConsolidationWithScope(ctx, mgr, "cons-proj", "bonjoski/coppermind", "sess_cons", 10)
+	if err != nil {
+		t.Fatalf("PrepareConsolidationWithScope failed: %v", err)
+	}
+	if bundle.Skipped {
+		t.Fatalf("expected consolidation bundle not to be skipped (reason=%s)", bundle.SkipReason)
+	}
+
+	// 1. Malformed JSON fails without consuming the eval_token.
+	if _, err := ev.SubmitConsolidation(ctx, mgr, "cons-proj", bundle.EvalToken, "not-json", "sess_cons"); !errors.Is(err, ErrInvalidFindingsJSON) {
+		t.Fatalf("expected ErrInvalidFindingsJSON, got %v", err)
+	}
+
+	// 2. Retry with the same eval_token and valid JSON succeeds.
+	validJSON := `{"learnings":[],"contradictions":[]}`
+	if _, err := ev.SubmitConsolidation(ctx, mgr, "cons-proj", bundle.EvalToken, validJSON, "sess_cons"); err != nil {
+		t.Fatalf("expected consolidation retry with same eval_token to succeed, got %v", err)
+	}
+
+	// 3. Replay after success returns ErrEvalTokenReplayed for both valid and invalid JSON.
+	if _, err := ev.SubmitConsolidation(ctx, mgr, "cons-proj", bundle.EvalToken, validJSON, "sess_cons"); !errors.Is(err, ErrEvalTokenReplayed) {
+		t.Fatalf("expected ErrEvalTokenReplayed on valid replay, got %v", err)
+	}
+	if _, err := ev.SubmitConsolidation(ctx, mgr, "cons-proj", bundle.EvalToken, "still-not-json", "sess_cons"); !errors.Is(err, ErrEvalTokenReplayed) {
+		t.Fatalf("expected ErrEvalTokenReplayed on invalid-JSON replay, got %v", err)
+	}
+
+	// 4. Retry cap burns consolidation token on attempt MaxInvalidJSONRetries.
+	capBundle, err := ev.PrepareConsolidationWithScope(ctx, mgr, "cons-proj", "bonjoski/coppermind", "sess_cons", 10)
+	if err != nil {
+		t.Fatalf("PrepareConsolidationWithScope capBundle failed: %v", err)
+	}
+	for i := 1; i <= MaxInvalidJSONRetries; i++ {
+		if _, err := ev.SubmitConsolidation(ctx, mgr, "cons-proj", capBundle.EvalToken, "not-json", "sess_cons"); !errors.Is(err, ErrInvalidFindingsJSON) {
+			t.Fatalf("attempt %d: expected ErrInvalidFindingsJSON, got %v", i, err)
+		}
+	}
+	if _, err := ev.SubmitConsolidation(ctx, mgr, "cons-proj", capBundle.EvalToken, validJSON, "sess_cons"); !errors.Is(err, ErrEvalTokenReplayed) {
+		t.Fatalf("expected ErrEvalTokenReplayed after consolidation retry cap, got %v", err)
+	}
+
+	// 5. N=8 concurrent submissions yield 1 win and 7 ErrEvalTokenReplayed.
+	raceBundle, err := ev.PrepareConsolidationWithScope(ctx, mgr, "cons-proj", "bonjoski/coppermind", "sess_cons", 10)
+	if err != nil {
+		t.Fatalf("PrepareConsolidationWithScope raceBundle failed: %v", err)
+	}
+	var wg sync.WaitGroup
+	var wins, replays int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, sErr := ev.SubmitConsolidation(ctx, mgr, "cons-proj", raceBundle.EvalToken, validJSON, "sess_cons")
+			switch {
+			case sErr == nil:
+				atomic.AddInt32(&wins, 1)
+			case errors.Is(sErr, ErrEvalTokenReplayed):
+				atomic.AddInt32(&replays, 1)
+			default:
+				t.Errorf("unexpected concurrent consolidation error: %v", sErr)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins != 1 || replays != 7 {
+		t.Fatalf("expected 1 win and 7 replays for consolidation, got wins=%d replays=%d", wins, replays)
+	}
+}
+
+func TestConsolidation_ConcurrentExpiryBoundaryRejectsReplay(t *testing.T) {
+	ctx := context.Background()
+	mgr := newTestHostEvalBrain(t)
+	cfg := DefaultConfig()
+
+	for i := 0; i < 2; i++ {
+		if _, err := mgr.Remember(ctx, brain.RememberRequest{
+			SessionID:     "sess_exp",
+			Scope:         "bonjoski/coppermind",
+			Category:      "note",
+			Content:       fmt.Sprintf("Expiry note %d for boundary verification.", i),
+			AuthorityTier: "TIER_3_EPISODIC",
+		}); err != nil {
+			t.Fatalf("seed episodic note %d failed: %v", i, err)
+		}
+	}
+
+	baseNow := time.Date(2026, 12, 29, 22, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	curNow := baseNow
+	ev, err := NewDefaultHostEvaluator(mgr, "exp-proj", cfg)
+	if err != nil {
+		t.Fatalf("NewDefaultHostEvaluator failed: %v", err)
+	}
+	ev.SetNowFunc(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	})
+
+	bundle, err := ev.PrepareConsolidationWithScope(ctx, mgr, "exp-proj", "bonjoski/coppermind", "sess_exp", 10)
+	if err != nil {
+		t.Fatalf("PrepareConsolidationWithScope failed: %v", err)
+	}
+	validJSON := `{"learnings":[],"contradictions":[]}`
+
+	// 1. Exact expiry boundary (now == ExpiresAt) must reject before redemption.
+	clockMu.Lock()
+	curNow = bundle.ExpiresAt
+	clockMu.Unlock()
+	if _, err := ev.SubmitConsolidation(ctx, mgr, "exp-proj", bundle.EvalToken, validJSON, "sess_exp"); !errors.Is(err, ErrEvalTokenExpired) {
+		t.Fatalf("expected ErrEvalTokenExpired at exact expiry boundary, got %v", err)
+	}
+
+	// 2. Redeem validly before expiry, then verify late consumeTokenReplay past expiry fails closed (no eviction+reinsert).
+	clockMu.Lock()
+	curNow = bundle.ExpiresAt.Add(-time.Second)
+	clockMu.Unlock()
+	if _, err := ev.SubmitConsolidation(ctx, mgr, "exp-proj", bundle.EvalToken, validJSON, "sess_exp"); err != nil {
+		t.Fatalf("expected valid submit before expiry to succeed, got %v", err)
+	}
+
+	claims, err := ev.verifyConsolidationToken(bundle.EvalToken, "exp-proj", "sess_exp")
+	if err == nil || !errors.Is(err, ErrEvalTokenReplayed) {
+		t.Fatalf("expected ErrEvalTokenReplayed before expiry, got claims=%v err=%v", claims, err)
+	}
+
+	// Simulate R2 having passed pre-check before expiry and reaching consumeTokenReplay after expiry.
+	if err := ev.consumeTokenReplay("tok_expiry_toctou", bundle.ExpiresAt, bundle.ExpiresAt.Add(-time.Second)); err != nil {
+		t.Fatalf("initial consumeTokenReplay failed: %v", err)
+	}
+	if err := ev.consumeTokenReplay("tok_expiry_toctou", bundle.ExpiresAt, bundle.ExpiresAt.Add(time.Second)); !errors.Is(err, ErrEvalTokenExpired) {
+		t.Fatalf("expected ErrEvalTokenExpired on post-expiry consumeTokenReplay, got %v", err)
+	}
+	if err := ev.consumeTokenReplay("tok_expiry_toctou", bundle.ExpiresAt, bundle.ExpiresAt); !errors.Is(err, ErrEvalTokenExpired) {
+		t.Fatalf("expected ErrEvalTokenExpired at exact-expiry consumeTokenReplay, got %v", err)
+	}
+}

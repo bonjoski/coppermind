@@ -151,9 +151,18 @@ type DigestSubmitResult struct {
 	CreatedID              string                   `json:"created_id,omitempty"`
 }
 
+// MaxInvalidDigestJSONRetries bounds repeated malformed-JSON retries before burning a digest eval_token.
+const MaxInvalidDigestJSONRetries = 3
+
+type digestRetryEntry struct {
+	count int
+	exp   time.Time
+}
+
 type digestReplayShard struct {
-	mu   sync.Mutex
-	used map[string]time.Time
+	mu      sync.Mutex
+	used    map[string]time.Time
+	retries map[string]digestRetryEntry
 }
 
 // HostDigestEvaluator prepares <4 KiB XML-fenced digest packets and validates single-use
@@ -183,6 +192,7 @@ func NewHostDigestEvaluator(projectName string) (*HostDigestEvaluator, error) {
 	}
 	for i := range ev.replayShards {
 		ev.replayShards[i].used = make(map[string]time.Time)
+		ev.replayShards[i].retries = make(map[string]digestRetryEntry)
 	}
 	return ev, nil
 }
@@ -515,13 +525,25 @@ func (e *HostDigestEvaluator) SubmitDigest(
 	projectName, evalToken, rawJSON, sessionID string,
 	persist bool,
 ) (*DigestSubmitResult, error) {
-	claims, err := e.verifyAndRedeemDigestToken(evalToken, projectName, sessionID)
+	claims, err := e.verifyDigestToken(evalToken, projectName, sessionID)
 	if err != nil {
 		return nil, err
 	}
 
 	synthesis, err := ParseAndSanitizeDigestSynthesis(rawJSON)
 	if err != nil {
+		consumeAt := e.now()
+		if errors.Is(err, ErrInvalidDigestJSON) {
+			e.recordInvalidDigestJSONAttempt(claims.TokenID, claims.ExpiresAt, consumeAt)
+		} else if errors.Is(err, security.ErrPromptInjectionRejected) || errors.Is(err, security.ErrSecretRejected) {
+			// Burn token on security-policy rejections to prevent firewall/secret-scanner oracle retries.
+			_ = e.consumeReplay(claims.TokenID, claims.ExpiresAt, consumeAt)
+		}
+		return nil, err
+	}
+
+	// Atomically redeem the single-use eval_token with a fresh clock read (prevents expiry-spanning double-spend).
+	if err := e.consumeReplay(claims.TokenID, claims.ExpiresAt, e.now()); err != nil {
 		return nil, err
 	}
 
@@ -762,14 +784,14 @@ func (e *HostDigestEvaluator) VerifyTokenClaims(token string) (*DigestTokenClaim
 	return &claims, nil
 }
 
-func (e *HostDigestEvaluator) verifyAndRedeemDigestToken(token, projectName, sessionID string) (*DigestTokenClaims, error) {
+func (e *HostDigestEvaluator) verifyDigestToken(token, projectName, sessionID string) (*DigestTokenClaims, error) {
 	claims, err := e.VerifyTokenClaims(token)
 	if err != nil {
 		return nil, err
 	}
 
 	now := e.now()
-	if now.After(claims.ExpiresAt) {
+	if claims.ExpiresAt.IsZero() || now.After(claims.ExpiresAt) {
 		return nil, ErrDigestTokenExpired
 	}
 	trimmedProj := strings.TrimSpace(projectName)
@@ -783,13 +805,59 @@ func (e *HostDigestEvaluator) verifyAndRedeemDigestToken(token, projectName, ses
 		return nil, ErrDigestTokenInvalid
 	}
 
-	if err := e.consumeReplay(claims.TokenID, claims.ExpiresAt, now); err != nil {
-		return nil, err
+	if e.isReplayUsed(claims.TokenID, now) {
+		return nil, ErrDigestTokenReplayed
 	}
 	return claims, nil
 }
 
+func (e *HostDigestEvaluator) isReplayUsed(tokenID string, now time.Time) bool {
+	idx := fnv1aDigestShard(tokenID)
+	shard := &e.replayShards[idx]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	prevExp, exists := shard.used[tokenID]
+	return exists && !now.After(prevExp)
+}
+
+func (e *HostDigestEvaluator) recordInvalidDigestJSONAttempt(tokenID string, expiresAt, now time.Time) bool {
+	if expiresAt.IsZero() || now.After(expiresAt) {
+		return true
+	}
+	shard := &e.replayShards[fnv1aDigestShard(tokenID)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if prevExp, exists := shard.used[tokenID]; exists && !now.After(prevExp) {
+		return true
+	}
+	if shard.retries == nil {
+		shard.retries = make(map[string]digestRetryEntry)
+	}
+	if len(shard.retries) > 256 {
+		for id, entry := range shard.retries {
+			if now.After(entry.exp) {
+				delete(shard.retries, id)
+			}
+		}
+	}
+	entry := shard.retries[tokenID]
+	entry.count++
+	entry.exp = expiresAt
+	if entry.count >= MaxInvalidDigestJSONRetries {
+		delete(shard.retries, tokenID)
+		shard.used[tokenID] = expiresAt
+		return true
+	}
+	shard.retries[tokenID] = entry
+	return false
+}
+
 func (e *HostDigestEvaluator) consumeReplay(tokenID string, expiresAt, now time.Time) error {
+	if expiresAt.IsZero() || now.After(expiresAt) {
+		return ErrDigestTokenExpired
+	}
 	idx := fnv1aDigestShard(tokenID)
 	shard := &e.replayShards[idx]
 	shard.mu.Lock()
@@ -805,6 +873,14 @@ func (e *HostDigestEvaluator) consumeReplay(tokenID string, expiresAt, now time.
 			}
 		}
 	}
+	if len(shard.retries) > 256 {
+		for id, entry := range shard.retries {
+			if now.After(entry.exp) {
+				delete(shard.retries, id)
+			}
+		}
+	}
+	delete(shard.retries, tokenID)
 	shard.used[tokenID] = expiresAt
 	return nil
 }

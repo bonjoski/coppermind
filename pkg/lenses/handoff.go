@@ -187,9 +187,18 @@ func ParseAndSanitizeHostFindings(lensName string, rawContent string) (*ModelRes
 	return modelResp, nil
 }
 
+// MaxInvalidJSONRetries bounds repeated malformed-JSON retries before burning an eval_token.
+const MaxInvalidJSONRetries = 3
+
 type evalReplayShard struct {
-	mu   sync.Mutex
-	used map[string]time.Time
+	mu      sync.Mutex
+	used    map[string]time.Time
+	retries map[string]evalRetryEntry
+}
+
+type evalRetryEntry struct {
+	count int
+	exp   time.Time
 }
 
 // DefaultHostEvaluator implements HostEvaluator with an ephemeral per-process 256-bit CSPRNG
@@ -288,6 +297,7 @@ func NewDefaultHostEvaluator(mgr *brain.Manager, projectName string, cfg *Lenses
 	}
 	for i := range ev.replayShards {
 		ev.replayShards[i].used = make(map[string]time.Time)
+		ev.replayShards[i].retries = make(map[string]evalRetryEntry)
 	}
 	return ev, nil
 }
@@ -587,9 +597,9 @@ func (e *DefaultHostEvaluator) SubmitWithOptions(ctx context.Context, mgr *brain
 		return nil, fmt.Errorf("%w: token bound to session %q", ErrEvalTokenSessionMismatch, claims.SessionID)
 	}
 
-	// 4. Enforce single-use replay protection via 16-shard lock-striped cache.
-	if err := e.consumeTokenReplay(claims.TokenID, claims.ExpiresAt, now); err != nil {
-		return nil, err
+	// 4. Read-only replay pre-check so malformed JSON submissions don't burn the token.
+	if e.isTokenReplayed(claims.TokenID, now) {
+		return nil, ErrEvalTokenReplayed
 	}
 
 	// 5. Parse, sanitize, quarantine secrets, and enforce PoC gate via shared pipeline.
@@ -600,6 +610,14 @@ func (e *DefaultHostEvaluator) SubmitWithOptions(ctx context.Context, mgr *brain
 		modelResp, err = ParseAndSanitizeHostFindings(claims.LensName, rawFindings)
 	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidFindingsJSON) {
+			e.recordInvalidJSONAttempt(claims.TokenID, claims.ExpiresAt, e.now())
+		}
+		return nil, err
+	}
+
+	// 6. Atomically redeem the single-use eval_token with a fresh clock read (prevents expiry-spanning double-spend).
+	if err := e.consumeTokenReplay(claims.TokenID, claims.ExpiresAt, e.now()); err != nil {
 		return nil, err
 	}
 
@@ -815,7 +833,54 @@ func (e *DefaultHostEvaluator) verifySignatureAndDecode(evalToken string) (*Eval
 	return &claims, nil
 }
 
+func (e *DefaultHostEvaluator) isTokenReplayed(tokenID string, now time.Time) bool {
+	shardIdx := fnv1aShardIndex(tokenID)
+	shard := &e.replayShards[shardIdx]
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	exp, exists := shard.used[tokenID]
+	return exists && now.Before(exp)
+}
+
+func (e *DefaultHostEvaluator) recordInvalidJSONAttempt(tokenID string, expiresAt, now time.Time) bool {
+	if !now.Before(expiresAt) {
+		return true
+	}
+	shard := &e.replayShards[fnv1aShardIndex(tokenID)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if exp, exists := shard.used[tokenID]; exists && now.Before(exp) {
+		return true
+	}
+	if shard.retries == nil {
+		shard.retries = make(map[string]evalRetryEntry)
+	}
+	if len(shard.retries) >= 64 {
+		for id, entry := range shard.retries {
+			if !now.Before(entry.exp) {
+				delete(shard.retries, id)
+			}
+		}
+	}
+	entry := shard.retries[tokenID]
+	entry.count++
+	entry.exp = expiresAt
+	if entry.count >= MaxInvalidJSONRetries {
+		delete(shard.retries, tokenID)
+		shard.used[tokenID] = expiresAt
+		return true
+	}
+	shard.retries[tokenID] = entry
+	return false
+}
+
 func (e *DefaultHostEvaluator) consumeTokenReplay(tokenID string, expiresAt, now time.Time) error {
+	if expiresAt.IsZero() || !now.Before(expiresAt) {
+		return ErrEvalTokenExpired
+	}
 	shardIdx := fnv1aShardIndex(tokenID)
 	shard := &e.replayShards[shardIdx]
 
@@ -837,6 +902,14 @@ func (e *DefaultHostEvaluator) consumeTokenReplay(tokenID string, expiresAt, now
 			}
 		}
 	}
+	if len(shard.retries) >= 64 {
+		for id, entry := range shard.retries {
+			if !now.Before(entry.exp) {
+				delete(shard.retries, id)
+			}
+		}
+	}
+	delete(shard.retries, tokenID)
 
 	shard.used[tokenID] = expiresAt
 	return nil
