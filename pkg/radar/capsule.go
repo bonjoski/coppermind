@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +18,29 @@ import (
 	"github.com/bonjoski/coppermind/pkg/capsule"
 	"github.com/bonjoski/coppermind/pkg/pqc"
 )
+
+const (
+	// MaxRadarCapsuleManifestBytes caps manifest.json inside a radar capsule (1 MiB).
+	MaxRadarCapsuleManifestBytes int64 = 1 * 1024 * 1024
+	// MaxRadarCapsuleTotalBytes caps cumulative decompressed entry bytes (50 MiB, matching capsule.MaxCartridgeDecompressedBytes).
+	MaxRadarCapsuleTotalBytes int64 = capsule.MaxCartridgeDecompressedBytes
+	// maxRadarTarStreamOverhead bounds tar framing and PAX/GNU metadata headers (64 KiB).
+	maxRadarTarStreamOverhead int64 = 64 * 1024
+)
+
+// ErrCapsuleSizeExceeded is returned when a radar capsule exceeds manifest or cumulative decompression limits.
+var ErrCapsuleSizeExceeded = errors.New("radar capsule payload exceeds maximum allowed size")
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
 
 // FindCapsules discovers radar capsules across configured and default search directories.
 func FindCapsules(cfg *RadarConfig) []string {
@@ -76,30 +100,59 @@ func FindCapsules(cfg *RadarConfig) []string {
 
 // IngestCapsule extracts radar intelligence facts from a capsule archive and stores them in brain.Manager.
 func IngestCapsule(ctx context.Context, capsulePath string, mgr *brain.Manager) (int, error) {
+	lfi, err := os.Lstat(capsulePath)
+	if err != nil {
+		return 0, fmt.Errorf("failed to stat capsule: %w", err)
+	}
+	if !lfi.Mode().IsRegular() {
+		return 0, fmt.Errorf("security violation: capsule path %s is not a regular file", capsulePath)
+	}
+
 	inFile, err := os.Open(capsulePath)
 	if err != nil {
 		return 0, fmt.Errorf("failed to open capsule: %w", err)
 	}
 	defer inFile.Close()
 
-	gr, err := gzip.NewReader(inFile)
+	fi, err := inFile.Stat()
+	if err != nil || !os.SameFile(lfi, fi) || !fi.Mode().IsRegular() {
+		return 0, fmt.Errorf("security violation: capsule file changed or is not regular (%s)", capsulePath)
+	}
+
+	gr, err := gzip.NewReader(io.LimitReader(inFile, MaxRadarCapsuleTotalBytes+1))
 	if err != nil {
 		return 0, fmt.Errorf("invalid gzip capsule: %w", err)
 	}
+	gr.Multistream(false)
 	defer gr.Close()
 
-	tr := tar.NewReader(gr)
+	const maxStreamBytes = MaxRadarCapsuleTotalBytes + maxRadarTarStreamOverhead
+	cr := &countingReader{r: gr}
+	tr := tar.NewReader(io.LimitReader(cr, maxStreamBytes+1))
 
 	var manifest *capsule.Manifest
 	var dbBytes []byte
+	var totalBytes int64
 
 	for {
 		hdr, err := tr.Next()
+		if cr.n > maxStreamBytes {
+			return 0, fmt.Errorf("%w: decompressed capsule stream exceeds %d bytes", ErrCapsuleSizeExceeded, maxStreamBytes)
+		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return 0, fmt.Errorf("error reading capsule tar: %w", err)
+		}
+
+		if hdr.Typeflag != tar.TypeReg {
+			return 0, fmt.Errorf("security violation: non-regular tar entry %q (type %d)", hdr.Name, hdr.Typeflag)
+		}
+		for k := range hdr.PAXRecords {
+			if strings.HasPrefix(k, "GNU.sparse.") {
+				return 0, fmt.Errorf("security violation: sparse tar entry %q rejected", hdr.Name)
+			}
 		}
 
 		cleanName := filepath.Clean(hdr.Name)
@@ -109,19 +162,38 @@ func IngestCapsule(ctx context.Context, capsulePath string, mgr *brain.Manager) 
 
 		switch cleanName {
 		case "manifest.json":
-			data, err := io.ReadAll(tr)
+			limit := MaxRadarCapsuleManifestBytes
+			if rem := MaxRadarCapsuleTotalBytes - totalBytes; rem < limit {
+				limit = rem
+			}
+			data, err := io.ReadAll(io.LimitReader(tr, limit+1))
+			if cr.n > maxStreamBytes {
+				return 0, fmt.Errorf("%w: decompressed capsule stream exceeds %d bytes", ErrCapsuleSizeExceeded, maxStreamBytes)
+			}
 			if err != nil {
 				return 0, err
 			}
+			if int64(len(data)) > limit {
+				return 0, fmt.Errorf("%w: manifest.json exceeds %d bytes", ErrCapsuleSizeExceeded, limit)
+			}
+			totalBytes += int64(len(data))
 			manifest = &capsule.Manifest{}
 			if err := json.Unmarshal(data, manifest); err != nil {
 				return 0, fmt.Errorf("invalid manifest JSON: %w", err)
 			}
 		case "coppermind.db":
-			data, err := io.ReadAll(tr)
+			limit := MaxRadarCapsuleTotalBytes - totalBytes
+			data, err := io.ReadAll(io.LimitReader(tr, limit+1))
+			if cr.n > maxStreamBytes {
+				return 0, fmt.Errorf("%w: decompressed capsule stream exceeds %d bytes", ErrCapsuleSizeExceeded, maxStreamBytes)
+			}
 			if err != nil {
 				return 0, err
 			}
+			if int64(len(data)) > limit {
+				return 0, fmt.Errorf("%w: coppermind.db exceeds %d bytes", ErrCapsuleSizeExceeded, MaxRadarCapsuleTotalBytes)
+			}
+			totalBytes += int64(len(data))
 			dbBytes = data
 		}
 	}
@@ -133,11 +205,12 @@ func IngestCapsule(ctx context.Context, capsulePath string, mgr *brain.Manager) 
 		return 0, fmt.Errorf("empty coppermind.db in capsule %s", capsulePath)
 	}
 
-	// Verify database checksum integrity (SHA-512 default; legacy SHA-256 non-strict transition)
-	if manifest.DBChecksum != "" {
-		if _, ok := pqc.VerifyDigestHex(dbBytes, manifest.DBChecksum, !pqc.IsCNSA2Strict()); !ok {
-			return 0, fmt.Errorf("integrity violation: checksum mismatch for capsule %s", capsulePath)
-		}
+	// Verify database checksum integrity fail-closed (SHA-512 default; legacy SHA-256 non-strict transition)
+	if manifest.DBChecksum == "" {
+		return 0, fmt.Errorf("integrity violation: missing db_checksum for capsule %s", capsulePath)
+	}
+	if _, ok := pqc.VerifyDigestHex(dbBytes, manifest.DBChecksum, !pqc.IsCNSA2Strict()); !ok {
+		return 0, fmt.Errorf("integrity violation: checksum mismatch for capsule %s", capsulePath)
 	}
 
 	// Write payload to temporary sqlite database

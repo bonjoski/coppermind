@@ -151,7 +151,10 @@ func NewHTTPServer(s *Server, opts HTTPTransportOptions) (*HTTPServer, error) {
 	hs.httpServer = &http.Server{
 		Handler:           hs.handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 	hs.httpServer.RegisterOnShutdown(func() {
 		hs.doneOnce.Do(func() { close(hs.done) })
@@ -324,6 +327,11 @@ func (h *HTTPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusMethodNotAllowed, "COPPERMIND_MCP_METHOD_NOT_ALLOWED", "GET required for SSE endpoint")
 		return
 	}
+	if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		w.Header().Set("Connection", "close")
+		writeHTTPError(w, http.StatusBadRequest, "COPPERMIND_MCP_BAD_REQUEST", "request body not permitted on SSE GET endpoint")
+		return
+	}
 	if h.activeSSE.Add(1) > maxActiveSSEStreams {
 		h.activeSSE.Add(-1)
 		writeHTTPError(w, http.StatusServiceUnavailable, "COPPERMIND_MCP_SSE_LIMIT", "maximum concurrent SSE streams reached")
@@ -337,6 +345,11 @@ func (h *HTTPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sid := hex.EncodeToString(sidBytes)
+
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		writeHTTPError(w, http.StatusInternalServerError, "COPPERMIND_MCP_SSE_ERROR", "failed configuring SSE stream deadline")
+		return
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -720,6 +733,11 @@ func (rw *noWildcardCORSWriter) Flush() {
 	if f, ok := rw.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// SetWriteDeadline delegates write-deadline control (used by SSE streams) without exposing Unwrap/Hijack.
+func (rw *noWildcardCORSWriter) SetWriteDeadline(deadline time.Time) error {
+	return http.NewResponseController(rw.ResponseWriter).SetWriteDeadline(deadline)
 }
 
 // Hijack explicitly fails closed so ResponseController.Hijack() cannot bypass CORS header sanitization.

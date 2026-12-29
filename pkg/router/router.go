@@ -14,7 +14,31 @@ import (
 	"github.com/bonjoski/coppermind/pkg/brain"
 )
 
+const (
+	maxRouterResponseBytes int64 = 4 * 1024 * 1024
+	maxRouterErrorExcerpt        = 256
+)
+
 var keyScrubber = regexp.MustCompile(`\bsk-[a-zA-Z0-9_\-]{20,}\b`)
+
+func sanitizeRouterErrorExcerpt(s string) string {
+	scrubbed := keyScrubber.ReplaceAllString(s, "[REDACTED_KEY]")
+	var b strings.Builder
+	limit := len(scrubbed)
+	if limit > maxRouterErrorExcerpt {
+		limit = maxRouterErrorExcerpt
+	}
+	b.Grow(limit)
+	for i := 0; i < limit; i++ {
+		c := scrubbed[i]
+		if c < 0x20 || c == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
 
 // Message represents a chat completion message.
 type Message struct {
@@ -137,15 +161,17 @@ func (r *LiteLLMRouter) Complete(ctx context.Context, req *CompletionRequest) (*
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxRouterResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
+	if int64(len(respBytes)) > maxRouterResponseBytes {
+		return nil, fmt.Errorf("upstream model provider response exceeded %d byte limit", maxRouterResponseBytes)
+	}
 
 	if resp.StatusCode != http.StatusOK {
-		// Scrub any credentials echoed back in upstream error body
-		scrubbed := keyScrubber.ReplaceAllString(string(respBytes), "[REDACTED_KEY]")
-		return nil, fmt.Errorf("upstream model provider error (status %d): %s", resp.StatusCode, scrubbed)
+		// Scrub any credentials echoed back in upstream error body and bound excerpt length
+		return nil, fmt.Errorf("upstream model provider error (status %d): %s", resp.StatusCode, sanitizeRouterErrorExcerpt(string(respBytes)))
 	}
 
 	var chatResp struct {

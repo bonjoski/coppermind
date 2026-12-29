@@ -12,7 +12,31 @@ import (
 	"time"
 )
 
+const (
+	maxOpenAIResponseBytes int64 = 4 * 1024 * 1024
+	maxOpenAIErrorExcerpt        = 256
+)
+
 var openAIKeyScrubber = regexp.MustCompile(`sk-[a-zA-Z0-9_\-]{20,}`)
+
+func sanitizeOpenAIErrorExcerpt(s string) string {
+	scrubbed := openAIKeyScrubber.ReplaceAllString(s, "[REDACTED_KEY]")
+	var b strings.Builder
+	limit := len(scrubbed)
+	if limit > maxOpenAIErrorExcerpt {
+		limit = maxOpenAIErrorExcerpt
+	}
+	b.Grow(limit)
+	for i := 0; i < limit; i++ {
+		c := scrubbed[i]
+		if c < 0x20 || c == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
 
 // OpenAIEmbedder connects to OpenAI or LiteLLM /v1/embeddings endpoints.
 type OpenAIEmbedder struct {
@@ -94,17 +118,20 @@ func (e *OpenAIEmbedder) Embed(ctx context.Context, text string) ([]float32, err
 	}
 	defer resp.Body.Close()
 
-	bodyBytes, err := io.ReadAll(resp.Body)
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxOpenAIResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+	if int64(len(bodyBytes)) > maxOpenAIResponseBytes {
+		return nil, fmt.Errorf("embedding API response exceeded %d byte limit", maxOpenAIResponseBytes)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("embedding API error (status %d): %s", resp.StatusCode, sanitizeOpenAIErrorExcerpt(string(bodyBytes)))
 	}
 
 	// Adversarial defense: scrub any API keys that might be echoed in error messages
 	scrubbedBody := openAIKeyScrubber.ReplaceAllString(string(bodyBytes), "[REDACTED_KEY]")
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("embedding API error (status %d): %s", resp.StatusCode, scrubbedBody)
-	}
 
 	var res openAIEmbedResponse
 	if err := json.Unmarshal([]byte(scrubbedBody), &res); err != nil {
@@ -112,7 +139,7 @@ func (e *OpenAIEmbedder) Embed(ctx context.Context, text string) ([]float32, err
 	}
 
 	if res.Error != nil && res.Error.Message != "" {
-		return nil, fmt.Errorf("embedding API returned error: %s", res.Error.Message)
+		return nil, fmt.Errorf("embedding API returned error: %s", sanitizeOpenAIErrorExcerpt(res.Error.Message))
 	}
 
 	if len(res.Data) == 0 || len(res.Data[0].Embedding) == 0 {
