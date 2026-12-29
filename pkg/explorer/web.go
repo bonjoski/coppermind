@@ -21,6 +21,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/storage"
+	kitsafehttp "github.com/bonjoski/kit/safehttp"
 )
 
 var (
@@ -106,14 +107,18 @@ func NewWebServer(mgr *brain.Manager, opts WebOptions) (*WebServer, error) {
 	mux.HandleFunc("/api/v1/observations/", ws.handleObservationAction)
 	mux.HandleFunc("/api/v1/proposals/", ws.handleProposalAction)
 
-	ws.httpServer = &http.Server{
+	srv, err := kitsafehttp.NewHTTPServer(kitsafehttp.ServerConfig{
 		Handler:           ws.securityMiddleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
+	})
+	if err != nil {
+		return nil, err
 	}
+	ws.httpServer = srv
 	return ws, nil
 }
 

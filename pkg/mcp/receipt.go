@@ -22,6 +22,8 @@ import (
 	"github.com/bonjoski/coppermind/pkg/gitscope"
 	"github.com/bonjoski/coppermind/pkg/lenses"
 	"github.com/bonjoski/coppermind/pkg/pqc"
+	kitdsse "github.com/bonjoski/kit/dsse"
+	kitfsconfine "github.com/bonjoski/kit/fsconfine"
 )
 
 // BLPR-v1 DSSE / in-toto Statement v1 constants (RFC-2026-11-22-49).
@@ -113,11 +115,7 @@ type DSSEEnvelope struct {
 // PAE computes the DSSE Pre-Authentication Encoding per spec:
 // "DSSEv1 " + len(type) + " " + type + " " + len(body) + " " + body
 func PAE(payloadType string, payload []byte) []byte {
-	prefix := fmt.Sprintf("DSSEv1 %d %s %d ", len(payloadType), payloadType, len(payload))
-	out := make([]byte, 0, len(prefix)+len(payload))
-	out = append(out, prefix...)
-	out = append(out, payload...)
-	return out
+	return kitdsse.ComputePAE(payloadType, payload)
 }
 
 // VerifyEnvelope verifies a DSSEEnvelope against the supplied pinned verifying key
@@ -508,53 +506,19 @@ func rejectIfSymlink(path string) error {
 	return nil
 }
 
-// writeAtomicReceipt opens cleanDir with os.OpenRoot, writes to a unique O_CREAT|O_EXCL|O_NOFOLLOW
-// 0600 temp file, fsyncs, closes, and atomically renames into finalName inside the root.
+// writeAtomicReceipt verifies cleanDir is a non-symlink directory and atomically
+// writes finalName (0600) via kit/fsconfine.WriteAtomic (os.OpenRoot + O_CREATE|O_EXCL),
+// wrapping confinement errors into ErrReceiptDirSymlink / ErrReceiptPolicyDeny.
 func writeAtomicReceipt(cleanDir, finalName string, data []byte) error {
-	root, err := os.OpenRoot(cleanDir)
-	if err != nil {
-		return fmt.Errorf("%w: open root receipt directory: %v", ErrReceiptPolicyDeny, err)
-	}
-	defer root.Close()
-
-	// Double-check the opened directory itself was not swapped to a symlink.
 	if fi, err := os.Lstat(cleanDir); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return ErrReceiptDirSymlink
 	}
-
-	tmpName := fmt.Sprintf(".tmp-%s", generatePrefixedID(""))
-	f, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return fmt.Errorf("create temp receipt file: %w", err)
-	}
-
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = root.Remove(tmpName)
+	if err := kitfsconfine.WriteAtomic(cleanDir, finalName, data, 0o600); err != nil {
+		if errors.Is(err, kitfsconfine.ErrSymlink) {
+			return fmt.Errorf("%w: %w", ErrReceiptDirSymlink, err)
 		}
-	}()
-
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("chmod temp receipt file: %w", err)
+		return fmt.Errorf("%w: %w", ErrReceiptPolicyDeny, err)
 	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write receipt payload: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("fsync receipt file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close receipt file: %w", err)
-	}
-
-	if err := root.Rename(tmpName, finalName); err != nil {
-		return fmt.Errorf("atomic rename receipt file: %w", err)
-	}
-	cleanupTmp = false
 	return nil
 }
 

@@ -549,3 +549,22 @@ func TestSynthesizeDigestWithOllama_LoopbackMockRedirectOfflineAndRace(t *testin
 		}
 	}
 }
+
+func TestNewPinnedLoopbackHTTPClient_StrictExactLoopbackControl(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, target := range []string{"127.0.0.2:11434", "[::ffff:127.0.0.1]:11434"} {
+		client := NewPinnedLoopbackHTTPClient(&PinnedLoopbackEndpoint{PinnedAddr: target}, time.Second)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:11434/api/chat", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext: %v", err)
+		}
+		resp, err := client.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, ErrNonLoopbackURL) {
+			t.Fatalf("expected ErrNonLoopbackURL for %s, got %v", target, err)
+		}
+	}
+}

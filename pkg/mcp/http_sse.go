@@ -21,6 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	kitsafehttp "github.com/bonjoski/kit/safehttp"
 )
 
 var (
@@ -148,14 +150,18 @@ func NewHTTPServer(s *Server, opts HTTPTransportOptions) (*HTTPServer, error) {
 	mux.HandleFunc("/mcp", hs.handleJSONRPC)
 
 	hs.handler = hs.securityMiddleware(mux)
-	hs.httpServer = &http.Server{
+	srv, err := kitsafehttp.NewHTTPServer(kitsafehttp.ServerConfig{
 		Handler:           hs.handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    64 << 10,
+	})
+	if err != nil {
+		return nil, err
 	}
+	hs.httpServer = srv
 	hs.httpServer.RegisterOnShutdown(func() {
 		hs.doneOnce.Do(func() { close(hs.done) })
 	})

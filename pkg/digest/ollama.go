@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/embedding"
+	kitsafehttp "github.com/bonjoski/kit/safehttp"
 )
 
 const (
@@ -154,33 +155,40 @@ func NewPinnedLoopbackHTTPClient(pinned *PinnedLoopbackEndpoint, timeout time.Du
 	if timeout <= 0 {
 		timeout = DefaultOllamaTimeout
 	}
+	checkExactLoopback := func(address string) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return fmt.Errorf("%w: invalid dial target %q", ErrNonLoopbackURL, address)
+		}
+		addr, err := netip.ParseAddr(host)
+		if err != nil {
+			return fmt.Errorf("%w: non-IP dial target %q", ErrNonLoopbackURL, address)
+		}
+		// Reject 127.0.0.2-127.255.255.254 and ::ffff:127.0.0.1; permit strictly 127.0.0.1 or ::1.
+		if addr.Is4In6() || (addr != netip.AddrFrom4([4]byte{127, 0, 0, 1}) && addr != netip.IPv6Loopback()) {
+			return fmt.Errorf("%w: socket dial refused for %s", ErrNonLoopbackURL, host)
+		}
+		return nil
+	}
 	dialer := &net.Dialer{
 		Timeout: 5 * time.Second,
 		Control: func(network, address string, c syscall.RawConn) error {
-			h, _, err := net.SplitHostPort(address)
-			if err != nil {
-				return fmt.Errorf("%w: invalid dial target %q", ErrNonLoopbackURL, address)
+			if err := kitsafehttp.LoopbackControl(network, address, c); err != nil {
+				return fmt.Errorf("%w: %w", ErrNonLoopbackURL, err)
 			}
-			ip := net.ParseIP(h)
-			if ip == nil {
-				return fmt.Errorf("%w: non-IP dial target %q", ErrNonLoopbackURL, address)
-			}
-			if ip4 := ip.To4(); ip4 != nil {
-				if !ip4.Equal(net.IPv4(127, 0, 0, 1)) {
-					return fmt.Errorf("%w: socket dial refused for %s", ErrNonLoopbackURL, h)
-				}
-				return nil
-			}
-			if !ip.Equal(net.IPv6loopback) {
-				return fmt.Errorf("%w: socket dial refused for %s", ErrNonLoopbackURL, h)
-			}
-			return nil
+			return checkExactLoopback(address)
 		},
 	}
 
 	transport := &http.Transport{
 		Proxy: nil, // Never route loopback traffic through HTTP_PROXY / HTTPS_PROXY.
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			if pinned == nil {
+				return nil, fmt.Errorf("%w: nil pinned endpoint", ErrNonLoopbackURL)
+			}
+			if err := checkExactLoopback(pinned.PinnedAddr); err != nil {
+				return nil, err
+			}
 			return dialer.DialContext(ctx, "tcp", pinned.PinnedAddr)
 		},
 		DisableKeepAlives: true,
@@ -342,13 +350,13 @@ func callLoopbackChatAPI(
 			return "", fmt.Errorf("loopback Ollama request failed: %w", err)
 		}
 
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxOllamaResponseBytes+1))
+		body, readErr := kitsafehttp.ReadBounded(resp.Body, MaxOllamaResponseBytes)
 		_ = resp.Body.Close()
 		if readErr != nil {
+			if errors.Is(readErr, kitsafehttp.ErrBodyTooLarge) {
+				return "", fmt.Errorf("ollama response exceeded %d byte cap", MaxOllamaResponseBytes)
+			}
 			return "", fmt.Errorf("failed reading Ollama response: %w", readErr)
-		}
-		if len(body) > MaxOllamaResponseBytes {
-			return "", fmt.Errorf("ollama response exceeded %d byte cap", MaxOllamaResponseBytes)
 		}
 
 		if resp.StatusCode == http.StatusNotFound && idx < len(paths)-1 {

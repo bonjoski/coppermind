@@ -3,13 +3,13 @@ package security
 import (
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
 
+	kitredact "github.com/bonjoski/kit/redact"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -605,12 +605,16 @@ func isHighEntropyAlphaOrURLToken(s string) bool {
 // hasHighEntropyWindowOnly checks strictly winLen-sized sliding windows (skipping the whole-string
 // entropy check that naturally inflates on long readable identifiers like "(*Type).LongMethodName").
 func hasHighEntropyWindowOnly(s string, winLen int, threshold float64) bool {
-	runes := []rune(s)
-	if len(runes) < winLen {
-		return shannonEntropyRunes(runes) >= threshold
+	if winLen <= 0 {
+		return false
 	}
-	for start := 0; start+winLen <= len(runes); start++ {
-		if shannonEntropyRunes(runes[start:start+winLen]) >= threshold {
+	starts := runeByteOffsets(s)
+	n := len(starts) - 1
+	if n < winLen {
+		return kitredact.ShannonEntropy(s) >= threshold
+	}
+	for i := 0; i+winLen <= n; i++ {
+		if kitredact.ShannonEntropy(s[starts[i]:starts[i+winLen]]) >= threshold {
 			return true
 		}
 	}
@@ -880,44 +884,35 @@ func stripZeroWidthRunes(s string) string {
 
 // hasHighEntropySegment slides a window across candidate runes to defeat low-entropy padding.
 func hasHighEntropySegment(s string, winLen int, threshold float64) bool {
-	runes := []rune(s)
-	if len(runes) < winLen {
-		return ShannonEntropy(s) >= threshold
+	if winLen <= 0 {
+		return false
 	}
-
-	// Overall check
-	if ShannonEntropy(s) >= threshold {
+	starts := runeByteOffsets(s)
+	n := len(starts) - 1
+	if n < winLen {
+		return kitredact.ShannonEntropy(s) >= threshold
+	}
+	if kitredact.ShannonEntropy(s) >= threshold {
 		return true
 	}
-
-	// Sliding window scan
-	for start := 0; start+winLen <= len(runes); start++ {
-		window := runes[start : start+winLen]
-		if shannonEntropyRunes(window) >= threshold {
+	for i := 0; i+winLen <= n; i++ {
+		if kitredact.ShannonEntropy(s[starts[i]:starts[i+winLen]]) >= threshold {
 			return true
 		}
 	}
 	return false
 }
 
-func shannonEntropyRunes(runes []rune) float64 {
-	if len(runes) == 0 {
-		return 0.0
+func runeByteOffsets(s string) []int {
+	starts := make([]int, 0, len(s)+1)
+	for i := range s {
+		starts = append(starts, i)
 	}
-	freq := make(map[rune]float64)
-	for _, r := range runes {
-		freq[r]++
-	}
-	total := float64(len(runes))
-	var entropy float64
-	for _, count := range freq {
-		p := count / total
-		entropy -= p * math.Log2(p)
-	}
-	return entropy
+	starts = append(starts, len(s))
+	return starts
 }
 
-// ShannonEntropy calculates the bits of entropy per character.
+// ShannonEntropy calculates the bits of entropy per character via github.com/bonjoski/kit/redact.
 func ShannonEntropy(s string) float64 {
-	return shannonEntropyRunes([]rune(s))
+	return kitredact.ShannonEntropy(s)
 }

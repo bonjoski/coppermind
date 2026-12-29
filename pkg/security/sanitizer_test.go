@@ -938,3 +938,19 @@ func TestSanitizeMemory_Unit01Round3AuditRegressions(t *testing.T) {
 		t.Errorf("expected zero-width-only input stripped to empty, got err=%v text=%q", err, zwOnly.SanitizedText)
 	}
 }
+
+func TestShannonEntropy_ParityAndNoRegression(t *testing.T) {
+	if got := ShannonEntropy(""); got != 0 {
+		t.Fatalf("empty ShannonEntropy=%f, want 0", got)
+	}
+	if got := ShannonEntropy("aaaaaaaaaaaa"); got != 0 {
+		t.Fatalf("uniform ShannonEntropy=%f, want 0", got)
+	}
+	padded := strings.Repeat("A", 32) + "X9kL2pQmR5tY8wZa3vB7cD1eF4gH6jN0" + strings.Repeat("B", 32)
+	if !hasHighEntropySegment(padded, 24, 4.2) {
+		t.Fatalf("expected hasHighEntropySegment to detect padded high-entropy token")
+	}
+	if !hasHighEntropyWindowOnly(padded, 16, 3.95) {
+		t.Fatalf("expected hasHighEntropyWindowOnly to detect mixed-entropy window")
+	}
+}

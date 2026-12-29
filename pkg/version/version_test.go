@@ -1,9 +1,10 @@
 package version
 
 import (
-	"os"
 	"strings"
 	"testing"
+
+	kitbuildinfo "github.com/bonjoski/kit/buildinfo"
 )
 
 func TestVersion_Format(t *testing.T) {
@@ -17,11 +18,10 @@ func TestVersion_Format(t *testing.T) {
 	if !strings.Contains(str, Version) {
 		t.Errorf("expected version string to contain %q, got %q", Version, str)
 	}
-	raw, err := os.ReadFile("../../VERSION")
-	if err != nil {
-		t.Fatalf("failed reading ../../VERSION: %v", err)
+	if err := kitbuildinfo.CheckVersionFile("../../VERSION", Version); err != nil {
+		t.Errorf("VERSION file check failed: %v", err)
 	}
-	if got := strings.TrimSpace(string(raw)); got != Version {
-		t.Errorf("VERSION file drift: VERSION=%q != pkg/version.Version=%q", got, Version)
+	if Commit != "dev" && len(Commit) > 12 {
+		t.Errorf("expected Commit truncated to <=12 chars, got %q (len=%d)", Commit, len(Commit))
 	}
 }

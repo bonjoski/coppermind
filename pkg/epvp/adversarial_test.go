@@ -253,6 +253,17 @@ func TestValidate_PayloadTooLargeDoS(t *testing.T) {
 	}
 }
 
+func TestValidate_MaxRequestBytesConsistentWithKit(t *testing.T) {
+	if MaxRequestBytes != MaxEnvPolicyBytes {
+		t.Fatalf("expected MaxRequestBytes (%d) == MaxEnvPolicyBytes (%d)", MaxRequestBytes, MaxEnvPolicyBytes)
+	}
+	justOver := `{"protocol_version":"1.0","tool":"coppermind","policy":{"require_memguard_prewrite":true,"block_raw_secrets":true,"allowed_vault_scopes":["` + strings.Repeat("a", MaxRequestBytes) + `"]}}`
+	resp := ValidateReader(strings.NewReader(justOver))
+	if resp.Valid || len(resp.Errors) == 0 || resp.Errors[0].Code != "PAYLOAD_TOO_LARGE" {
+		t.Fatalf("expected PAYLOAD_TOO_LARGE from ValidateReader, got %+v", resp)
+	}
+}
+
 func TestValidate_ConcurrentStressN16(t *testing.T) {
 	payload := `{"protocol_version":"1.0","tool":"coppermind","policy":{"require_memguard_prewrite":true,"block_raw_secrets":true,"max_recall_limit":15}}`
 	var wg sync.WaitGroup

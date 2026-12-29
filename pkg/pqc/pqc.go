@@ -2,7 +2,6 @@ package pqc
 
 import (
 	"crypto/ed25519"
-	"crypto/fips140"
 	"crypto/hmac"
 	"crypto/mldsa"
 	"crypto/rand"
@@ -19,20 +18,22 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	kitpqc "github.com/bonjoski/kit/pqc"
 )
 
 const (
 	// AlgMLDSA87 identifies NIST FIPS 204 ML-DSA-87 (CNSA 2.0 Level 5).
-	AlgMLDSA87 = "ML-DSA-87"
+	AlgMLDSA87 = kitpqc.AlgMLDSA87
 	// AlgEd25519 identifies legacy classical Ed25519 (read-only transition verification only).
-	AlgEd25519 = "Ed25519"
+	AlgEd25519 = kitpqc.AlgEd25519
 
 	// MLDSA87SeedSize is the exact 32-byte FIPS 204 seed length for ML-DSA-87.
-	MLDSA87SeedSize = mldsa.PrivateKeySize
+	MLDSA87SeedSize = kitpqc.MLDSA87SeedSize
 	// MLDSA87PublicKeySize is the exact 2,592-byte encoded public key length for ML-DSA-87.
-	MLDSA87PublicKeySize = 2592
+	MLDSA87PublicKeySize = kitpqc.MLDSA87PublicKeySize
 	// MLDSA87SignatureSize is the exact 4,627-byte signature length for ML-DSA-87.
-	MLDSA87SignatureSize = 4627
+	MLDSA87SignatureSize = kitpqc.MLDSA87SignatureSize
 
 	// CNSA2StrictEnv enables exclusive CNSA 2.0 verification (rejects legacy Ed25519 / SHA-256).
 	CNSA2StrictEnv = "COPPERMIND_CNSA2_STRICT"
@@ -53,6 +54,20 @@ var (
 	ErrFIPSModuleIncompatible = errors.New("pqc: Go FIPS 140-3 module v1.0.0 does not support crypto/mldsa (requires >= v1.26.0)")
 )
 
+func wrapKitPQCError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, kitpqc.ErrFIPSModuleIncompatible):
+		return fmt.Errorf("%w: %w", ErrFIPSModuleIncompatible, err)
+	case errors.Is(err, kitpqc.ErrInvalidMLDSA87Key):
+		return fmt.Errorf("%w: %w", ErrInvalidMLDSA87Key, err)
+	default:
+		return err
+	}
+}
+
 // IsCNSA2Strict reports whether CNSA 2.0 strict mode is enabled via COPPERMIND_CNSA2_STRICT.
 func IsCNSA2Strict() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(CNSA2StrictEnv)))
@@ -62,106 +77,47 @@ func IsCNSA2Strict() bool {
 // CheckFIPS140Compat verifies that if Go FIPS 140-3 mode is active, the underlying
 // cryptographic module supports crypto/mldsa (>= v1.26.0, not v1.0.0).
 func CheckFIPS140Compat() error {
-	if !fips140.Enabled() && !fips140.Enforced() {
-		return nil
-	}
-	ver := strings.TrimSpace(fips140.Version())
-	if ver == "v1.0.0" {
-		return fmt.Errorf("%w: active module=%s", ErrFIPSModuleIncompatible, ver)
-	}
-	return nil
+	return wrapKitPQCError(kitpqc.CheckFIPS140Compat())
 }
 
 // GenerateMLDSA87 generates a fresh FIPS 204 ML-DSA-87 keypair using Go 1.27 stdlib.
 func GenerateMLDSA87() (*mldsa.PrivateKey, error) {
-	if err := CheckFIPS140Compat(); err != nil {
-		return nil, err
-	}
-	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
-	if err != nil {
-		return nil, fmt.Errorf("generate ML-DSA-87 key: %w", err)
-	}
-	return priv, nil
+	priv, err := kitpqc.GenerateMLDSA87()
+	return priv, wrapKitPQCError(err)
 }
 
 // NewMLDSA87PrivateKeyFromSeed reconstructs an ML-DSA-87 private key from a 32-byte seed,
 // zeroing the temporary seed copy immediately after key instantiation.
 func NewMLDSA87PrivateKeyFromSeed(seed []byte) (*mldsa.PrivateKey, error) {
-	if err := CheckFIPS140Compat(); err != nil {
-		return nil, err
-	}
-	if len(seed) != MLDSA87SeedSize {
-		return nil, fmt.Errorf("%w: expected %d-byte seed, got %d", ErrInvalidMLDSA87Key, MLDSA87SeedSize, len(seed))
-	}
-	var buf [MLDSA87SeedSize]byte
-	copy(buf[:], seed)
-	defer clear(buf[:])
-
-	priv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), buf[:])
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidMLDSA87Key, err)
-	}
-	return priv, nil
+	priv, err := kitpqc.NewMLDSA87PrivateKeyFromSeed(seed)
+	return priv, wrapKitPQCError(err)
 }
 
 // ParseMLDSA87PublicKey validates exact ML-DSA-87 public key byte length (2,592 bytes)
 // and returns the typed *mldsa.PublicKey.
 func ParseMLDSA87PublicKey(raw []byte) (*mldsa.PublicKey, error) {
-	if len(raw) != MLDSA87PublicKeySize {
-		return nil, fmt.Errorf("%w: expected %d-byte public key, got %d", ErrInvalidMLDSA87Key, MLDSA87PublicKeySize, len(raw))
-	}
-	pub, err := mldsa.NewPublicKey(mldsa.MLDSA87(), raw)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidMLDSA87Key, err)
-	}
-	return pub, nil
+	pub, err := kitpqc.ParseMLDSA87PublicKeyBytes(raw)
+	return pub, wrapKitPQCError(err)
 }
 
 // SignMLDSA87 signs msg using a validated ML-DSA-87 private key.
 func SignMLDSA87(priv *mldsa.PrivateKey, msg []byte) ([]byte, error) {
-	if priv == nil {
-		return nil, fmt.Errorf("%w: private key is nil", ErrInvalidMLDSA87Key)
-	}
-	if priv.PublicKey().Parameters() != mldsa.MLDSA87() {
-		return nil, fmt.Errorf("%w: key parameter set is not ML-DSA-87", ErrInvalidMLDSA87Key)
-	}
-	sig, err := priv.Sign(nil, msg, nil)
-	if err != nil {
-		return nil, fmt.Errorf("ML-DSA-87 sign: %w", err)
-	}
-	if len(sig) != MLDSA87SignatureSize {
-		return nil, fmt.Errorf("ML-DSA-87 sign produced unexpected length %d", len(sig))
-	}
-	return sig, nil
+	sig, err := kitpqc.SignMLDSA87(priv, msg)
+	return sig, wrapKitPQCError(err)
 }
 
 // VerifyMLDSA87 verifies a 4,627-byte ML-DSA-87 signature against a 2,592-byte public key.
 func VerifyMLDSA87(pubBytes, msg, sig []byte) bool {
-	if len(pubBytes) != MLDSA87PublicKeySize || len(sig) != MLDSA87SignatureSize {
-		return false
-	}
-	pub, err := mldsa.NewPublicKey(mldsa.MLDSA87(), pubBytes)
+	pub, err := kitpqc.ParseMLDSA87PublicKeyBytes(pubBytes)
 	if err != nil {
 		return false
 	}
-	if pub.Parameters() != mldsa.MLDSA87() {
-		return false
-	}
-	return mldsa.Verify(pub, msg, sig, nil) == nil
+	return kitpqc.VerifyMLDSA87(pub, msg, sig) == nil
 }
 
 // VerifyMLDSA87Key verifies a 4,627-byte ML-DSA-87 signature against a typed *mldsa.PublicKey.
 func VerifyMLDSA87Key(pub *mldsa.PublicKey, msg, sig []byte) bool {
-	if pub == nil {
-		return false
-	}
-	if pub.Parameters() != mldsa.MLDSA87() {
-		return false
-	}
-	if len(sig) != MLDSA87SignatureSize {
-		return false
-	}
-	return mldsa.Verify(pub, msg, sig, nil) == nil
+	return kitpqc.VerifyMLDSA87(pub, msg, sig) == nil
 }
 
 // VerifySignatureDual verifies a signature strictly bound to the public key's type/length.
@@ -205,38 +161,17 @@ func (k VerifyingKey) IsZero() bool {
 
 // Algorithm returns AlgMLDSA87, AlgEd25519, or "" if empty.
 func (k VerifyingKey) Algorithm() string {
-	if k.MLDSA87 != nil {
-		return AlgMLDSA87
-	}
-	if len(k.Ed25519) == ed25519.PublicKeySize {
-		return AlgEd25519
-	}
-	return ""
+	return kitpqc.VerifyingKey{MLDSA87: k.MLDSA87, Ed25519: k.Ed25519}.Algorithm()
 }
 
 // RawBytes returns the canonical public key byte encoding.
 func (k VerifyingKey) RawBytes() []byte {
-	if k.MLDSA87 != nil {
-		return k.MLDSA87.Bytes()
-	}
-	if len(k.Ed25519) == ed25519.PublicKeySize {
-		out := make([]byte, ed25519.PublicKeySize)
-		copy(out, k.Ed25519)
-		return out
-	}
-	return nil
+	return kitpqc.VerifyingKey{MLDSA87: k.MLDSA87, Ed25519: k.Ed25519}.RawBytes()
 }
 
 // Verify verifies msg and sig against this pinned key, rejecting legacy Ed25519 under strict mode.
 func (k VerifyingKey) Verify(msg, sig []byte, strict bool) bool {
-	if k.MLDSA87 != nil {
-		return VerifyMLDSA87Key(k.MLDSA87, msg, sig)
-	}
-	if len(k.Ed25519) == ed25519.PublicKeySize {
-		_, ok := VerifySignatureDual(k.Ed25519, msg, sig, strict)
-		return ok
-	}
-	return false
+	return kitpqc.VerifyingKey{MLDSA87: k.MLDSA87, Ed25519: k.Ed25519}.Verify(msg, sig, strict || IsCNSA2Strict()) == nil
 }
 
 // SHA512Hex returns the lowercase 128-char hex SHA-512 digest of data.
@@ -294,19 +229,14 @@ func VerifyDigestHex(data []byte, expectedHex string, allowLegacySHA256 bool) (s
 // CNSA2TLSConfig returns a TLS 1.3 configuration enforcing ML-KEM-1024 key exchange
 // (SecP384r1MLKEM1024 + MLKEM1024 by default, or pure MLKEM1024 when strictExclusive is true).
 func CNSA2TLSConfig(certs []tls.Certificate, clientCAs *x509.CertPool, strictExclusive bool) *tls.Config {
-	var cfg *tls.Config
+	curves := kitpqc.StrictCNSA2CurvePreferences()
 	if strictExclusive {
-		cfg = &tls.Config{
-			MinVersion:       tls.VersionTLS13,
-			CurvePreferences: []tls.CurveID{tls.MLKEM1024},
-			Certificates:     certs,
-		}
-	} else {
-		cfg = &tls.Config{
-			MinVersion:       tls.VersionTLS13,
-			CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024, tls.MLKEM1024},
-			Certificates:     certs,
-		}
+		curves = []tls.CurveID{tls.MLKEM1024}
+	}
+	cfg := &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: curves,
+		Certificates:     certs,
 	}
 	if clientCAs != nil {
 		cfg.ClientCAs = clientCAs

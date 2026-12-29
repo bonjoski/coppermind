@@ -1,11 +1,13 @@
 // Package version defines the single source of truth for the Coppermind project version,
-// build commit hash, and build timestamp.
+// build commit hash, and build timestamp via github.com/bonjoski/kit/buildinfo.
 package version
 
 import (
 	"fmt"
 	"runtime"
-	"runtime/debug"
+	"strings"
+
+	kitbuildinfo "github.com/bonjoski/kit/buildinfo"
 )
 
 var (
@@ -23,23 +25,20 @@ var (
 )
 
 func init() {
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range bi.Settings {
-			switch s.Key {
-			case "vcs.revision":
-				if (Commit == "" || Commit == "dev") && s.Value != "" {
-					if len(s.Value) > 12 {
-						Commit = s.Value[:12]
-					} else {
-						Commit = s.Value
-					}
-				}
-			case "vcs.time":
-				if BuildTime == "" && s.Value != "" {
-					BuildTime = s.Value
-				}
-			}
+	c := Commit
+	if c == "dev" {
+		c = ""
+	}
+	info := kitbuildinfo.Resolve("coppermind", Version, c, BuildTime)
+	if info.Commit != "" && info.Commit != "none" {
+		commit := strings.TrimSpace(info.Commit)
+		if len(commit) > 12 {
+			commit = commit[:12]
 		}
+		Commit = commit
+	}
+	if info.Date != "" && info.Date != "unknown" {
+		BuildTime = info.Date
 	}
 }
 
