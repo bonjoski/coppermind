@@ -404,10 +404,29 @@ func TestMCP_LensSubmitRejectsForgedReplayedAndInvalidJSONWithUBMCPv1(t *testing
 		t.Fatalf("expected COPPERMIND_LENS_INVALID_JSON, got %v", scBad["code"])
 	}
 
-	// 4. Replaying the same token (even with valid JSON) -> UB-MCP-v1 error with ExitCodePolicyDeny (10)
-	replayReq, _ := json.Marshal(map[string]any{
+	// 4. Invalid JSON does not consume the eval_token; retrying with valid JSON succeeds and consumes it.
+	retryValidReq, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      5,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "coppermind_lens_submit",
+			"arguments": map[string]any{
+				"eval_token":    b1.EvalToken,
+				"session_id":    "sess_badjson",
+				"findings_json": `{"findings":[]}`,
+			},
+		},
+	})
+	retryValidRes := invokeTool(t, srv, outBuf, string(retryValidReq))
+	if retryValidRes.IsError {
+		t.Fatalf("expected retry with valid JSON to succeed without consuming token on bad JSON, got error: %+v", retryValidRes)
+	}
+
+	// 5. Replaying the now-consumed token -> UB-MCP-v1 error with ExitCodePolicyDeny (10)
+	replayReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      6,
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name": "coppermind_lens_submit",
