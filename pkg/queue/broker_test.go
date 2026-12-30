@@ -352,9 +352,14 @@ func TestEmbeddedBroker_ReentrantPublishUnderFullHandlersNoDeadlock(t *testing.T
 			}
 		}
 		<-allStarted
-		// Saturate taskCh so dispatcher blocks on handlerSem while queue is full.
+		// First blocker is dequeued by dispatcher, which then blocks on handlerSem.
 		if err := broker.Publish(context.Background(), "jobs.reentrant", &TaskEnvelope{ID: "blocker"}); err != nil {
 			t.Fatalf("Publish blocker: %v", err)
+		}
+		synctest.Wait()
+		// Second blocker actually saturates taskCh (cap=1) while dispatcher is blocked.
+		if err := broker.Publish(context.Background(), "jobs.reentrant", &TaskEnvelope{ID: "blocker-2"}); err != nil {
+			t.Fatalf("Publish blocker-2: %v", err)
 		}
 
 		synctest.Wait()
