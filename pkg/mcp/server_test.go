@@ -1,12 +1,17 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/capsule"
@@ -274,5 +279,106 @@ func TestMCPServer_CoppermindBriefEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(res.Content[0].Text, "single-writer WAL") {
 		t.Errorf("expected brief to include matching scope invariant, got:\n%s", res.Content[0].Text)
+	}
+}
+
+func TestMCPServer_ServeStreamDeadlinesRefreshAndTimeout(t *testing.T) {
+	const readTimeout = 120 * time.Millisecond
+	srv := NewServer(nil, nil)
+	srv.SetStreamDeadlines(readTimeout, 500*time.Millisecond)
+
+	serverConn, clientConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- srv.ServeStream(context.Background(), serverConn, serverConn)
+		_ = serverConn.Close()
+	}()
+
+	reader := bufio.NewReader(clientConn)
+	pingReq := `{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\n"
+	for i := 1; i <= 3; i++ {
+		if i > 1 {
+			time.Sleep(65 * time.Millisecond)
+		}
+		_ = clientConn.SetDeadline(time.Now().Add(time.Second))
+		if _, err := clientConn.Write([]byte(pingReq)); err != nil {
+			t.Fatalf("ping %d write: %v", i, err)
+		}
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("ping %d read (deadline should refresh per frame): %v", i, err)
+		}
+		var resp JSONRPCMessage
+		if err := json.Unmarshal([]byte(line), &resp); err != nil || resp.Error != nil {
+			t.Fatalf("ping %d invalid resp %q err=%v", i, line, err)
+		}
+	}
+
+	// Send partial frame without newline and stall past readTimeout.
+	_ = clientConn.SetWriteDeadline(time.Now().Add(time.Second))
+	if _, err := clientConn.Write([]byte(`{"jsonrpc":"2.0"`)); err != nil {
+		t.Fatalf("write partial frame: %v", err)
+	}
+
+	select {
+	case err := <-serveErrCh:
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("expected ServeStream read timeout error, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ServeStream did not time out on stalled partial frame")
+	}
+}
+
+type singleReadTailErrorReader struct {
+	payload []byte
+	err     error
+	done    bool
+}
+
+func (r *singleReadTailErrorReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, r.err
+	}
+	r.done = true
+	n := copy(p, r.payload)
+	return n, r.err
+}
+
+func TestMCPServer_ServeStreamDropsUnterminatedTailAfterReadError(t *testing.T) {
+	srv := NewServer(nil, nil)
+	r := &singleReadTailErrorReader{
+		payload: []byte("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"),
+		err:     os.ErrDeadlineExceeded,
+	}
+	var out bytes.Buffer
+	err := srv.ServeStream(context.Background(), r, &out)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected os.ErrDeadlineExceeded, got %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], `"id":1`) || strings.Contains(out.String(), `"id":2`) {
+		t.Fatalf("expected only id:1 response and dropped unterminated tail id:2, got %q", out.String())
+	}
+}
+
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestMCPServer_ServeStreamReturnsOnParseErrorWriteFailure(t *testing.T) {
+	srv := NewServer(nil, nil)
+	writeErr := errors.New("broken pipe")
+	in := strings.NewReader("not-valid-json\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+	err := srv.ServeStream(context.Background(), in, failingWriter{err: writeErr})
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected parse-error write failure %v, got %v", writeErr, err)
 	}
 }

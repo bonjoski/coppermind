@@ -18,8 +18,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
 	"github.com/bonjoski/coppermind/pkg/mcp"
@@ -35,6 +38,15 @@ var (
 	ErrDaemonAlreadyRunning = errors.New("daemon already running on target socket")
 )
 
+const (
+	// DefaultMaxConns caps concurrent UDS + TCP connections accepted by Daemon.
+	DefaultMaxConns = 64
+	// DefaultReadTimeout bounds each auth line and JSON-RPC frame read.
+	DefaultReadTimeout = 30 * time.Second
+	// DefaultWriteTimeout bounds each JSON-RPC frame write.
+	DefaultWriteTimeout = 15 * time.Second
+)
+
 // Config defines network, TLS/auth, and file locations for the Coppermind daemon.
 type Config struct {
 	SocketPath      string
@@ -43,6 +55,9 @@ type Config struct {
 	TLSCertFile     string // Required for non-loopback TCP binds
 	TLSKeyFile      string // Required for non-loopback TCP binds
 	TLSClientCAFile string // Optional mTLS client CA bundle
+	MaxConns        int    // Max concurrent UDS + TCP connections (default DefaultMaxConns)
+	ReadTimeout     time.Duration
+	WriteTimeout    time.Duration
 }
 
 // StatusInfo describes the live or cleaned-up state of a Coppermind UDS daemon.
@@ -58,30 +73,58 @@ type StatusInfo struct {
 
 // Daemon manages background listeners accepting MCP connections over Unix Domain Sockets and TCP.
 type Daemon struct {
-	cfg         Config
-	authToken   string
-	manager     *brain.Manager
-	broker      queue.Broker
-	worker      *worker.CognitiveWorker
-	udsListener net.Listener
-	tcpListener net.Listener
-	lockFile    *os.File
-	stopCh      chan struct{}
-	wg          sync.WaitGroup
-	mu          sync.Mutex
-	isClosed    bool
+	cfg           Config
+	authToken     string
+	manager       *brain.Manager
+	broker        queue.Broker
+	worker        *worker.CognitiveWorker
+	udsListener   net.Listener
+	tcpListener   net.Listener
+	lockFile      *os.File
+	stopCh        chan struct{}
+	udsSem        *semaphore.Weighted
+	tcpSem        *semaphore.Weighted
+	activeConns   map[net.Conn]struct{}
+	readTimeout   time.Duration
+	writeTimeout  time.Duration
+	rejectedConns atomic.Int64
+	wg            sync.WaitGroup
+	mu            sync.Mutex
+	isClosed      bool
 }
 
 // NewDaemon initializes a new multi-tenant listener daemon.
 func NewDaemon(cfg Config, mgr *brain.Manager, broker queue.Broker, w *worker.CognitiveWorker) *Daemon {
-	return &Daemon{
-		cfg:       cfg,
-		authToken: strings.TrimSpace(cfg.AuthToken),
-		manager:   mgr,
-		broker:    broker,
-		worker:    w,
-		stopCh:    make(chan struct{}),
+	maxConns := cfg.MaxConns
+	if maxConns <= 0 {
+		maxConns = DefaultMaxConns
 	}
+	readTimeout := cfg.ReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = DefaultReadTimeout
+	}
+	writeTimeout := cfg.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = DefaultWriteTimeout
+	}
+	return &Daemon{
+		cfg:          cfg,
+		authToken:    strings.TrimSpace(cfg.AuthToken),
+		manager:      mgr,
+		broker:       broker,
+		worker:       w,
+		stopCh:       make(chan struct{}),
+		udsSem:       semaphore.NewWeighted(int64(maxConns)),
+		tcpSem:       semaphore.NewWeighted(int64(maxConns)),
+		activeConns:  make(map[net.Conn]struct{}),
+		readTimeout:  readTimeout,
+		writeTimeout: writeTimeout,
+	}
+}
+
+// RejectedConns returns the total number of connections shed at the concurrency cap.
+func (d *Daemon) RejectedConns() int64 {
+	return d.rejectedConns.Load()
 }
 
 // AuthToken returns the active TCP bearer token (auto-generated CSPRNG for loopback when not provided).
@@ -206,7 +249,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		d.udsListener = l
 
 		d.wg.Add(1)
-		go d.acceptLoop(ctx, l, false)
+		go d.acceptLoop(ctx, l, false, d.udsSem)
 	}
 
 	// 2. Optional TCP Listener (with CSPRNG bearer token or mTLS)
@@ -223,7 +266,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		d.tcpListener = l
 
 		d.wg.Add(1)
-		go d.acceptLoop(ctx, l, d.authToken != "")
+		go d.acceptLoop(ctx, l, d.authToken != "", d.tcpSem)
 	}
 
 	return nil
@@ -245,7 +288,7 @@ func (d *Daemon) cleanupUDSLocked() {
 	}
 }
 
-func (d *Daemon) acceptLoop(ctx context.Context, l net.Listener, requireToken bool) {
+func (d *Daemon) acceptLoop(ctx context.Context, l net.Listener, requireToken bool, sem *semaphore.Weighted) {
 	defer d.wg.Done()
 
 	for {
@@ -260,26 +303,55 @@ func (d *Daemon) acceptLoop(ctx context.Context, l net.Listener, requireToken bo
 			}
 		}
 
+		if !sem.TryAcquire(1) {
+			d.rejectedConns.Add(1)
+			_ = conn.Close()
+			continue
+		}
+
+		d.mu.Lock()
+		if d.isClosed {
+			d.mu.Unlock()
+			sem.Release(1)
+			_ = conn.Close()
+			return
+		}
+		d.activeConns[conn] = struct{}{}
 		d.wg.Add(1)
+		d.mu.Unlock()
+
 		go func(c net.Conn) {
-			defer d.wg.Done()
-			defer c.Close()
+			defer func() {
+				d.mu.Lock()
+				delete(d.activeConns, c)
+				d.mu.Unlock()
+				_ = c.Close()
+				sem.Release(1)
+				d.wg.Done()
+			}()
 
 			if requireToken {
-				_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+				authTimeout := 5 * time.Second
+				if d.readTimeout < authTimeout {
+					authTimeout = d.readTimeout
+				}
+				_ = c.SetReadDeadline(time.Now().Add(authTimeout))
 				line, err := readBoundedAuthLine(c, 512)
 				if err != nil {
 					return
 				}
-				_ = c.SetReadDeadline(time.Time{})
+				// Refresh deadline for the first MCP frame rather than clearing it indefinitely.
+				_ = c.SetReadDeadline(time.Now().Add(d.readTimeout))
 				provided := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "AUTH "))
 				if subtle.ConstantTimeCompare([]byte(provided), []byte(d.authToken)) != 1 {
+					_ = c.SetWriteDeadline(time.Now().Add(d.writeTimeout))
 					_, _ = c.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32001,"message":"unauthorized: valid bearer token required"}}` + "\n"))
 					return
 				}
 			}
 
 			server := mcp.NewServer(d.manager, c)
+			server.SetStreamDeadlines(d.readTimeout, d.writeTimeout)
 			if d.broker != nil && d.worker != nil {
 				server.SetWorker(d.broker, d.worker)
 			}
@@ -298,13 +370,24 @@ func (d *Daemon) Stop() error {
 	d.isClosed = true
 	close(d.stopCh)
 
-	if d.udsListener != nil {
-		_ = d.udsListener.Close()
+	udsLn := d.udsListener
+	tcpLn := d.tcpListener
+	conns := make([]net.Conn, 0, len(d.activeConns))
+	for c := range d.activeConns {
+		conns = append(conns, c)
 	}
-	if d.tcpListener != nil {
-		_ = d.tcpListener.Close()
-	}
+	clear(d.activeConns)
 	d.mu.Unlock()
+
+	if udsLn != nil {
+		_ = udsLn.Close()
+	}
+	if tcpLn != nil {
+		_ = tcpLn.Close()
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
 
 	d.wg.Wait()
 

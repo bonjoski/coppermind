@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -50,6 +51,9 @@ type Server struct {
 	outMu            sync.Mutex
 	writer           io.Writer
 	startTime        time.Time
+
+	streamReadTimeout  time.Duration
+	streamWriteTimeout time.Duration
 }
 
 // NewServer creates a new MCP server wrapping the brain manager.
@@ -90,6 +94,14 @@ func (s *Server) SetWorker(broker queue.Broker, w *worker.CognitiveWorker) {
 	s.worker = w
 }
 
+// SetStreamDeadlines configures per-frame read and write deadlines applied by ServeStream
+// whenever in/out implement SetReadDeadline/SetWriteDeadline (e.g., net.Conn). Zero leaves
+// deadlines untouched so interactive stdio sessions can idle safely.
+func (s *Server) SetStreamDeadlines(readTimeout, writeTimeout time.Duration) {
+	s.streamReadTimeout = readTimeout
+	s.streamWriteTimeout = writeTimeout
+}
+
 // SetDefaultProject records the active vault name bound to s.manager so repeated
 // MCP tool calls targeting the exact same project reuse the warm lock-free vector slab
 // instead of reopening SQLiteStore on every call. Preserves exact trimmed case to avoid
@@ -122,13 +134,50 @@ func (s *Server) ServeSTDIO(ctx context.Context, in io.Reader) error {
 
 // ServeStream reads JSON-RPC 2.0 messages from in and writes responses to out.
 func (s *Server) ServeStream(ctx context.Context, in io.Reader, out io.Writer) error {
-	scanner := bufio.NewScanner(in)
+	tr := &deadlineTrackingReader{r: in}
+	scanner := bufio.NewScanner(tr)
 	// Buffer size for handling large tool call payloads
 	buf := make([]byte, 1024*1024)
 	scanner.Buffer(buf, 10*1024*1024)
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			return i + 1, dropStreamCR(data[:i]), nil
+		}
+		if atEOF && len(data) > 0 {
+			// Never flush an un-terminated partial frame when Read failed (e.g., deadline exceeded).
+			if tr.lastErr != nil && !errors.Is(tr.lastErr, io.EOF) {
+				return len(data), nil, tr.lastErr
+			}
+			return len(data), dropStreamCR(data), nil
+		}
+		return 0, nil, nil
+	})
+
+	type readDeadlineSetter interface {
+		SetReadDeadline(time.Time) error
+	}
+	type writeDeadlineSetter interface {
+		SetWriteDeadline(time.Time) error
+	}
+	rds, hasRDS := in.(readDeadlineSetter)
+	wds, hasWDS := out.(writeDeadlineSetter)
+	refreshRead := func() {
+		if hasRDS && s.streamReadTimeout > 0 {
+			_ = rds.SetReadDeadline(time.Now().Add(s.streamReadTimeout))
+		}
+	}
+	refreshWrite := func() {
+		if hasWDS && s.streamWriteTimeout > 0 {
+			_ = wds.SetWriteDeadline(time.Now().Add(s.streamWriteTimeout))
+		}
+	}
 
 	var writeMu sync.Mutex
-	for scanner.Scan() {
+	for {
+		refreshRead()
+		if !scanner.Scan() {
+			break
+		}
 		line := scanner.Bytes()
 		if len(strings.TrimSpace(string(line))) == 0 {
 			continue
@@ -139,8 +188,12 @@ func (s *Server) ServeStream(ctx context.Context, in io.Reader, out io.Writer) e
 			errResp := NewErrorResponse(nil, ErrCodeParseError, "Invalid JSON-RPC 2.0 payload")
 			data, _ := json.Marshal(errResp)
 			writeMu.Lock()
-			_, _ = out.Write(append(data, '\n'))
+			refreshWrite()
+			_, wErr := out.Write(append(data, '\n'))
 			writeMu.Unlock()
+			if wErr != nil {
+				return wErr
+			}
 			continue
 		}
 
@@ -151,6 +204,7 @@ func (s *Server) ServeStream(ctx context.Context, in io.Reader, out io.Writer) e
 				return err
 			}
 			writeMu.Lock()
+			refreshWrite()
 			_, err = out.Write(append(data, '\n'))
 			writeMu.Unlock()
 			if err != nil {
@@ -159,6 +213,26 @@ func (s *Server) ServeStream(ctx context.Context, in io.Reader, out io.Writer) e
 		}
 	}
 	return scanner.Err()
+}
+
+type deadlineTrackingReader struct {
+	r       io.Reader
+	lastErr error
+}
+
+func (tr *deadlineTrackingReader) Read(p []byte) (int, error) {
+	n, err := tr.r.Read(p)
+	if err != nil {
+		tr.lastErr = err
+	}
+	return n, err
+}
+
+func dropStreamCR(data []byte) []byte {
+	if len(data) > 0 && data[len(data)-1] == '\r' {
+		return data[:len(data)-1]
+	}
+	return data
 }
 
 func (s *Server) writeMessage(msg *JSONRPCMessage) error {
@@ -2129,11 +2203,11 @@ func (s *Server) callLensSubmit(ctx context.Context, args json.RawMessage, meta 
 	}
 
 	var input struct {
-		EvalToken              string          `json:"eval_token"`
-		FindingsJSON           json.RawMessage `json:"findings_json"`
-		Project                string          `json:"project"`
-		SessionID              string          `json:"session_id"`
-		EmitReceipt            bool            `json:"emit_receipt"`
+		EvalToken              string            `json:"eval_token"`
+		FindingsJSON           json.RawMessage   `json:"findings_json"`
+		Project                string            `json:"project"`
+		SessionID              string            `json:"session_id"`
+		EmitReceipt            bool              `json:"emit_receipt"`
 		ResolvePriorRound      *bool             `json:"resolve_prior_round"`
 		ResolvedObservationIDs []string          `json:"resolved_observation_ids"`
 		RegressionTests        map[string]string `json:"regression_tests"`
