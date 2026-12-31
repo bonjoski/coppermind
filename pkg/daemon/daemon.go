@@ -73,24 +73,26 @@ type StatusInfo struct {
 
 // Daemon manages background listeners accepting MCP connections over Unix Domain Sockets and TCP.
 type Daemon struct {
-	cfg           Config
-	authToken     string
-	manager       *brain.Manager
-	broker        queue.Broker
-	worker        *worker.CognitiveWorker
-	udsListener   net.Listener
-	tcpListener   net.Listener
-	lockFile      *os.File
-	stopCh        chan struct{}
-	udsSem        *semaphore.Weighted
-	tcpSem        *semaphore.Weighted
-	activeConns   map[net.Conn]struct{}
-	readTimeout   time.Duration
-	writeTimeout  time.Duration
-	rejectedConns atomic.Int64
-	wg            sync.WaitGroup
-	mu            sync.Mutex
-	isClosed      bool
+	cfg                Config
+	authToken          string
+	manager            *brain.Manager
+	broker             queue.Broker
+	worker             *worker.CognitiveWorker
+	projectStoreOpener mcp.ProjectStoreOpener
+	defaultProject     string
+	udsListener        net.Listener
+	tcpListener        net.Listener
+	lockFile           *os.File
+	stopCh             chan struct{}
+	udsSem             *semaphore.Weighted
+	tcpSem             *semaphore.Weighted
+	activeConns        map[net.Conn]struct{}
+	readTimeout        time.Duration
+	writeTimeout       time.Duration
+	rejectedConns      atomic.Int64
+	wg                 sync.WaitGroup
+	mu                 sync.Mutex
+	isClosed           bool
 }
 
 // NewDaemon initializes a new multi-tenant listener daemon.
@@ -120,6 +122,22 @@ func NewDaemon(cfg Config, mgr *brain.Manager, broker queue.Broker, w *worker.Co
 		readTimeout:  readTimeout,
 		writeTimeout: writeTimeout,
 	}
+}
+
+// SetProjectStoreOpener configures the backend store opener passed to MCP servers
+// when switching to a non-default project vault.
+func (d *Daemon) SetProjectStoreOpener(fn mcp.ProjectStoreOpener) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.projectStoreOpener = fn
+}
+
+// SetDefaultProject configures the active vault name propagated to per-connection MCP servers
+// so explicit tool calls targeting the active vault reuse the warm manager.
+func (d *Daemon) SetDefaultProject(name string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.defaultProject = strings.TrimSpace(name)
 }
 
 // RejectedConns returns the total number of connections shed at the concurrency cap.
@@ -352,6 +370,16 @@ func (d *Daemon) acceptLoop(ctx context.Context, l net.Listener, requireToken bo
 
 			server := mcp.NewServer(d.manager, c)
 			server.SetStreamDeadlines(d.readTimeout, d.writeTimeout)
+			d.mu.Lock()
+			opener := d.projectStoreOpener
+			defProj := d.defaultProject
+			d.mu.Unlock()
+			if defProj != "" {
+				server.SetDefaultProject(defProj)
+			}
+			if opener != nil {
+				server.SetProjectStoreOpener(opener)
+			}
 			if d.broker != nil && d.worker != nil {
 				server.SetWorker(d.broker, d.worker)
 			}

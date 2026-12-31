@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +30,9 @@ func TestGetManagerForProjectReusesWarmDefaultProject(t *testing.T) {
 	srv := NewServer(warmMgr, &bytes.Buffer{})
 	srv.projectMgr = project.NewManager(filepath.Join(baseDir, "projects"))
 	srv.SetDefaultProject("github")
+	srv.SetProjectStoreOpener(func(dbPath string) (brain.MemoryStore, error) {
+		return sqlite.NewSQLiteStore(dbPath)
+	})
 
 	// Exact matching defaultProject and empty project reuse the warm manager pointer;
 	// case-mismatched names do NOT alias on case-sensitive filesystems.
@@ -70,6 +74,9 @@ func TestCallLensSubmitRespectsExplicitDefaultProjectWhenServerDefaultsToGitHub(
 	srv := NewServer(ghMgr, &bytes.Buffer{})
 	srv.projectMgr = project.NewManager(filepath.Join(baseDir, "projects"))
 	srv.SetDefaultProject("github")
+	srv.SetProjectStoreOpener(func(dbPath string) (brain.MemoryStore, error) {
+		return sqlite.NewSQLiteStore(dbPath)
+	})
 
 	ctx := context.Background()
 	bundle, err := srv.prepareLensBundle(ctx, lensPrepareInput{
@@ -209,5 +216,70 @@ func TestPresetGate2AndDeltaRoundCircuitBreaker(t *testing.T) {
 	}
 	if b3.RoundNumber != 3 || !b3.CircuitBreakerTriggered || !strings.Contains(b3.UserPrompt, `<circuit_breaker round="3">`) {
 		t.Fatalf("Round 3 expected circuit breaker active, got rnd=%d cb=%v warnings=%v", b3.RoundNumber, b3.CircuitBreakerTriggered, b3.Warnings)
+	}
+}
+
+func TestGetManagerForProjectNilOpenerReturnsError(t *testing.T) {
+	baseDir := t.TempDir()
+	dbPath := filepath.Join(baseDir, "default.db")
+	store, err := sqlite.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	srv := NewServer(mgr, &bytes.Buffer{})
+	srv.projectMgr = project.NewManager(filepath.Join(baseDir, "projects"))
+	srv.SetDefaultProject("github")
+
+	if _, cleanup, err := srv.getManagerForProject("personal"); err == nil {
+		cleanup()
+		t.Fatal("expected non-nil error when switching project vault with nil projectStoreOpener")
+	} else if !errors.Is(err, ErrProjectStoreOpenerNotConfigured) {
+		t.Fatalf("expected ErrProjectStoreOpenerNotConfigured, got: %v", err)
+	}
+}
+
+func TestGetManagerForProjectNilOpenerNotRetryable(t *testing.T) {
+	err := ErrProjectStoreOpenerNotConfigured
+	res := classifyCoppermindError("coppermind_recall", err)
+	if res == nil || !res.IsError {
+		t.Fatalf("expected error ToolCallResult, got %+v", res)
+	}
+	sc, ok := res.StructuredContent.(FixForwardError)
+	if !ok {
+		t.Fatalf("expected StructuredContent FixForwardError, got %T", res.StructuredContent)
+	}
+	if sc.Retryable {
+		t.Fatalf("expected non-retryable StructuredContent, got %+v", sc)
+	}
+	if sc.Code != "COPPERMIND_STORE_OPENER_MISSING" {
+		t.Fatalf("expected COPPERMIND_STORE_OPENER_MISSING code, got %+v", sc)
+	}
+}
+
+func TestGetManagerForProjectNilStoreFromOpenerReturnsError(t *testing.T) {
+	baseDir := t.TempDir()
+	dbPath := filepath.Join(baseDir, "default.db")
+	store, err := sqlite.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	srv := NewServer(mgr, &bytes.Buffer{})
+	srv.projectMgr = project.NewManager(filepath.Join(baseDir, "projects"))
+	srv.SetDefaultProject("github")
+	srv.SetProjectStoreOpener(func(string) (brain.MemoryStore, error) {
+		return nil, nil
+	})
+
+	if _, cleanup, err := srv.getManagerForProject("personal"); err == nil {
+		cleanup()
+		t.Fatal("expected non-nil error when opener returns nil store")
+	} else if !strings.Contains(err.Error(), "nil store") {
+		t.Fatalf("unexpected error message: %v", err)
 	}
 }

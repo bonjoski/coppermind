@@ -47,6 +47,9 @@ func TestMCP_PolicyPropagatesAcrossProjects(t *testing.T) {
 	var out bytes.Buffer
 	srv := NewServer(mgr, &out)
 	srv.SetDefaultProject("default")
+	srv.SetProjectStoreOpener(func(dbPath string) (brain.MemoryStore, error) {
+		return sqlite.NewSQLiteStore(dbPath)
+	})
 
 	for _, proj := range []string{"default", "altvault"} {
 		args, _ := json.Marshal(map[string]any{

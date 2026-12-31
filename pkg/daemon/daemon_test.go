@@ -7,6 +7,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -166,5 +168,112 @@ func TestDaemon_StopStaleAndSymlinkRefusal(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(target); string(got) != "keep" {
 		t.Errorf("target modified through symlink: %q", string(got))
+	}
+}
+
+func TestDaemonSetProjectStoreOpenerConcurrentSafe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "concurrent.db")
+	store, err := sqlite.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	d := daemon.NewDaemon(daemon.Config{TCPAddr: "127.0.0.1:0"}, mgr, nil, nil)
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer d.Stop()
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 20 {
+				if (id+j)%2 == 0 {
+					d.SetProjectStoreOpener(func(p string) (brain.MemoryStore, error) {
+						return sqlite.NewSQLiteStore(p)
+					})
+					d.SetDefaultProject("github")
+				} else {
+					d.SetProjectStoreOpener(nil)
+					d.SetDefaultProject("default")
+				}
+			}
+		}(i)
+	}
+
+	// Open a few real connections concurrently with setter mutations.
+	for range 4 {
+		conn, err := net.DialTimeout("tcp", d.BoundTCPAddr(), time.Second)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		_, _ = conn.Write([]byte("AUTH " + d.AuthToken() + "\n"))
+		_ = conn.Close()
+	}
+	wg.Wait()
+}
+
+func TestDaemonPropagatesDefaultProjectToMCPServer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "defproj.db")
+	store, err := sqlite.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	d := daemon.NewDaemon(daemon.Config{TCPAddr: "127.0.0.1:0"}, mgr, nil, nil)
+	d.SetDefaultProject("github")
+	// Deliberately leave projectStoreOpener nil: calls targeting the warm defaultProject must succeed,
+	// while calls targeting a different project must fail closed with COPPERMIND_STORE_OPENER_MISSING.
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer d.Stop()
+
+	conn, err := net.DialTimeout("tcp", d.BoundTCPAddr(), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if _, err := conn.Write([]byte("AUTH " + d.AuthToken() + "\n")); err != nil {
+		t.Fatalf("write auth: %v", err)
+	}
+	reader := bufio.NewReader(conn)
+
+	send := func(req string) string {
+		t.Helper()
+		if _, err := conn.Write([]byte(req + "\n")); err != nil {
+			t.Fatalf("write req: %v", err)
+		}
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read resp: %v", err)
+		}
+		return line
+	}
+
+	_ = send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	sameResp := send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coppermind_recall","arguments":{"project":"github","query":"test"}}}`)
+	if strings.Contains(sameResp, "COPPERMIND_STORE_OPENER_MISSING") {
+		t.Fatalf("expected warm defaultProject 'github' to bypass nil opener, got: %s", sameResp)
+	}
+	otherResp := send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"coppermind_recall","arguments":{"project":"other-vault","query":"test"}}}`)
+	if !strings.Contains(otherResp, "COPPERMIND_STORE_OPENER_MISSING") {
+		t.Fatalf("expected non-default project to fail closed with COPPERMIND_STORE_OPENER_MISSING, got: %s", otherResp)
 	}
 }

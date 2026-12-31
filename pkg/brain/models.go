@@ -154,11 +154,17 @@ type SearchResult struct {
 	GraphLinks   []string        `json:"graph_links,omitempty"`
 }
 
-// MemoryStore defines the persistent storage layer for cognitive memories.
-type MemoryStore interface {
+// MemoryWriter handles persisting and removing memory nodes.
+type MemoryWriter interface {
 	// Store persists a memory node.
 	Store(ctx context.Context, node *MemoryNode) error
 
+	// Delete removes a memory node by ID.
+	Delete(ctx context.Context, id string) error
+}
+
+// MemorySearcher handles semantic, hybrid, episodic, and point-lookup reads.
+type MemorySearcher interface {
 	// RecallSemantic searches memories via cosine similarity against a query vector.
 	RecallSemantic(ctx context.Context, queryVector []float32, filter MemoryFilter) ([]*SearchResult, error)
 
@@ -168,12 +174,15 @@ type MemoryStore interface {
 	// RecallEpisodic retrieves chronologically ordered memory nodes for a session.
 	RecallEpisodic(ctx context.Context, sessionID string, limit int) ([]*MemoryNode, error)
 
-	// Delete removes a memory node by ID.
-	Delete(ctx context.Context, id string) error
+	// GetByID retrieves a memory node by its ID.
+	GetByID(ctx context.Context, id string) (*MemoryNode, error)
 
 	// Count returns the count of memory nodes, optionally filtered by session prefix.
 	Count(ctx context.Context, sessionPrefix string) (int, error)
+}
 
+// MemoryMaintainer handles storage compaction, TTL expiration, and chain auditing.
+type MemoryMaintainer interface {
 	// PurgeExpired removes memories that have exceeded their TTL.
 	PurgeExpired(ctx context.Context) (int, error)
 
@@ -183,10 +192,10 @@ type MemoryStore interface {
 	// VerifySessionChain audits the cryptographic Merkle chain for a given session.
 	// Returns true and the verified count if intact, or false with the offending node ID and error if tampered.
 	VerifySessionChain(ctx context.Context, sessionID string) (bool, int, string, error)
+}
 
-	// GetByID retrieves a memory node by its ID.
-	GetByID(ctx context.Context, id string) (*MemoryNode, error)
-
+// ObservationStore handles lens observation queries and lifecycle updates.
+type ObservationStore interface {
 	// GetByDedupHash retrieves an unresolved observation by its deterministic dedup hash.
 	GetByDedupHash(ctx context.Context, dedupHash string) (*MemoryNode, error)
 
@@ -198,6 +207,15 @@ type MemoryStore interface {
 
 	// ListObservations retrieves observations filtered by session, lens, status, and minSeverity.
 	ListObservations(ctx context.Context, sessionID string, lensName string, status string, minSeverity string, limit int) ([]*MemoryNode, error)
+}
+
+// MemoryStore defines the persistent storage layer for cognitive memories.
+// It embeds the four narrow role interfaces for backwards compatibility.
+type MemoryStore interface {
+	MemoryWriter
+	MemorySearcher
+	MemoryMaintainer
+	ObservationStore
 
 	// Close releases any database connections or locks.
 	Close() error
