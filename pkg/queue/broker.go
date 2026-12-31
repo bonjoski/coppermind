@@ -126,10 +126,21 @@ type EmbeddedBroker struct {
 
 // NewEmbeddedBroker creates an in-memory queue broker.
 func NewEmbeddedBroker(bufferSize int) *EmbeddedBroker {
+	return NewEmbeddedBrokerWithContext(context.Background(), bufferSize)
+}
+
+// NewEmbeddedBrokerWithContext creates an in-memory queue broker whose handler
+// lifecycle context is derived from ctx so caller cancellation propagates cleanly.
+//
+//nolint:contextcheck // defensive nil-ctx guard before context.WithCancel
+func NewEmbeddedBrokerWithContext(ctx context.Context, bufferSize int) *EmbeddedBroker {
 	if bufferSize <= 0 {
 		bufferSize = 256
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	ctx = context.WithValue(ctx, inHandlerContextKey{}, true)
 	b := &EmbeddedBroker{
 		subscribers: make(map[string][]TaskHandler),
