@@ -100,7 +100,22 @@ func FindCapsules(cfg *RadarConfig) []string {
 
 // IngestCapsule extracts radar intelligence facts from a capsule archive and stores them in brain.Manager.
 func IngestCapsule(ctx context.Context, capsulePath string, mgr *brain.Manager) (int, error) {
-	lfi, err := os.Lstat(capsulePath)
+	if strings.TrimSpace(capsulePath) == "" {
+		return 0, fmt.Errorf("failed to stat capsule: empty path")
+	}
+	absPath, err := filepath.Abs(capsulePath)
+	if err != nil {
+		return 0, fmt.Errorf("failed to resolve capsule path: %w", err)
+	}
+	dir := filepath.Dir(absPath)
+	base := filepath.Base(absPath)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, fmt.Errorf("failed to open capsule directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	lfi, err := root.Lstat(base)
 	if err != nil {
 		return 0, fmt.Errorf("failed to stat capsule: %w", err)
 	}
@@ -108,7 +123,7 @@ func IngestCapsule(ctx context.Context, capsulePath string, mgr *brain.Manager) 
 		return 0, fmt.Errorf("security violation: capsule path %s is not a regular file", capsulePath)
 	}
 
-	inFile, err := os.Open(capsulePath)
+	inFile, err := openRootRegularNoBlock(root, base)
 	if err != nil {
 		return 0, fmt.Errorf("failed to open capsule: %w", err)
 	}

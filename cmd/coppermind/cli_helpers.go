@@ -98,18 +98,6 @@ func isOfflineMode(args ...string) bool {
 	return embedding.IsOfflineEnv()
 }
 
-func requireOnlineOrExit(operation string, explicitJSON bool, args ...string) {
-	if isOfflineMode(args...) {
-		exitError(
-			ExitPolicyBlocked,
-			"OFFLINE_MODE_BLOCKED",
-			fmt.Sprintf("blocked %s in --offline mode (fail-closed network denial)", operation),
-			"Omit --offline (and unset COPPERMIND_OFFLINE) or supply local --from-file / cached capsules instead.",
-			explicitJSON,
-		)
-	}
-}
-
 func newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -186,7 +174,7 @@ func findClosestFlag(bad string, fs *flag.FlagSet) string {
 	return best
 }
 
-func printSubcommandHelp(header string, fs *flag.FlagSet) {
+func printSubcommandHelp(header string, fs *flag.FlagSet) int {
 	fmt.Fprintln(os.Stdout, strings.TrimRight(header, "\n"))
 	if fs != nil {
 		var flags []*flag.Flag
@@ -203,16 +191,16 @@ func printSubcommandHelp(header string, fs *flag.FlagSet) {
 			}
 		}
 	}
-	os.Exit(ExitOK)
+	return ExitOK
 }
 
-func parseFlagsOrExit(fs *flag.FlagSet, args []string, header string) {
+func parseFlagsOrExit(fs *flag.FlagSet, args []string, header string) int {
 	if hasHelpFlag(args) {
-		printSubcommandHelp(header, fs)
+		return printSubcommandHelp(header, fs)
 	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			printSubcommandHelp(header, fs)
+			return printSubcommandHelp(header, fs)
 		}
 		hint := fmt.Sprintf("Run 'coppermind %s --help' for usage.", fs.Name())
 		var didYouMean string
@@ -223,18 +211,19 @@ func parseFlagsOrExit(fs *flag.FlagSet, args []string, header string) {
 				hint = fmt.Sprintf("Did you mean %s? %s", didYouMean, hint)
 			}
 		}
-		exitErrorWithMeta(ExitUsage, "INVALID_FLAGS", err.Error(), hint, didYouMean, collectValidFlags(fs), hasJSONFlag(args))
+		return exitErrorWithMeta(ExitUsage, "INVALID_FLAGS", err.Error(), hint, didYouMean, collectValidFlags(fs), hasJSONFlag(args))
 	}
 	if nc := fs.Lookup("no-color"); nc != nil && nc.Value.String() == "true" {
 		_ = os.Setenv("NO_COLOR", "1")
 	}
+	return -1
 }
 
-func exitError(code int, errCode, msg, hint string, explicitJSON bool) {
-	exitErrorWithMeta(code, errCode, msg, hint, "", nil, explicitJSON)
+func exitError(code int, errCode, msg, hint string, explicitJSON bool) int {
+	return exitErrorWithMeta(code, errCode, msg, hint, "", nil, explicitJSON)
 }
 
-func exitErrorWithMeta(code int, errCode, msg, hint, didYouMean string, validFlags []string, explicitJSON bool) {
+func exitErrorWithMeta(code int, errCode, msg, hint, didYouMean string, validFlags []string, explicitJSON bool) int {
 	if explicitJSON || !isTerminal(os.Stderr) {
 		payload := FixForwardError{
 			Schema:     "ub-cli-v2",
@@ -247,7 +236,7 @@ func exitErrorWithMeta(code int, errCode, msg, hint, didYouMean string, validFla
 		}
 		b, _ := json.Marshal(payload)
 		fmt.Fprintln(os.Stderr, string(b))
-		os.Exit(code)
+		return code
 	}
 	fmt.Fprintf(os.Stderr, "Error: %s\n", strings.TrimSpace(msg))
 	if didYouMean != "" {
@@ -256,7 +245,7 @@ func exitErrorWithMeta(code int, errCode, msg, hint, didYouMean string, validFla
 	if strings.TrimSpace(hint) != "" {
 		fmt.Fprintf(os.Stderr, "Hint: %s\n", strings.TrimSpace(hint))
 	}
-	os.Exit(code)
+	return code
 }
 
 func isPolicyError(err error) bool {
@@ -303,19 +292,19 @@ func isPolicyError(err error) bool {
 		strings.Contains(low, "cross-scope")
 }
 
-func exitForError(err error, hint string, explicitJSON bool) {
+func exitForError(err error, hint string, explicitJSON bool) int {
 	if isPolicyError(err) {
-		exitError(ExitPolicyBlocked, "POLICY_BLOCKED", err.Error(), hint, explicitJSON)
+		return exitError(ExitPolicyBlocked, "POLICY_BLOCKED", err.Error(), hint, explicitJSON)
 	}
-	exitError(ExitRuntime, "RUNTIME_ERROR", err.Error(), hint, explicitJSON)
+	return exitError(ExitRuntime, "RUNTIME_ERROR", err.Error(), hint, explicitJSON)
 }
 
-func requireNonTTYConfirm(opName string, yes, dryRun, explicitJSON bool) {
+func requireNonTTYConfirm(opName string, yes, dryRun, explicitJSON bool) int {
 	if dryRun || yes {
-		return
+		return -1
 	}
 	if !isTerminal(os.Stdin) {
-		exitError(
+		return exitError(
 			ExitUsage,
 			"CONFIRMATION_REQUIRED",
 			fmt.Sprintf("%s is destructive and requires confirmation in non-interactive mode", opName),
@@ -323,11 +312,12 @@ func requireNonTTYConfirm(opName string, yes, dryRun, explicitJSON bool) {
 			explicitJSON,
 		)
 	}
+	return -1
 }
 
-func requireInteractiveTTY(cmdName, headlessHint string, explicitJSON bool) {
+func requireInteractiveTTY(cmdName, headlessHint string, explicitJSON bool) int {
 	if !isTerminal(os.Stdin) {
-		exitError(
+		return exitError(
 			ExitUsage,
 			"NON_TTY_INTERACTIVE",
 			fmt.Sprintf("%s requires an interactive terminal (TTY)", cmdName),
@@ -335,6 +325,7 @@ func requireInteractiveTTY(cmdName, headlessHint string, explicitJSON bool) {
 			explicitJSON,
 		)
 	}
+	return -1
 }
 
 func readBoundedStdin(maxBytes int64) (string, error) {

@@ -9,8 +9,8 @@ import (
 	"github.com/bonjoski/coppermind/pkg/epvp"
 )
 
-func runPolicy(args []string) {
-	os.Exit(runPolicyWithIO(args, os.Stdin, os.Stdout, os.Stderr))
+func runPolicy(args []string) int {
+	return runPolicyWithIO(args, os.Stdin, os.Stdout, os.Stderr)
 }
 
 func runPolicyWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

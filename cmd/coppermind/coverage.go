@@ -11,20 +11,20 @@ import (
 	"github.com/bonjoski/coppermind/pkg/storage"
 )
 
-func runCoverage(args []string) {
+func runCoverage(args []string) int {
 	if len(args) == 0 || isActionHelp(args) {
 		printCoverageHelp()
-		return
+		return ExitOK
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	subArgs := args[1:]
 	switch sub {
 	case "ingest":
-		runCoverageIngest(subArgs)
+		return runCoverageIngest(subArgs)
 	case "diff":
-		runCoverageDiff(subArgs)
+		return runCoverageDiff(subArgs)
 	default:
-		exitError(
+		return exitError(
 			ExitUsage,
 			"UNKNOWN_ACTION",
 			fmt.Sprintf("unknown coverage action: %q", args[0]),
@@ -44,7 +44,7 @@ func printCoverageHelp() {
 	fmt.Println("  coppermind coverage diff --base-ref main --json")
 }
 
-func runCoverageIngest(args []string) {
+func runCoverageIngest(args []string) int {
 	fs := newFlagSet("coverage ingest")
 	dataDir := fs.String("data-dir", "", "Data directory")
 	projectFlag := fs.String("project", "", "Project vault")
@@ -60,55 +60,57 @@ func runCoverageIngest(args []string) {
 	asJSON := fs.Bool("json", false, "Emit ingestion report as JSON")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
 	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind coverage ingest --profile <path> [--format auto|go|lcov] [--base-ref <ref>] [--baseline] [--reset-baseline --confirm] [--repo <dir>] [--scope <scope>] [--json] [-q]\n\nIngest a local Go coverprofile or LCOV report into SQLite WAL coverage_snapshots.")
+	if code := parseFlagsOrExit(fs, args, "Usage: coppermind coverage ingest --profile <path> [--format auto|go|lcov] [--base-ref <ref>] [--baseline] [--reset-baseline --confirm] [--repo <dir>] [--scope <scope>] [--json] [-q]\n\nIngest a local Go coverprofile or LCOV report into SQLite WAL coverage_snapshots."); code >= 0 {
+		return code
+	}
 
 	profilePath := strings.TrimSpace(*profileFlag)
 	if fs.NArg() > 1 {
-		exitError(ExitUsage, "TOO_MANY_ARGUMENTS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(1)), "Run 'coppermind coverage ingest --help' for usage.", *asJSON)
+		return exitError(ExitUsage, "TOO_MANY_ARGUMENTS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(1)), "Run 'coppermind coverage ingest --help' for usage.", *asJSON)
 	}
 	if fs.NArg() == 1 {
 		if profilePath != "" {
-			exitError(ExitUsage, "CONFLICTING_ARGUMENTS", "cannot combine positional profile path with --profile", "Pass either --profile <path> or a positional path.", *asJSON)
+			return exitError(ExitUsage, "CONFLICTING_ARGUMENTS", "cannot combine positional profile path with --profile", "Pass either --profile <path> or a positional path.", *asJSON)
 		}
 		profilePath = strings.TrimSpace(fs.Arg(0))
 	}
 	if profilePath == "" {
-		exitError(ExitUsage, "MISSING_PROFILE", "--profile <path> is required", "Run 'coppermind coverage ingest --help' for usage.", *asJSON)
+		return exitError(ExitUsage, "MISSING_PROFILE", "--profile <path> is required", "Run 'coppermind coverage ingest --help' for usage.", *asJSON)
 	}
 	if *resetBaseline && !*baselineFlag {
-		exitError(ExitUsage, "INVALID_FLAGS", "--reset-baseline requires --baseline", "Pass --baseline --reset-baseline --confirm to replace an existing baseline.", *asJSON)
+		return exitError(ExitUsage, "INVALID_FLAGS", "--reset-baseline requires --baseline", "Pass --baseline --reset-baseline --confirm to replace an existing baseline.", *asJSON)
 	}
 	if *resetBaseline && !*confirmReset {
-		exitError(ExitUsage, "CONFIRMATION_REQUIRED", "--reset-baseline requires --confirm", "Pass --confirm to explicitly replace the immutable baseline snapshot.", *asJSON)
+		return exitError(ExitUsage, "CONFIRMATION_REQUIRED", "--reset-baseline requires --confirm", "Pass --confirm to explicitly replace the immutable baseline snapshot.", *asJSON)
 	}
 
 	fmtMode := coverage.CoverageFormat(strings.ToLower(strings.TrimSpace(*formatFlag)))
 	switch fmtMode {
 	case "", coverage.FormatAuto, coverage.FormatGo, coverage.FormatLCOV:
 	default:
-		exitError(ExitUsage, "INVALID_FORMAT", fmt.Sprintf("unsupported coverage format %q", *formatFlag), "Use --format auto, go, or lcov.", *asJSON)
+		return exitError(ExitUsage, "INVALID_FORMAT", fmt.Sprintf("unsupported coverage format %q", *formatFlag), "Use --format auto, go, or lcov.", *asJSON)
 	}
 
 	resolvedScope, _, scErr := coverage.ResolveScopeAndGit(context.Background(), *scopeFlag, strings.TrimSpace(*repoFlag))
 	if scErr != nil {
-		exitError(ExitUsage, "INVALID_SCOPE", scErr.Error(), "Scopes must be slash-delimited lowercase segments.", *asJSON)
+		return exitError(ExitUsage, "INVALID_SCOPE", scErr.Error(), "Scopes must be slash-delimited lowercase segments.", *asJSON)
 	}
 
 	mgr, activeProj, err := initManager(*dataDir, *projectFlag)
 	if err != nil {
-		exitForError(err, "", *asJSON)
+		return exitForError(err, "", *asJSON)
 	}
 	defer mgr.Close()
 
 	if pol, ok := mgr.Policy(); ok {
 		if !pol.ScopeAllowed(resolvedScope) {
-			exitForError(fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", brain.ErrPolicyDenied, resolvedScope), "", *asJSON)
+			return exitForError(fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", brain.ErrPolicyDenied, resolvedScope), "", *asJSON)
 		}
 	}
 
 	covStore, ok := mgr.Store().(storage.CoverageStore)
 	if !ok {
-		exitError(ExitRuntime, "UNSUPPORTED_BACKEND", "coverage ingestion requires local SQLite WAL storage (Profile A)", "Use --profile local for local coverage ingestion.", *asJSON)
+		return exitError(ExitRuntime, "UNSUPPORTED_BACKEND", "coverage ingestion requires local SQLite WAL storage (Profile A)", "Use --profile local for local coverage ingestion.", *asJSON)
 	}
 
 	res, err := coverage.IngestFile(context.Background(), covStore, profilePath, coverage.IngestOptions{
@@ -122,15 +124,15 @@ func runCoverageIngest(args []string) {
 		ConfirmReset:  *confirmReset,
 	})
 	if err != nil {
-		exitForError(err, "", *asJSON)
+		return exitForError(err, "", *asJSON)
 	}
 
 	if *asJSON {
 		printJSON(res)
-		return
+		return ExitOK
 	}
 	if *quiet {
-		return
+		return ExitOK
 	}
 
 	s := res.Snapshot
@@ -150,9 +152,10 @@ func runCoverageIngest(args []string) {
 	fmt.Printf("  • Total: %.2f%% (%d/%d lines) | Files: %d | vs Baseline: %s | vs Prev: %s\n",
 		s.TotalLinePct, s.TotalLinesHit, s.TotalLinesTotal, res.FilesRecorded, baseDeltaStr, prevDeltaStr)
 	fmt.Printf("  • Diff-Line Coverage (%s): %s\n", nonEmptyOr(s.BaseRef, "none"), diffStr)
+	return ExitOK
 }
 
-func runCoverageDiff(args []string) {
+func runCoverageDiff(args []string) int {
 	fs := newFlagSet("coverage diff")
 	dataDir := fs.String("data-dir", "", "Data directory")
 	projectFlag := fs.String("project", "", "Project vault")
@@ -164,47 +167,49 @@ func runCoverageDiff(args []string) {
 	formatFlag := fs.String("format", "auto", "Optional profile format when --profile is set: auto, go, or lcov")
 	limitFlag := fs.Int("limit", 10, "Maximum recent snapshots to include (1..50)")
 	asJSON := fs.Bool("json", false, "Emit coverage diff summary as JSON")
-	parseFlagsOrExit(fs, args, "Usage: coppermind coverage diff [--base-ref <ref>] [--scope <scope>] [--scope-mode exact|ancestors|subtree|lineage|all] [--repo <dir>] [--profile <path>] [--json]\n\nInspect latest coverage delta vs. baseline/prev and diff-line coverage.")
+	if code := parseFlagsOrExit(fs, args, "Usage: coppermind coverage diff [--base-ref <ref>] [--scope <scope>] [--scope-mode exact|ancestors|subtree|lineage|all] [--repo <dir>] [--profile <path>] [--json]\n\nInspect latest coverage delta vs. baseline/prev and diff-line coverage."); code >= 0 {
+		return code
+	}
 
 	if fs.NArg() > 0 {
-		exitError(ExitUsage, "TOO_MANY_ARGUMENTS", fmt.Sprintf("unexpected positional argument %q", fs.Arg(0)), "Run 'coppermind coverage diff --help' for usage.", *asJSON)
+		return exitError(ExitUsage, "TOO_MANY_ARGUMENTS", fmt.Sprintf("unexpected positional argument %q", fs.Arg(0)), "Run 'coppermind coverage diff --help' for usage.", *asJSON)
 	}
 	fmtMode := coverage.CoverageFormat(strings.ToLower(strings.TrimSpace(*formatFlag)))
 	switch fmtMode {
 	case "", coverage.FormatAuto, coverage.FormatGo, coverage.FormatLCOV:
 	default:
-		exitError(ExitUsage, "INVALID_FORMAT", fmt.Sprintf("unsupported coverage format %q", *formatFlag), "Use --format auto, go, or lcov.", *asJSON)
+		return exitError(ExitUsage, "INVALID_FORMAT", fmt.Sprintf("unsupported coverage format %q", *formatFlag), "Use --format auto, go, or lcov.", *asJSON)
 	}
 
 	scMode, mErr := scope.ParseMode(*scopeModeFlag)
 	if mErr != nil {
-		exitError(ExitUsage, "INVALID_SCOPE_MODE", mErr.Error(), "Use exact, ancestors, subtree, lineage, or all.", *asJSON)
+		return exitError(ExitUsage, "INVALID_SCOPE_MODE", mErr.Error(), "Use exact, ancestors, subtree, lineage, or all.", *asJSON)
 	}
 	resolvedScope, _, scErr := coverage.ResolveScopeAndGit(context.Background(), *scopeFlag, strings.TrimSpace(*repoFlag))
 	if scErr != nil {
-		exitError(ExitUsage, "INVALID_SCOPE", scErr.Error(), "Scopes must be slash-delimited lowercase segments.", *asJSON)
+		return exitError(ExitUsage, "INVALID_SCOPE", scErr.Error(), "Scopes must be slash-delimited lowercase segments.", *asJSON)
 	}
 
 	mgr, _, err := initManager(*dataDir, *projectFlag)
 	if err != nil {
-		exitForError(err, "", *asJSON)
+		return exitForError(err, "", *asJSON)
 	}
 	defer mgr.Close()
 
 	var allowScope func(string) bool
 	if pol, ok := mgr.Policy(); ok {
 		if !pol.ScopeAllowed(resolvedScope) {
-			exitForError(fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", brain.ErrPolicyDenied, resolvedScope), "", *asJSON)
+			return exitForError(fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", brain.ErrPolicyDenied, resolvedScope), "", *asJSON)
 		}
 		if scMode == scope.ModeAll && !pol.ScopeAllowed("") {
-			exitForError(fmt.Errorf("%w: scope_mode=all is denied under restricted allowed_vault_scopes", brain.ErrPolicyDenied), "", *asJSON)
+			return exitForError(fmt.Errorf("%w: scope_mode=all is denied under restricted allowed_vault_scopes", brain.ErrPolicyDenied), "", *asJSON)
 		}
 		allowScope = pol.ScopeAllowed
 	}
 
 	covStore, ok := mgr.Store().(storage.CoverageStore)
 	if !ok {
-		exitError(ExitRuntime, "UNSUPPORTED_BACKEND", "coverage queries require local SQLite WAL storage (Profile A)", "Use --profile local.", *asJSON)
+		return exitError(ExitRuntime, "UNSUPPORTED_BACKEND", "coverage queries require local SQLite WAL storage (Profile A)", "Use --profile local.", *asJSON)
 	}
 
 	summary, err := coverage.GetSummary(context.Background(), covStore, coverage.SummaryOptions{
@@ -218,14 +223,15 @@ func runCoverageDiff(args []string) {
 		Limit:       *limitFlag,
 	})
 	if err != nil {
-		exitForError(err, "", *asJSON)
+		return exitForError(err, "", *asJSON)
 	}
 
 	if *asJSON {
 		printJSON(summary)
-		return
+		return ExitOK
 	}
 	fmt.Print(formatCoverageSummaryText(summary))
+	return ExitOK
 }
 
 func formatCoverageSummaryText(s *coverage.CoverageSummary) string {

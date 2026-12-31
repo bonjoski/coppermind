@@ -10,18 +10,18 @@ import (
 	"github.com/bonjoski/coppermind/pkg/scope"
 )
 
-func runTests(args []string) {
+func runTests(args []string) int {
 	if len(args) == 0 || isActionHelp(args) {
 		printTestsHelp()
-		return
+		return ExitOK
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	subArgs := args[1:]
 	switch sub {
 	case "gaps":
-		runTestsGaps(subArgs)
+		return runTestsGaps(subArgs)
 	default:
-		exitError(
+		return exitError(
 			ExitUsage,
 			"UNKNOWN_ACTION",
 			fmt.Sprintf("unknown tests action: %q", args[0]),
@@ -40,7 +40,7 @@ func printTestsHelp() {
 	fmt.Println("  coppermind tests gaps --scope bonjoski/coppermind --limit 20")
 }
 
-func runTestsGaps(args []string) {
+func runTestsGaps(args []string) int {
 	fs := newFlagSet("tests gaps")
 	dataDir := fs.String("data-dir", "", "Data directory")
 	projectFlag := fs.String("project", "", "Project vault")
@@ -52,18 +52,20 @@ func runTestsGaps(args []string) {
 	asJSON := fs.Bool("json", false, "Emit test gap audit report as JSON")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
 	fs.BoolVar(quiet, "q", false, "Suppress non-essential output (alias)")
-	parseFlagsOrExit(fs, args, "Usage: coppermind tests gaps [--scope <scope>] [--scope-mode exact|ancestors|subtree|lineage|all] [--repo <dir>] [--limit 20] [--include-covered] [--json] [-q]\n\nAudit risk-weighted recurring-class regression test gaps across resolved CRITICAL/HIGH findings.")
+	if code := parseFlagsOrExit(fs, args, "Usage: coppermind tests gaps [--scope <scope>] [--scope-mode exact|ancestors|subtree|lineage|all] [--repo <dir>] [--limit 20] [--include-covered] [--json] [-q]\n\nAudit risk-weighted recurring-class regression test gaps across resolved CRITICAL/HIGH findings."); code >= 0 {
+		return code
+	}
 
 	if fs.NArg() > 0 {
-		exitError(ExitUsage, "TOO_MANY_ARGUMENTS", fmt.Sprintf("unexpected positional argument %q", fs.Arg(0)), "Run 'coppermind tests gaps --help' for usage.", *asJSON)
+		return exitError(ExitUsage, "TOO_MANY_ARGUMENTS", fmt.Sprintf("unexpected positional argument %q", fs.Arg(0)), "Run 'coppermind tests gaps --help' for usage.", *asJSON)
 	}
 	if *limitFlag < 1 || *limitFlag > 100 {
-		exitError(ExitUsage, "INVALID_LIMIT", fmt.Sprintf("limit must be between 1 and 100, got %d", *limitFlag), "Pass --limit between 1 and 100.", *asJSON)
+		return exitError(ExitUsage, "INVALID_LIMIT", fmt.Sprintf("limit must be between 1 and 100, got %d", *limitFlag), "Pass --limit between 1 and 100.", *asJSON)
 	}
 
 	scMode, mErr := scope.ParseMode(*scopeModeFlag)
 	if mErr != nil {
-		exitError(ExitUsage, "INVALID_SCOPE_MODE", mErr.Error(), "Use exact, ancestors, subtree, lineage, or all.", *asJSON)
+		return exitError(ExitUsage, "INVALID_SCOPE_MODE", mErr.Error(), "Use exact, ancestors, subtree, lineage, or all.", *asJSON)
 	}
 
 	explicitRepo := strings.TrimSpace(*repoFlag)
@@ -79,7 +81,7 @@ func runTestsGaps(args []string) {
 		var gitInfo coverage.GitRepoInfo
 		resolvedScope, gitInfo, scErr = coverage.ResolveScopeAndGit(context.Background(), explicitScope, explicitRepo)
 		if scErr != nil {
-			exitError(ExitUsage, "INVALID_SCOPE", scErr.Error(), "Scopes must be slash-delimited lowercase segments.", *asJSON)
+			return exitError(ExitUsage, "INVALID_SCOPE", scErr.Error(), "Scopes must be slash-delimited lowercase segments.", *asJSON)
 		}
 		if explicitRepo != "" {
 			repoRoot = explicitRepo
@@ -89,23 +91,23 @@ func runTestsGaps(args []string) {
 	} else {
 		resolvedScope, scErr = scope.Normalize(explicitScope)
 		if scErr != nil {
-			exitError(ExitUsage, "INVALID_SCOPE", scErr.Error(), "Scopes must be slash-delimited lowercase segments.", *asJSON)
+			return exitError(ExitUsage, "INVALID_SCOPE", scErr.Error(), "Scopes must be slash-delimited lowercase segments.", *asJSON)
 		}
 	}
 
 	mgr, _, err := initManager(*dataDir, *projectFlag)
 	if err != nil {
-		exitForError(err, "", *asJSON)
+		return exitForError(err, "", *asJSON)
 	}
 	defer mgr.Close()
 
 	var allowScope func(string) bool
 	if pol, ok := mgr.Policy(); ok {
 		if !pol.ScopeAllowed(resolvedScope) {
-			exitForError(fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", brain.ErrPolicyDenied, resolvedScope), "", *asJSON)
+			return exitForError(fmt.Errorf("%w: scope %q is not in allowed_vault_scopes", brain.ErrPolicyDenied, resolvedScope), "", *asJSON)
 		}
 		if scMode == scope.ModeAll && !pol.ScopeAllowed("") {
-			exitForError(fmt.Errorf("%w: scope_mode=all is denied under restricted allowed_vault_scopes", brain.ErrPolicyDenied), "", *asJSON)
+			return exitForError(fmt.Errorf("%w: scope_mode=all is denied under restricted allowed_vault_scopes", brain.ErrPolicyDenied), "", *asJSON)
 		}
 		allowScope = pol.ScopeAllowed
 	}
@@ -119,17 +121,18 @@ func runTestsGaps(args []string) {
 		IncludeCovered: *includeCovered,
 	})
 	if err != nil {
-		exitForError(err, "", *asJSON)
+		return exitForError(err, "", *asJSON)
 	}
 
 	if *asJSON {
 		printJSON(rep)
-		return
+		return ExitOK
 	}
 	if *quiet && rep.GapClustersCount == 0 {
-		return
+		return ExitOK
 	}
 	fmt.Print(formatTestGapsText(rep))
+	return ExitOK
 }
 
 func formatTestGapsText(rep *coverage.TestGapsReport) string {

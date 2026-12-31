@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -106,5 +107,41 @@ func TestFormatObservation_NilMetadata(t *testing.T) {
 	}
 	if !strings.Contains(formatted, "    Consider edge case with empty inputs") {
 		t.Errorf("expected content line in formatted output, got:\n%s", formatted)
+	}
+}
+
+func TestExecuteCLI_ExitCodes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("COPPERMIND_DATA_DIR", t.TempDir())
+	t.Setenv("COPPERMIND_OFFLINE", "")
+	if prevPolicy, hadPolicy := os.LookupEnv("BONJOSKI_POLICY_COPPERMIND"); hadPolicy {
+		_ = os.Unsetenv("BONJOSKI_POLICY_COPPERMIND")
+		t.Cleanup(func() { _ = os.Setenv("BONJOSKI_POLICY_COPPERMIND", prevPolicy) })
+	}
+	t.Chdir(t.TempDir())
+
+	if code := executeCLI(nil); code != ExitOK {
+		t.Fatalf("expected ExitOK for empty args, got %d", code)
+	}
+	if code := executeCLI([]string{"version", "-q"}); code != ExitOK {
+		t.Fatalf("expected ExitOK for version -q, got %d", code)
+	}
+	if code := executeCLI([]string{"nonexistent-subcommand", "--json"}); code != ExitUsage {
+		t.Fatalf("expected ExitUsage for unknown command, got %d", code)
+	}
+	if code := executeCLI([]string{"--unknown-global-flag", "--json"}); code != ExitUsage {
+		t.Fatalf("expected ExitUsage for unknown flag, got %d", code)
+	}
+	if code := executeCLI([]string{"--offline", "radar", "sync", "--enable", "--json"}); code != ExitPolicyBlocked {
+		t.Fatalf("expected ExitPolicyBlocked for offline radar sync --enable, got %d", code)
+	}
+	if code := executeCLI([]string{"capsule", "inspect"}); code != ExitUsage {
+		t.Fatalf("expected ExitUsage for capsule inspect without path, got %d", code)
+	}
+	if code := executeCLI([]string{"capsule", "merge"}); code != ExitUsage {
+		t.Fatalf("expected ExitUsage for capsule merge without path, got %d", code)
+	}
+	if code := executeCLI([]string{"capsule", "export", "--data-dir", t.TempDir(), "--scope", "bonjoski/demo", "--scope-mode", "invalid-mode"}); code != ExitUsage {
+		t.Fatalf("expected ExitUsage for capsule export cartridge path with invalid scope-mode, got %d", code)
 	}
 }
