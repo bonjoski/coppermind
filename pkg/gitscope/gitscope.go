@@ -1,11 +1,19 @@
 package gitscope
 
 import (
-	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultDetectTimeout = 5 * time.Second
+	gitCmdWaitDelay      = 2 * time.Second
 )
 
 // GitContext encapsulates detected git repository context.
@@ -48,49 +56,74 @@ func hasGitMarker(dir string) bool {
 
 // Detect inspects dir (or current directory if empty) for git repository metadata.
 func Detect(dir string) GitContext {
-	ctx := GitContext{IsGit: false}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultDetectTimeout)
+	defer cancel()
+	return DetectContext(ctx, dir)
+}
+
+// DetectContext inspects dir (or current directory if empty) for git repository metadata
+// using the provided context for cancellation and timeout bounds.
+func DetectContext(ctx context.Context, dir string) GitContext {
+	res := GitContext{IsGit: false}
+	if ctx.Err() != nil {
+		return res
+	}
 	if !hasGitMarker(dir) {
-		return ctx
+		return res
 	}
 
 	// 1. Get repository top-level directory
-	cmd := exec.Command("git", "rev-parse", "--show-toplevel")
-	if dir != "" {
-		cmd.Dir = dir
-	}
-	out, err := cmd.Output()
-	if err != nil {
-		return ctx
-	}
-	repoPath := strings.TrimSpace(string(out))
-	if repoPath == "" {
-		return ctx
+	repoPath, err := runGit(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil || repoPath == "" {
+		return res
 	}
 
-	ctx.IsGit = true
-	ctx.RepoPath = repoPath
-	ctx.RepoName = filepath.Base(repoPath)
+	res.IsGit = true
+	res.RepoPath = repoPath
+	res.RepoName = filepath.Base(repoPath)
 
 	// 2. Get active branch or detached HEAD
-	cmd = exec.Command("git", "branch", "--show-current")
-	cmd.Dir = repoPath
-	if out, err := cmd.Output(); err == nil && len(bytes.TrimSpace(out)) > 0 {
-		ctx.Branch = strings.TrimSpace(string(out))
-	} else {
+	if branch, err := runGit(ctx, repoPath, "branch", "--show-current"); err == nil && branch != "" {
+		res.Branch = branch
+	} else if ctx.Err() == nil {
 		// Fallback for detached HEAD
-		cmd = exec.Command("git", "rev-parse", "--abbrev-ref", "HEAD")
-		cmd.Dir = repoPath
-		if out, err := cmd.Output(); err == nil {
-			ctx.Branch = strings.TrimSpace(string(out))
+		if branch, err := runGit(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+			res.Branch = branch
 		}
 	}
 
 	// 3. Get latest commit SHA
-	cmd = exec.Command("git", "rev-parse", "HEAD")
-	cmd.Dir = repoPath
-	if out, err := cmd.Output(); err == nil {
-		ctx.Commit = strings.TrimSpace(string(out))
+	if ctx.Err() == nil {
+		if commit, err := runGit(ctx, repoPath, "rev-parse", "HEAD"); err == nil {
+			res.Commit = commit
+		}
 	}
 
-	return ctx
+	return res
+}
+
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	// #nosec G204 -- fixed "git" executable with internal literal subcommands
+	cmd := exec.CommandContext(ctx, "git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if runtime.GOOS == "windows" {
+			return cmd.Process.Kill()
+		}
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = gitCmdWaitDelay
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
 }

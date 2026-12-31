@@ -1,7 +1,12 @@
 package gitscope_test
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/bonjoski/coppermind/pkg/gitscope"
 )
@@ -27,5 +32,48 @@ func TestDetect_NonGitDirectory(t *testing.T) {
 	ctx := gitscope.Detect(tmp)
 	if ctx.IsGit {
 		t.Errorf("expected temp directory to not be a git repository")
+	}
+}
+
+func TestDetectContext_Canceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	res := gitscope.DetectContext(ctx, ".")
+	if res.IsGit {
+		t.Errorf("expected IsGit=false when context is already canceled")
+	}
+}
+
+func TestDetectContext_TimeoutReapsProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+
+	repoDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+
+	binDir := t.TempDir()
+	fakeGit := filepath.Join(binDir, "git")
+	script := "#!/bin/sh\nexec /bin/sleep 10\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake git: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	res := gitscope.DetectContext(ctx, repoDir)
+	elapsed := time.Since(start)
+
+	if res.IsGit {
+		t.Errorf("expected IsGit=false on timed-out git probe")
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("expected timed-out git probe to be reaped by SIGTERM before WaitDelay, took %v", elapsed)
 	}
 }
