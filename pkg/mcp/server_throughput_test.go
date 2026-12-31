@@ -24,7 +24,7 @@ func TestGetManagerForProjectReusesWarmDefaultProject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	warmMgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
 	srv := NewServer(warmMgr, &bytes.Buffer{})
@@ -124,7 +124,7 @@ func TestPresetGate2AndDeltaRoundCircuitBreaker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
 	srv := NewServer(mgr, &bytes.Buffer{})
@@ -226,7 +226,7 @@ func TestGetManagerForProjectNilOpenerReturnsError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
 	srv := NewServer(mgr, &bytes.Buffer{})
@@ -266,7 +266,7 @@ func TestGetManagerForProjectNilStoreFromOpenerReturnsError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
 	srv := NewServer(mgr, &bytes.Buffer{})

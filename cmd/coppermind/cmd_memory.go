@@ -63,7 +63,7 @@ func runRemember(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	authorRole := strings.TrimSpace(*role)
 	if authorRole == "" {
@@ -208,7 +208,7 @@ func runRecall(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	if activeEPVPSet && activeEPVPPolicy.MaxRecallLimit > 0 && *limit > activeEPVPPolicy.MaxRecallLimit {
 		*limit = activeEPVPPolicy.MaxRecallLimit
@@ -248,9 +248,9 @@ func runRecall(args []string) int {
 			}
 		}
 		mentorLens := lenses.NewSQLiteMentorLens(mgr.Store(), embedding.NewLocalHashEmbedder(128))
-		nudges, err := mentorLens.MatchContextScoped(context.Background(), query, sdks, resolvedScope, scMode, allowScope, *limit)
-		if err != nil {
-			return exitForError(err, "", *asJSON)
+		nudges, mErr := mentorLens.MatchContextScoped(context.Background(), query, sdks, resolvedScope, scMode, allowScope, *limit)
+		if mErr != nil {
+			return exitForError(mErr, "", *asJSON)
 		}
 		if *asJSON {
 			if nudges == nil {
@@ -273,14 +273,14 @@ func runRecall(args []string) int {
 	// Fast-path: PO & Requirements Lens
 	if strings.EqualFold(strings.TrimSpace(*lensName), "requirements") || strings.EqualFold(strings.TrimSpace(*lensName), "po-mentor") {
 		reqLens := lenses.NewSQLiteRequirementsLens(mgr.Store(), embedding.NewLocalHashEmbedder(128))
-		criteria, err := reqLens.SuggestCriteriaContext(context.Background(), query, nil, *limit)
-		if err != nil {
-			return exitForError(err, "", *asJSON)
+		criteria, cErr := reqLens.SuggestCriteriaContext(context.Background(), query, nil, *limit)
+		if cErr != nil {
+			return exitForError(cErr, "", *asJSON)
 		}
 		if *asJSON {
-			out, err := lenses.FormatRequirementsJSON(criteria, *showWhy)
-			if err != nil {
-				return exitForError(err, "", true)
+			out, fmtErr := lenses.FormatRequirementsJSON(criteria, *showWhy)
+			if fmtErr != nil {
+				return exitForError(fmtErr, "", true)
 			}
 			fmt.Println(out)
 			return ExitOK

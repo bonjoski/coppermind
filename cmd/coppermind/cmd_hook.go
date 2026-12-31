@@ -190,7 +190,7 @@ Actions:
 		if err != nil {
 			return exitForError(err, "", *jsonOut)
 		}
-		defer mgr.Close()
+		defer func() { _ = mgr.Close() }()
 
 		repoName := filepath.Base(repoRoot)
 		obs, err := mgr.ListObservations(context.Background(), repoName, "", "open", "high", 10)
@@ -235,7 +235,7 @@ func runHookIngestCommit(repoRoot string, dataDir, project string, jsonOut bool)
 	if err != nil {
 		return exitForError(err, "", jsonOut)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	lensCfg, cfgErr := lenses.LoadConfig("")
 	if cfgErr != nil || lensCfg == nil {

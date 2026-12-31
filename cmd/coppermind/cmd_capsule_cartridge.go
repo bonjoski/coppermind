@@ -34,7 +34,7 @@ func runCapsuleCartridgePack(args []string) int {
 	if err != nil {
 		return exitForError(err, "", false)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	capStore, ok := mgr.Store().(storage.CartridgeStore)
 	if !ok {
@@ -156,7 +156,7 @@ func runCapsuleCartridgeMerge(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	res, err := capsule.MergeCartridge(context.Background(), mgr, inPath, capsule.CartridgeMergeOptions{
 		RequiredPubKey: pub,

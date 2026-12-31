@@ -111,7 +111,7 @@ func (s *Server) prepareLensBundle(ctx context.Context, input lensPrepareInput, 
 		}
 	}
 
-	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, input.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -458,7 +458,7 @@ func (s *Server) callLensSubmit(ctx context.Context, args json.RawMessage, meta 
 		}
 	}
 
-	mgr, cleanup, err := s.getManagerForProject(projectForMgr)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, projectForMgr)
 	if err != nil {
 		return nil, err
 	}
@@ -526,7 +526,7 @@ func decodeFindingsJSONArg(raw json.RawMessage) (string, error) {
 	if strings.HasPrefix(trimmed, `"`) {
 		var str string
 		if err := json.Unmarshal(raw, &str); err != nil {
-			return "", fmt.Errorf("%w: %v", lenses.ErrInvalidFindingsJSON, err)
+			return "", fmt.Errorf("%w: %w", lenses.ErrInvalidFindingsJSON, err)
 		}
 		return str, nil
 	}

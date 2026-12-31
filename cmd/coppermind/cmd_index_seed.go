@@ -84,7 +84,7 @@ func runSeed(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	var count int
 	if info.IsDir() {
@@ -198,7 +198,7 @@ func runIndex(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	if !*quiet && !*asJSON {
 		fmt.Printf("🔍 Indexing codebase at %q into vault %q (category: %q)...\n", *targetDir, activeProj, *category)
@@ -209,7 +209,7 @@ func runIndex(args []string) int {
 		DisableTTY: *noProgress || *asJSON,
 		Quiet:      *quiet || *asJSON,
 	})
-	defer meter.Close()
+	defer func() { _ = meter.Close() }()
 
 	stats, err := indexer.IndexDirectory(context.Background(), mgr, *targetDir, indexer.IndexOptions{
 		Category:        *category,

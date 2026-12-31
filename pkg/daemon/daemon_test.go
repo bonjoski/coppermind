@@ -32,7 +32,7 @@ func TestDaemon_UnixDomainSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to init store: %v", err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	embedder := embedding.NewLocalHashEmbedder(128)
 	sp := scratchpad.NewMemoryScratchpad()
@@ -45,7 +45,7 @@ func TestDaemon_UnixDomainSocket(t *testing.T) {
 	if err := d.Start(ctx); err != nil {
 		t.Fatalf("failed to start daemon: %v", err)
 	}
-	defer d.Stop()
+	defer func() { _ = d.Stop() }()
 
 	// Connect to Unix domain socket
 	conn, err := net.Dial("unix", sockPath)
@@ -118,7 +118,7 @@ func TestDaemon_TCPListener(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to init store: %v", err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	embedder := embedding.NewLocalHashEmbedder(128)
 	sp := scratchpad.NewMemoryScratchpad()
@@ -131,7 +131,7 @@ func TestDaemon_TCPListener(t *testing.T) {
 	if err := d.Start(ctx); err != nil {
 		t.Fatalf("failed to start daemon: %v", err)
 	}
-	defer d.Stop()
+	defer func() { _ = d.Stop() }()
 
 	// Give listener a moment to bind
 	time.Sleep(10 * time.Millisecond)
@@ -181,14 +181,14 @@ func TestDaemonSetProjectStoreOpenerConcurrentSafe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
 	d := daemon.NewDaemon(daemon.Config{TCPAddr: "127.0.0.1:0"}, mgr, nil, nil)
 	if err := d.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer d.Stop()
+	defer func() { _ = d.Stop() }()
 
 	var wg sync.WaitGroup
 	for i := range 8 {
@@ -231,23 +231,23 @@ func TestDaemonPropagatesDefaultProjectToMCPServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
 	d := daemon.NewDaemon(daemon.Config{TCPAddr: "127.0.0.1:0"}, mgr, nil, nil)
 	d.SetDefaultProject("github")
 	// Deliberately leave projectStoreOpener nil: calls targeting the warm defaultProject must succeed,
 	// while calls targeting a different project must fail closed with COPPERMIND_STORE_OPENER_MISSING.
-	if err := d.Start(ctx); err != nil {
+	if err = d.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer d.Stop()
+	defer func() { _ = d.Stop() }()
 
 	conn, err := net.DialTimeout("tcp", d.BoundTCPAddr(), time.Second)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 
 	if _, err := conn.Write([]byte("AUTH " + d.AuthToken() + "\n")); err != nil {

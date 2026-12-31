@@ -63,7 +63,7 @@ func runIngestFlightdeck(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	res, err := flightdeck.IngestTrace(context.Background(), mgr, tracePath, flightdeck.IngestOptions{
 		SessionID: *session,
@@ -194,7 +194,7 @@ func runIngestDebrief(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	opts := digest.IngestOptions{
 		SessionID:   *session,

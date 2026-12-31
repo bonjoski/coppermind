@@ -1,6 +1,7 @@
 package project
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -64,12 +65,22 @@ func NewManager(rootDataDir string) *Manager {
 // 4. Configured active project in config.json
 // 5. Existing legacy "github" vault if present on disk, otherwise clean-slate "default"
 func (m *Manager) ResolveProject(explicit string) (string, string, error) {
-	return m.ResolveProjectWithCwd(explicit, "")
+	return m.ResolveProjectWithCwdContext(context.Background(), explicit, "")
+}
+
+// ResolveProjectContext is the context-aware variant of ResolveProject.
+func (m *Manager) ResolveProjectContext(ctx context.Context, explicit string) (string, string, error) {
+	return m.ResolveProjectWithCwdContext(ctx, explicit, "")
 }
 
 // ResolveProjectWithCwd resolves the active project vault using an explicit working directory
 // for ambient git detection (defaults to process cwd when empty).
 func (m *Manager) ResolveProjectWithCwd(explicit, cwd string) (string, string, error) {
+	return m.ResolveProjectWithCwdContext(context.Background(), explicit, cwd)
+}
+
+// ResolveProjectWithCwdContext is the context-aware variant of ResolveProjectWithCwd.
+func (m *Manager) ResolveProjectWithCwdContext(ctx context.Context, explicit, cwd string) (string, string, error) {
 	projectName := strings.TrimSpace(explicit)
 
 	if projectName == "" {
@@ -78,7 +89,7 @@ func (m *Manager) ResolveProjectWithCwd(explicit, cwd string) (string, string, e
 
 	if projectName == "" {
 		// Ambient Git context check
-		gitCtx := gitscope.Detect(cwd)
+		gitCtx := gitscope.DetectContext(ctx, cwd)
 		if gitCtx.IsGit {
 			projectName = "github"
 		}
@@ -107,8 +118,8 @@ func (m *Manager) ResolveProjectWithCwd(explicit, cwd string) (string, string, e
 		projectName = "default"
 	}
 
-	if !validProjectNameRegex.MatchString(projectName) {
-		return "", "", fmt.Errorf("invalid project name %q: must match %s", projectName, validProjectNameRegex.String())
+	if err := ValidateProjectName(projectName); err != nil {
+		return "", "", err
 	}
 
 	projectDir := filepath.Join(m.rootDataDir, "projects", projectName)
@@ -200,8 +211,8 @@ func (m *Manager) ListProjects() ([]ProjectInfo, error) {
 // CreateProject provisions a new isolated project vault.
 func (m *Manager) CreateProject(name string) (ProjectInfo, error) {
 	name = strings.TrimSpace(name)
-	if !validProjectNameRegex.MatchString(name) {
-		return ProjectInfo{}, fmt.Errorf("invalid project name %q", name)
+	if err := ValidateProjectName(name); err != nil {
+		return ProjectInfo{}, err
 	}
 
 	projectDir := filepath.Join(m.rootDataDir, "projects", name)
@@ -220,8 +231,8 @@ func (m *Manager) CreateProject(name string) (ProjectInfo, error) {
 // SetCurrentProject sets the active project in config.json.
 func (m *Manager) SetCurrentProject(name string) error {
 	name = strings.TrimSpace(name)
-	if !validProjectNameRegex.MatchString(name) {
-		return fmt.Errorf("invalid project name %q", name)
+	if err := ValidateProjectName(name); err != nil {
+		return err
 	}
 
 	// Ensure vault directory exists
@@ -261,11 +272,24 @@ func (m *Manager) RootDataDir() string {
 	return m.rootDataDir
 }
 
+// ValidateProjectName ensures a project vault name matches the strict allowlist
+// and cannot escape the projects directory.
+func ValidateProjectName(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "." || trimmed == ".." || !validProjectNameRegex.MatchString(trimmed) {
+		return fmt.Errorf("invalid project name %q: must match %s", name, validProjectNameRegex.String())
+	}
+	return nil
+}
+
 // DeleteProject deletes an isolated project vault.
 func (m *Manager) DeleteProject(name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" || name == "github" || name == "default" {
 		return fmt.Errorf("cannot delete protected default project %q", name)
+	}
+	if err := ValidateProjectName(name); err != nil {
+		return err
 	}
 
 	projectDir := filepath.Join(m.rootDataDir, "projects", name)

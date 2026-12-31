@@ -26,7 +26,7 @@ func (s *Server) callConsolidatePrepare(ctx context.Context, args json.RawMessag
 			return nil, fmt.Errorf("invalid arguments: %w", err)
 		}
 	}
-	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, input.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +66,7 @@ func (s *Server) callConsolidateSubmit(ctx context.Context, args json.RawMessage
 	if err != nil {
 		return nil, err
 	}
-	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, input.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +115,7 @@ func (s *Server) callDigestPrepare(ctx context.Context, args json.RawMessage, me
 		}
 		scMode = parsed
 	}
-	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, input.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +166,7 @@ func (s *Server) callDigestSubmit(ctx context.Context, args json.RawMessage, met
 	}
 	rawJSON, err := decodeFindingsJSONArg(input.DigestJSON)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", digest.ErrInvalidDigestJSON, err)
+		return nil, fmt.Errorf("%w: %w", digest.ErrInvalidDigestJSON, err)
 	}
 
 	persist := true
@@ -199,7 +199,7 @@ func (s *Server) callDigestSubmit(ctx context.Context, args json.RawMessage, met
 		}
 	}
 
-	mgr, cleanup, err := s.getManagerForProject(projectForMgr)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, projectForMgr)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +243,7 @@ func (s *Server) callMentorDistill(ctx context.Context, args json.RawMessage) (*
 		scMode = parsed
 	}
 
-	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, input.Project)
 	if err != nil {
 		return nil, err
 	}

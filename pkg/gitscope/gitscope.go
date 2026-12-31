@@ -62,11 +62,20 @@ func Detect(dir string) GitContext {
 }
 
 // DetectContext inspects dir (or current directory if empty) for git repository metadata
-// using the provided context for cancellation and timeout bounds.
+// using the provided context for cancellation and timeout bounds. When ctx has no deadline
+// (or exceeds defaultDetectTimeout), defaultDetectTimeout is applied fail-safely.
 func DetectContext(ctx context.Context, dir string) GitContext {
 	res := GitContext{IsGit: false}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if ctx.Err() != nil {
 		return res
+	}
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > defaultDetectTimeout {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultDetectTimeout)
+		defer cancel()
 	}
 	if !hasGitMarker(dir) {
 		return res

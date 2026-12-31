@@ -67,7 +67,7 @@ Distill recurring resolved CRITICAL/HIGH observations (>=2 distinct occurrences)
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	rep, err := lenses.DistillMentors(context.Background(), mgr, lenses.DistillMentorsOptions{
 		Project:        vaultName,
@@ -299,7 +299,7 @@ func runRequirements(args []string) int {
 		if info, statErr := os.Stat(dbPath); statErr == nil && !info.IsDir() {
 			if st, openErr := sqlite.NewSQLiteStore(dbPath); openErr == nil {
 				store = st
-				defer st.Close()
+				defer func() { _ = st.Close() }()
 			}
 		}
 	}

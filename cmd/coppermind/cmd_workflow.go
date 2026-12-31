@@ -45,7 +45,7 @@ func runBrief(args []string) int {
 	if err != nil {
 		return exitForError(err, "", useJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	var detectedSDKs []string
 	if strings.TrimSpace(*sdksFlag) != "" {
@@ -123,7 +123,7 @@ Actions:
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	inboxStore, ok := mgr.Store().(storage.InboxStore)
 	if !ok {
@@ -240,7 +240,7 @@ Actions:
 	if err != nil {
 		return exitForError(err, "", false)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	ev, err := lenses.NewDefaultHostEvaluator(mgr, activeProj, lenses.DefaultConfig())
 	if err != nil {

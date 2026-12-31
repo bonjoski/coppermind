@@ -114,7 +114,7 @@ Actions:
 		if err != nil {
 			return exitForError(err, "", *asJSON)
 		}
-		defer mgr.Close()
+		defer func() { _ = mgr.Close() }()
 
 		ctx := context.Background()
 		if !*quiet && !*asJSON {
@@ -316,7 +316,7 @@ Actions:
 		if err != nil {
 			return exitForError(err, "", false)
 		}
-		defer mgr.Close()
+		defer func() { _ = mgr.Close() }()
 
 		accessor, ok := mgr.Store().(capsule.SQLiteAccessor)
 		if !ok {
@@ -364,7 +364,7 @@ Actions:
 		if err != nil {
 			return exitForError(err, "", *asJSON)
 		}
-		defer mgr.Close()
+		defer func() { _ = mgr.Close() }()
 
 		accessor, ok := mgr.Store().(capsule.SQLiteAccessor)
 		if !ok {
@@ -493,7 +493,7 @@ Actions:
 			if initErr != nil {
 				return exitForError(initErr, "", false)
 			}
-			defer mgr.Close()
+			defer func() { _ = mgr.Close() }()
 			accessor, ok := mgr.Store().(capsule.SQLiteAccessor)
 			if !ok {
 				return exitError(ExitRuntime, "UNSUPPORTED_BACKEND", "mentor capsules require local SQLite WAL storage", "", false)

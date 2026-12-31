@@ -18,11 +18,11 @@ var (
 )
 
 func printUsage() {
-	fmt.Fprint(os.Stdout, RenderRootUsage())
+	_, _ = fmt.Fprint(os.Stdout, RenderRootUsage())
 }
 
 func printFullUsage() {
-	fmt.Fprint(os.Stdout, RenderFullUsage())
+	_, _ = fmt.Fprint(os.Stdout, RenderFullUsage())
 }
 
 func getDBPath(dataDir, explicitProject string) string {

@@ -35,7 +35,7 @@ func runVerify(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	targetSession := *session
 	if targetSession == "" {
@@ -116,7 +116,7 @@ func runVacuum(args []string) int {
 		if fi, sErr := os.Stat(vCtx.DBPath); sErr == nil {
 			dbBytes = fi.Size()
 			if db, dErr := sql.Open("sqlite", vCtx.DBPath+"?mode=ro&_pragma=busy_timeout(2000)"); dErr == nil {
-				_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE expires_at IS NOT NULL AND expires_at <= ?", time.Now().Unix()).Scan(&expiredCount)
+				_ = db.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM memory_nodes WHERE expires_at IS NOT NULL AND expires_at <= ?", time.Now().Unix()).Scan(&expiredCount)
 				_ = db.Close()
 			}
 		}
@@ -141,7 +141,7 @@ func runVacuum(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	purged, err := mgr.PurgeExpired(context.Background())
 	if err != nil {

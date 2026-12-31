@@ -173,13 +173,13 @@ func runDispatch(args []string) int {
 	if err != nil {
 		return exitForError(err, "", false)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	broker, err := initBroker()
 	if err != nil {
 		return exitForError(err, "", false)
 	}
-	defer broker.Close()
+	defer func() { _ = broker.Close() }()
 
 	rtr := initRouter()
 	cw := worker.NewCognitiveWorker(broker, mgr, rtr)
@@ -211,8 +211,8 @@ func runDispatch(args []string) int {
 		engine := lenses.NewEngine(lensCfg, broker, mgr, rtr, activeProj, nil)
 		cw.SetLensEngine(engine)
 
-		if err := cw.Start(ctx); err != nil {
-			return exitForError(err, "", false)
+		if sErr := cw.Start(ctx); sErr != nil {
+			return exitForError(sErr, "", false)
 		}
 		defer cw.Stop()
 

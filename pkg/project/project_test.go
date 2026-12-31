@@ -72,6 +72,8 @@ func TestADV_ProjectNamePathTraversal(t *testing.T) {
 	pm := project.NewManager(tmpDir)
 
 	maliciousNames := []string{
+		".",
+		"..",
 		"../escape",
 		"../../etc/passwd",
 		"/tmp/evil",

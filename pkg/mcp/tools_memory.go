@@ -34,13 +34,13 @@ func (s *Server) callRemember(ctx context.Context, args json.RawMessage) (*ToolC
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
 
-	gitCtx := gitscope.Detect("")
+	gitCtx := gitscope.DetectContext(ctx, "")
 	resolvedScope, err := scope.Resolve(input.Scope, "", gitCtx.RepoPath)
 	if err != nil {
 		return nil, fmt.Errorf("validation failed: %w", err)
 	}
 
-	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, input.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +113,7 @@ func (s *Server) callRecall(ctx context.Context, args json.RawMessage, meta *Too
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
 
-	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, input.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +165,7 @@ func (s *Server) callRecall(ctx context.Context, args json.RawMessage, meta *Too
 
 	// Fast-path: Mentor Cognitive Lens (sub-5ms lock-free WAL read, hard ceiling 2 cards, <=120 tokens/nudge)
 	if strings.EqualFold(strings.TrimSpace(input.Lens), "mentor") {
-		gitCtx := gitscope.Detect("")
+		gitCtx := gitscope.DetectContext(ctx, "")
 		resolvedScope, scErr := scope.Resolve(input.Scope, "", gitCtx.RepoPath)
 		if scErr != nil {
 			return nil, fmt.Errorf("validation failed: %w", scErr)
@@ -198,13 +198,13 @@ func (s *Server) callRecall(ctx context.Context, args json.RawMessage, meta *Too
 			}
 			mentorLens = lenses.NewSQLiteMentorLens(st, embedding.NewLocalHashEmbedder(128))
 		}
-		nudges, err := mentorLens.MatchContextScoped(ctx, input.Query, input.DetectedSDKs, resolvedScope, scMode, allowScope, input.Limit)
-		if err != nil {
-			return nil, err
+		nudges, mErr := mentorLens.MatchContextScoped(ctx, input.Query, input.DetectedSDKs, resolvedScope, scMode, allowScope, input.Limit)
+		if mErr != nil {
+			return nil, mErr
 		}
-		sc, err := maybeEmitReceipt("mentor", len(nudges))
-		if err != nil {
-			return nil, err
+		sc, rErr := maybeEmitReceipt("mentor", len(nudges))
+		if rErr != nil {
+			return nil, rErr
 		}
 		if len(nudges) == 0 {
 			return &ToolCallResult{
@@ -236,13 +236,13 @@ func (s *Server) callRecall(ctx context.Context, args json.RawMessage, meta *Too
 			}
 			triggers = append(triggers, parsed...)
 		}
-		criteria, err := reqLens.SuggestCriteriaContext(ctx, input.Query, triggers, input.Limit)
-		if err != nil {
-			return nil, err
+		criteria, cErr := reqLens.SuggestCriteriaContext(ctx, input.Query, triggers, input.Limit)
+		if cErr != nil {
+			return nil, cErr
 		}
-		sc, err := maybeEmitReceipt("requirements", len(criteria))
-		if err != nil {
-			return nil, err
+		sc, rErr := maybeEmitReceipt("requirements", len(criteria))
+		if rErr != nil {
+			return nil, rErr
 		}
 		return &ToolCallResult{
 			Content:           []TextContent{{Type: "text", Text: lenses.FormatRequirementsMarkdown(criteria, input.IncludeWhy)}},
@@ -261,14 +261,14 @@ func (s *Server) callRecall(ctx context.Context, args json.RawMessage, meta *Too
 
 	var createdAfter, createdBefore *time.Time
 	if strings.TrimSpace(input.Since) != "" {
-		t, pErr := brain.ResolveTemporalBound(input.Since, "", time.Now().UTC())
+		t, pErr := brain.ResolveTemporalBoundContext(ctx, input.Since, "", time.Now().UTC())
 		if pErr != nil {
 			return nil, fmt.Errorf("validation failed: %w", pErr)
 		}
 		createdAfter = &t
 	}
 	if strings.TrimSpace(input.Before) != "" {
-		t, pErr := brain.ResolveTemporalBound(input.Before, "", time.Now().UTC())
+		t, pErr := brain.ResolveTemporalBoundContext(ctx, input.Before, "", time.Now().UTC())
 		if pErr != nil {
 			return nil, fmt.Errorf("validation failed: %w", pErr)
 		}
@@ -284,7 +284,7 @@ func (s *Server) callRecall(ctx context.Context, args json.RawMessage, meta *Too
 		}
 	}
 
-	gitCtx := gitscope.Detect("")
+	gitCtx := gitscope.DetectContext(ctx, "")
 	resolvedScope, scErr := scope.Resolve(input.Scope, "", gitCtx.RepoPath)
 	if scErr != nil {
 		return nil, fmt.Errorf("validation failed: %w", scErr)
@@ -341,7 +341,7 @@ func (s *Server) callRecall(ctx context.Context, args json.RawMessage, meta *Too
 		targetProj = "active"
 	}
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Found %d relevant memories in project vault %q:\n\n", len(results), targetProj))
+	fmt.Fprintf(&sb, "Found %d relevant memories in project vault %q:\n\n", len(results), targetProj)
 	for i, r := range results {
 		isLearning := r.Node.Category == "learning" ||
 			r.Node.Category == "architectural-learning" ||
@@ -364,15 +364,15 @@ func (s *Server) callRecall(ctx context.Context, args json.RawMessage, meta *Too
 		if r.Node.Scope != "" {
 			scopeBadge = " | scope:" + r.Node.Scope
 		}
-		sb.WriteString(fmt.Sprintf("%d. [Score: %.3f] [%s | %s%s | %s]\n",
-			i+1, r.Score, tierBadge, catBadge, scopeBadge, r.Node.Provenance))
+		fmt.Fprintf(&sb, "%d. [Score: %.3f] [%s | %s%s | %s]\n",
+			i+1, r.Score, tierBadge, catBadge, scopeBadge, r.Node.Provenance)
 		if len(r.GraphLinks) > 0 {
-			sb.WriteString(fmt.Sprintf("   [linked via: %s]\n", strings.Join(r.GraphLinks, ", ")))
+			fmt.Fprintf(&sb, "   [linked via: %s]\n", strings.Join(r.GraphLinks, ", "))
 		}
 		if isLearning {
 			sb.WriteString("   💡 ARCHITECTURAL LEARNING / INVARIANT:\n")
 		}
-		sb.WriteString(fmt.Sprintf("   %s\n", r.Node.Content))
+		fmt.Fprintf(&sb, "   %s\n", r.Node.Content)
 		if len(r.Observations) > 0 {
 			synthesizerObs := 0
 			for _, obs := range r.Observations {
@@ -381,13 +381,13 @@ func (s *Server) callRecall(ctx context.Context, args json.RawMessage, meta *Too
 				}
 			}
 			if synthesizerObs > 0 {
-				sb.WriteString(fmt.Sprintf("   ↳ Synthesized Architectural Learnings (%d):\n", synthesizerObs))
+				fmt.Fprintf(&sb, "   ↳ Synthesized Architectural Learnings (%d):\n", synthesizerObs)
 			} else {
-				sb.WriteString(fmt.Sprintf("   ↳ Linked Observations (%d):\n", len(r.Observations)))
+				fmt.Fprintf(&sb, "   ↳ Linked Observations (%d):\n", len(r.Observations))
 			}
 			for _, obs := range r.Observations {
-				sb.WriteString(fmt.Sprintf("     • [%s] (%s): %s\n",
-					strings.ToUpper(obs.Severity), obs.SourceLens, obs.Content))
+				fmt.Fprintf(&sb, "     • [%s] (%s): %s\n",
+					strings.ToUpper(obs.Severity), obs.SourceLens, obs.Content)
 			}
 		}
 		sb.WriteString("\n")

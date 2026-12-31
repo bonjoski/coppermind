@@ -128,9 +128,19 @@ Actions:
 		if name == "" || name == "github" || name == "default" {
 			return exitError(ExitPolicyBlocked, "PROTECTED_VAULT", fmt.Sprintf("cannot delete protected default project %q", name), "", *asJSON)
 		}
-		vaultDir := filepath.Join(pm.RootDataDir(), "projects", name)
+		if err := project.ValidateProjectName(name); err != nil {
+			return exitError(ExitUsage, "INVALID_PROJECT_NAME", err.Error(), "Project names may contain only alphanumeric characters, '-', '_', and '.' (not '.' or '..').", *asJSON)
+		}
+		projectsRoot := filepath.Join(pm.RootDataDir(), "projects")
+		vaultDir := filepath.Join(projectsRoot, name)
 		if *dryRun {
-			_, statErr := os.Stat(vaultDir)
+			var statErr error
+			if root, rErr := os.OpenRoot(projectsRoot); rErr == nil {
+				_, statErr = root.Stat(name)
+				_ = root.Close()
+			} else {
+				statErr = rErr
+			}
 			if *asJSON {
 				printJSON(map[string]any{
 					"dry_run":   true,
@@ -245,7 +255,7 @@ func runStatus(args []string) int {
 		if mErr != nil {
 			return exitForError(mErr, "", *asJSON)
 		}
-		defer mgr.Close()
+		defer func() { _ = mgr.Close() }()
 		activeProj = clProj
 		c, cErr := mgr.Count(context.Background(), "")
 		if cErr != nil {
@@ -285,7 +295,8 @@ func runStatus(args []string) int {
 			if dErr != nil {
 				return exitForError(dErr, "", *asJSON)
 			}
-			_ = db.QueryRow("PRAGMA journal_mode").Scan(&journalMode)
+			qCtx := context.Background()
+			_ = db.QueryRowContext(qCtx, "PRAGMA journal_mode").Scan(&journalMode)
 			walMode = strings.EqualFold(journalMode, "wal")
 			if !walMode {
 				// immutable=1 reports "delete"; the persistent WAL flag lives in header bytes 18-19.
@@ -297,15 +308,15 @@ func runStatus(args []string) int {
 					_ = f.Close()
 				}
 			}
-			_ = db.QueryRow("PRAGMA user_version").Scan(&schemaVer)
-			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes").Scan(&total)
-			_ = db.QueryRow("SELECT COUNT(*) FROM pending_lens_tickets WHERE status = 'pending'").Scan(&vCtx.PendingInbox)
-			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE derived = 1 AND status = 'open'").Scan(&openObservations)
-			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE lifecycle_status = 'PROPOSED'").Scan(&vCtx.PendingProposals)
-			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE derived = 0 AND authority_tier = 'TIER_3_EPISODIC' AND (lifecycle_status = 'ACTIVE' OR lifecycle_status = '' OR lifecycle_status IS NULL)").Scan(&episodicAwaitingConsolidate)
-			_ = db.QueryRow("SELECT COUNT(*) FROM memory_nodes WHERE expires_at IS NOT NULL AND expires_at > 0 AND expires_at < ?", time.Now().UTC().UnixNano()).Scan(&vacuumableRecords)
+			_ = db.QueryRowContext(qCtx, "PRAGMA user_version").Scan(&schemaVer)
+			_ = db.QueryRowContext(qCtx, "SELECT COUNT(*) FROM memory_nodes").Scan(&total)
+			_ = db.QueryRowContext(qCtx, "SELECT COUNT(*) FROM pending_lens_tickets WHERE status = 'pending'").Scan(&vCtx.PendingInbox)
+			_ = db.QueryRowContext(qCtx, "SELECT COUNT(*) FROM memory_nodes WHERE derived = 1 AND status = 'open'").Scan(&openObservations)
+			_ = db.QueryRowContext(qCtx, "SELECT COUNT(*) FROM memory_nodes WHERE lifecycle_status = 'PROPOSED'").Scan(&vCtx.PendingProposals)
+			_ = db.QueryRowContext(qCtx, "SELECT COUNT(*) FROM memory_nodes WHERE derived = 0 AND authority_tier = 'TIER_3_EPISODIC' AND (lifecycle_status = 'ACTIVE' OR lifecycle_status = '' OR lifecycle_status IS NULL)").Scan(&episodicAwaitingConsolidate)
+			_ = db.QueryRowContext(qCtx, "SELECT COUNT(*) FROM memory_nodes WHERE expires_at IS NOT NULL AND expires_at > 0 AND expires_at < ?", time.Now().UTC().UnixNano()).Scan(&vacuumableRecords)
 			var rawFailures string
-			if qErr := db.QueryRow("SELECT value FROM vault_metadata WHERE key = ?", worker.FailureStatsMetadataKey).Scan(&rawFailures); qErr == nil && strings.TrimSpace(rawFailures) != "" {
+			if qErr := db.QueryRowContext(qCtx, "SELECT value FROM vault_metadata WHERE key = ?", worker.FailureStatsMetadataKey).Scan(&rawFailures); qErr == nil && strings.TrimSpace(rawFailures) != "" {
 				workerFailures = worker.DecodeFailureSummaries(rawFailures)
 			}
 			_ = db.Close()

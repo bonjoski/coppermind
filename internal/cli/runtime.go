@@ -111,12 +111,12 @@ func InitManager(dataDir, explicitProject string, pol epvp.Policy, polSet bool) 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		store, err := postgres.NewPostgresStore(ctx, postgres.Config{
+		store, pgErr := postgres.NewPostgresStore(ctx, postgres.Config{
 			URL:       pgURL,
 			Dimension: embedder.Dimension(),
 		})
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to open cluster postgres store: %w", err)
+		if pgErr != nil {
+			return nil, "", fmt.Errorf("failed to open cluster postgres store: %w", pgErr)
 		}
 
 		redisAddr := os.Getenv("COPPERMIND_REDIS_ADDR")

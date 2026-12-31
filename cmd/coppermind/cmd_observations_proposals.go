@@ -56,7 +56,7 @@ func runObservations(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	ctx := context.Background()
 
@@ -97,8 +97,8 @@ func runObservations(args []string) int {
 	}
 
 	if *resolveID != "" {
-		if err := mgr.ResolveObservation(ctx, *resolveID); err != nil {
-			return exitForError(err, "", *asJSON)
+		if rErr := mgr.ResolveObservation(ctx, *resolveID); rErr != nil {
+			return exitForError(rErr, "", *asJSON)
 		}
 		if *asJSON {
 			printJSON(map[string]any{"project": activeProj, "resolved": *resolveID})
@@ -163,23 +163,23 @@ func FormatObservation(node *brain.MemoryNode, index int) string {
 	if statusBadge == "" {
 		statusBadge = "OPEN"
 	}
-	sb.WriteString(fmt.Sprintf("[%d] %s (%s) — %s [ID: %s]\n", index, sevBadge, node.SourceLens, statusBadge, node.ID))
-	sb.WriteString(fmt.Sprintf("    Created: %s\n", node.CreatedAt.Format(time.RFC3339)))
+	fmt.Fprintf(&sb, "[%d] %s (%s) — %s [ID: %s]\n", index, sevBadge, node.SourceLens, statusBadge, node.ID)
+	fmt.Fprintf(&sb, "    Created: %s\n", node.CreatedAt.Format(time.RFC3339))
 	if len(node.ParentIDs) > 0 {
-		sb.WriteString(fmt.Sprintf("    Parent Memories: %s\n", strings.Join(node.ParentIDs, ", ")))
+		fmt.Fprintf(&sb, "    Parent Memories: %s\n", strings.Join(node.ParentIDs, ", "))
 	}
 	if node.Metadata != nil {
 		if node.Metadata["unverified_poc"] == "true" {
 			sb.WriteString("  ⚠️  [UNVERIFIED POC: Demoted to Info]\n")
 		}
 		if ep, ok := node.Metadata["entry_point"]; ok && ep != "" {
-			sb.WriteString(fmt.Sprintf("  Entry Point: %s\n", ep))
+			fmt.Fprintf(&sb, "  Entry Point: %s\n", ep)
 		}
 		if si, ok := node.Metadata["sibling_inconsistency"]; ok && si != "" {
-			sb.WriteString(fmt.Sprintf("  Sibling Inconsistency: %s\n", si))
+			fmt.Fprintf(&sb, "  Sibling Inconsistency: %s\n", si)
 		}
 		if poc, ok := node.Metadata["poc"]; ok && poc != "" {
-			sb.WriteString(fmt.Sprintf("  PoC: %s\n", poc))
+			fmt.Fprintf(&sb, "  PoC: %s\n", poc)
 		}
 	}
 	lines := strings.Split(node.Content, "\n")
@@ -196,7 +196,7 @@ func FormatObservation(node *brain.MemoryNode, index int) string {
 				continue
 			}
 		}
-		sb.WriteString(fmt.Sprintf("    %s\n", line))
+		fmt.Fprintf(&sb, "    %s\n", line)
 	}
 	return sb.String()
 }
@@ -234,7 +234,7 @@ Actions:
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	ctx := context.Background()
 

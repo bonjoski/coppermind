@@ -45,6 +45,35 @@ func TestDetectContext_Canceled(t *testing.T) {
 	}
 }
 
+func TestDetectContext_AppliesDefaultTimeoutWhenUnbounded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+
+	repoDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+
+	binDir := t.TempDir()
+	fakeGit := filepath.Join(binDir, "git")
+	script := "#!/bin/sh\nexec /bin/sleep 10\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake git: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	start := time.Now()
+	res := gitscope.DetectContext(context.Background(), repoDir)
+	elapsed := time.Since(start)
+	if res.IsGit {
+		t.Fatalf("expected IsGit=false when fake git times out under defaultDetectTimeout")
+	}
+	if elapsed >= 8*time.Second {
+		t.Fatalf("expected DetectContext to enforce 5s defaultDetectTimeout, took %v", elapsed)
+	}
+}
+
 func TestDetectContext_TimeoutReapsProcess(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell script test")

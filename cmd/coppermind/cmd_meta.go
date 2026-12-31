@@ -83,6 +83,6 @@ Examples:
 	if err != nil {
 		return exitError(ExitUsage, "INVALID_SHELL", err.Error(), "Supported shells: zsh, bash, fish.", hasJSONFlag(args))
 	}
-	fmt.Fprint(os.Stdout, script)
+	_, _ = fmt.Fprint(os.Stdout, script)
 	return ExitOK
 }

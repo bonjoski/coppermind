@@ -31,14 +31,14 @@ func runMCP(args []string) int {
 	if err != nil {
 		return exitForError(err, "", false)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	broker, err := initBroker()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: failed to initialize RabbitMQ broker (%v), using embedded broker\n", err)
 		broker = queue.NewEmbeddedBroker(256)
 	}
-	defer broker.Close()
+	defer func() { _ = broker.Close() }()
 
 	rtr := initRouter()
 	cw := worker.NewCognitiveWorker(broker, mgr, rtr)
@@ -62,9 +62,9 @@ func runMCP(args []string) int {
 		topObs, err := mgr.ListObservations(ctx, "", "", "open", "high", 3)
 		if err == nil && len(topObs) > 0 {
 			var sb strings.Builder
-			sb.WriteString(fmt.Sprintf("Active High-Priority Observations for %q (%d):\n", activeProj, len(topObs)))
+			fmt.Fprintf(&sb, "Active High-Priority Observations for %q (%d):\n", activeProj, len(topObs))
 			for i, obs := range topObs {
-				sb.WriteString(fmt.Sprintf("%d. [%s] (%s): %s\n", i+1, strings.ToUpper(obs.Severity), obs.SourceLens, obs.Content))
+				fmt.Fprintf(&sb, "%d. [%s] (%s): %s\n", i+1, strings.ToUpper(obs.Severity), obs.SourceLens, obs.Content)
 			}
 			_ = mgr.Scratchpad().Set(ctx, "active_observations", sb.String(), 24*time.Hour)
 		}
@@ -235,13 +235,13 @@ Actions:
 		if err != nil {
 			return exitForError(err, "", false)
 		}
-		defer mgr.Close()
+		defer func() { _ = mgr.Close() }()
 
 		broker, err := initBroker()
 		if err != nil {
 			return exitForError(err, "", false)
 		}
-		defer broker.Close()
+		defer func() { _ = broker.Close() }()
 
 		modelRouter := initRouter()
 		cognitiveWorker := worker.NewCognitiveWorker(broker, mgr, modelRouter)

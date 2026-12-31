@@ -43,7 +43,7 @@ Actions:
 		if err != nil {
 			return exitForError(err, "", *asJSON)
 		}
-		defer mgr.Close()
+		defer func() { _ = mgr.Close() }()
 
 		var coverage *storage.VectorCoverage
 		if vecStore, ok := mgr.Store().(storage.VectorAdminStore); ok {
@@ -155,7 +155,7 @@ func runReindexVectors(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	vecStore, ok := mgr.Store().(storage.VectorAdminStore)
 	if !ok {
@@ -225,7 +225,7 @@ Actions:
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	graphStore, ok := mgr.Store().(storage.GraphStore)
 	if !ok {

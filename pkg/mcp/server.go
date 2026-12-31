@@ -41,8 +41,6 @@ type Server struct {
 	digestEval         *digest.HostDigestEvaluator
 	broker             queue.Broker
 	worker             *worker.CognitiveWorker
-	inMu               sync.Mutex
-	outMu              sync.Mutex
 	writer             io.Writer
 	startTime          time.Time
 
@@ -234,19 +232,6 @@ func dropStreamCR(data []byte) []byte {
 	return data
 }
 
-func (s *Server) writeMessage(msg *JSONRPCMessage) error {
-	s.outMu.Lock()
-	defer s.outMu.Unlock()
-
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	_, err = s.writer.Write(data)
-	return err
-}
-
 func (s *Server) handleMessage(ctx context.Context, msg *JSONRPCMessage) *JSONRPCMessage {
 	switch msg.Method {
 	case "initialize":
@@ -374,6 +359,10 @@ func (s *Server) handleToolsCall(ctx context.Context, msg *JSONRPCMessage) *JSON
 var ErrProjectStoreOpenerNotConfigured = errors.New("project store opener is not configured")
 
 func (s *Server) getManagerForProject(projectName string) (*brain.Manager, func(), error) {
+	return s.getManagerForProjectContext(context.Background(), projectName)
+}
+
+func (s *Server) getManagerForProjectContext(ctx context.Context, projectName string) (*brain.Manager, func(), error) {
 	trimmed := strings.TrimSpace(projectName)
 	if trimmed == "" || s.projectMgr == nil {
 		return s.manager, func() {}, nil
@@ -385,7 +374,7 @@ func (s *Server) getManagerForProject(projectName string) (*brain.Manager, func(
 		return nil, nil, fmt.Errorf("%w; cannot open project vault %q", ErrProjectStoreOpenerNotConfigured, trimmed)
 	}
 
-	_, dir, err := s.projectMgr.ResolveProject(projectName)
+	_, dir, err := s.projectMgr.ResolveProjectContext(ctx, projectName)
 	if err != nil {
 		return nil, nil, err
 	}

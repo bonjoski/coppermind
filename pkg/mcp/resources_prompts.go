@@ -154,12 +154,12 @@ func (s *Server) handlePromptsGet(ctx context.Context, msg *JSONRPCMessage) *JSO
 			messageText = fmt.Sprintf("Coppermind %s skipped (%s); no evaluation required.", matched.Def.Name, bundle.SkipReason)
 		} else {
 			var sb strings.Builder
-			sb.WriteString(fmt.Sprintf("Run Coppermind zero-API-key %s audit (%s).\n\n", matched.Def.Name, matched.Focus))
+			fmt.Fprintf(&sb, "Run Coppermind zero-API-key %s audit (%s).\n\n", matched.Def.Name, matched.Focus)
 			sb.WriteString(bundle.SystemPrompt)
 			sb.WriteString("\n\n")
 			sb.WriteString(bundle.UserPrompt)
-			sb.WriteString(fmt.Sprintf("\n\nAfter producing strict JSON matching %s, call tool %q with eval_token=%q and your JSON in findings_json.",
-				bundle.OutputSchema, bundle.SubmitTool, bundle.EvalToken))
+			fmt.Fprintf(&sb, "\n\nAfter producing strict JSON matching %s, call tool %q with eval_token=%q and your JSON in findings_json.",
+				bundle.OutputSchema, bundle.SubmitTool, bundle.EvalToken)
 			messageText = sb.String()
 		}
 	} else {

@@ -42,7 +42,7 @@ func (s *Server) callProject(ctx context.Context, args json.RawMessage) (*ToolCa
 			if p.IsActive {
 				mark = "*"
 			}
-			sb.WriteString(fmt.Sprintf("%s %-12s [%s]\n", mark, p.Name, p.DBPath))
+			fmt.Fprintf(&sb, "%s %-12s [%s]\n", mark, p.Name, p.DBPath)
 		}
 		return &ToolCallResult{
 			Content: []TextContent{{Type: "text", Text: strings.TrimSpace(sb.String())}},
@@ -197,7 +197,7 @@ func (s *Server) callStatus(ctx context.Context, args json.RawMessage) (*ToolCal
 		}
 	}
 
-	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, input.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +355,7 @@ func (s *Server) callBrief(ctx context.Context, args json.RawMessage) (*ToolCall
 		}
 	}
 
-	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, input.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +410,7 @@ func (s *Server) callCoverageSummary(ctx context.Context, args json.RawMessage) 
 		return nil, fmt.Errorf("validation failed: %w", err)
 	}
 
-	mgr, cleanup, err := s.getManagerForProject(input.Project)
+	mgr, cleanup, err := s.getManagerForProjectContext(ctx, input.Project)
 	if err != nil {
 		return nil, err
 	}

@@ -35,7 +35,7 @@ func runTUI(args []string) int {
 	if err != nil {
 		return exitForError(err, "", false)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	tui := explorer.NewTUI(mgr, os.Stdin, os.Stdout)
 	if err := tui.Run(context.Background()); err != nil {
@@ -65,7 +65,7 @@ func runUI(args []string) int {
 	if err != nil {
 		return exitForError(err, "", false)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	ws, err := explorer.NewWebServer(mgr, explorer.WebOptions{
 		ListenAddr:  *listen,
@@ -119,7 +119,7 @@ func runWatch(args []string) int {
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	opts := watcher.Options{
 		Category:      *category,
@@ -241,7 +241,7 @@ Flags:
 	if err != nil {
 		return exitForError(err, "", *asJSON)
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	ctx := context.Background()
 	switch action {

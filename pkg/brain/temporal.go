@@ -70,6 +70,12 @@ func ParseTemporalBound(raw string, now time.Time) (time.Time, error) {
 // (e.g. "--since v0.5.0" or "--since tag:v0.5.0"). Uses a strict ref allowlist and
 // bounded 250ms exec with "--" argument separator; fails closed on injection or unknown refs.
 func ResolveTemporalBound(raw, repoDir string, now time.Time) (time.Time, error) {
+	return ResolveTemporalBoundContext(context.Background(), raw, repoDir, now)
+}
+
+// ResolveTemporalBoundContext extends ParseTemporalBound with local git tag/ref resolution
+// bound to the caller's context with a 250ms timeout ceiling.
+func ResolveTemporalBoundContext(ctx context.Context, raw, repoDir string, now time.Time) (time.Time, error) {
 	if t, err := ParseTemporalBound(raw, now); err == nil {
 		return t, nil
 	}
@@ -82,7 +88,7 @@ func ResolveTemporalBound(raw, repoDir string, now time.Time) (time.Time, error)
 		return time.Time{}, fmt.Errorf("invalid temporal bound or unsafe git ref %q", raw)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	execCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
 
 	args := []string{
@@ -103,7 +109,7 @@ func ResolveTemporalBound(raw, repoDir string, now time.Time) (time.Time, error)
 		args = append(args, "-C", repoDir)
 	}
 	args = append(args, "log", "-1", "--format=%cI", ref, "--")
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.CommandContext(execCtx, "git", args...)
 	cmd.Env = append(os.Environ(),
 		"GIT_NO_LAZY_FETCH=1",
 		"GIT_ALLOW_PROTOCOL=none",
