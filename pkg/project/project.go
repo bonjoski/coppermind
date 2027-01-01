@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/gitscope"
+	"github.com/bonjoski/kit/redact"
 )
 
 var validProjectNameRegex = regexp.MustCompile(`^[a-zA-Z0-9_\-\.]{1,64}$`)
@@ -22,6 +24,21 @@ type Config struct {
 	Model          string `json:"model,omitempty"`
 	Endpoint       string `json:"endpoint,omitempty"`
 	APIKey         string `json:"api_key,omitempty"`
+}
+
+// LogValue redacts APIKey when logging Config via slog.
+func (c Config) LogValue() slog.Value {
+	keyAttr := slog.String("api_key", "")
+	if c.APIKey != "" {
+		keyAttr = slog.Any("api_key", redact.NewSecret(c.APIKey))
+	}
+	return slog.GroupValue(
+		slog.String("current_project", c.CurrentProject),
+		slog.String("provider", c.Provider),
+		slog.String("model", c.Model),
+		slog.String("endpoint", c.Endpoint),
+		keyAttr,
+	)
 }
 
 // ProjectInfo provides metadata regarding an isolated cognitive vault.

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -22,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bonjoski/kit/redact"
 	kitsafehttp "github.com/bonjoski/kit/safehttp"
 )
 
@@ -60,12 +62,27 @@ type HTTPTransportOptions struct {
 	DisableAuthToken bool
 }
 
+// LogValue redacts AuthToken when logging HTTPTransportOptions via slog.
+func (o HTTPTransportOptions) LogValue() slog.Value {
+	tokAttr := slog.String("auth_token", "")
+	if o.AuthToken != "" {
+		tokAttr = slog.Any("auth_token", redact.NewSecret(o.AuthToken))
+	}
+	return slog.GroupValue(
+		slog.String("listen_addr", o.ListenAddr),
+		slog.String("bound_host", o.BoundHost),
+		slog.Bool("enable_dcr", o.EnableDCR),
+		slog.Bool("disable_auth_token", o.DisableAuthToken),
+		tokAttr,
+	)
+}
+
 // HTTPServer exposes Coppermind's MCP Server over strictly-loopback HTTP/SSE with anti-DNS-rebinding,
 // Origin pinning, zero-wildcard CORS, and default-deny DCR (POST /register -> 403 Forbidden).
 type HTTPServer struct {
 	mcpServer      *Server
 	opts           HTTPTransportOptions
-	authToken      string
+	authToken      redact.Secret[string]
 	mu             sync.RWMutex
 	started        bool
 	boundHost      string
@@ -134,10 +151,13 @@ func NewHTTPServer(s *Server, opts HTTPTransportOptions) (*HTTPServer, error) {
 		authTok = hex.EncodeToString(tokBytes)
 	}
 
+	authSecret := redact.NewSecret(authTok)
+	opts.AuthToken = ""
+
 	hs := &HTTPServer{
 		mcpServer:      s,
 		opts:           opts,
-		authToken:      authTok,
+		authToken:      authSecret,
 		boundHost:      boundNorm,
 		allowedHosts:   allowedHosts,
 		allowedOrigins: allowedOrigins,
@@ -230,7 +250,7 @@ func (h *HTTPServer) Handler() http.Handler {
 
 // AuthToken returns the active bearer token (empty when DisableAuthToken is true).
 func (h *HTTPServer) AuthToken() string {
-	return h.authToken
+	return h.authToken.Reveal()
 }
 
 func (h *HTTPServer) securityMiddleware(next http.Handler) http.Handler {
@@ -266,7 +286,7 @@ func (h *HTTPServer) securityMiddleware(next http.Handler) http.Handler {
 
 		// 5. Constant-time Bearer token check when enabled.
 		if !h.opts.DisableAuthToken {
-			if !bearerTokenMatches(r.Header.Get("Authorization"), h.authToken) {
+			if !bearerTokenMatches(r.Header.Get("Authorization"), h.authToken.Reveal()) {
 				writeHTTPError(w, http.StatusUnauthorized, "COPPERMIND_MCP_UNAUTHORIZED", "Unauthorized: valid Coppermind MCP bearer token required")
 				return
 			}

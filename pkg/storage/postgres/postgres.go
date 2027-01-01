@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,6 +24,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/scope"
 	"github.com/bonjoski/coppermind/pkg/storage"
+	"github.com/bonjoski/kit/redact"
 	"github.com/lib/pq"
 )
 
@@ -60,6 +62,18 @@ func (s *PostgresStore) runPreWriteHook(ctx context.Context, node *brain.MemoryN
 type Config struct {
 	URL       string
 	Dimension int
+}
+
+// LogValue redacts the PostgreSQL DSN URL when logging Config via slog.
+func (c Config) LogValue() slog.Value {
+	urlAttr := slog.String("url", "")
+	if c.URL != "" {
+		urlAttr = slog.Any("url", redact.NewSecret(c.URL))
+	}
+	return slog.GroupValue(
+		urlAttr,
+		slog.Int("dimension", c.Dimension),
+	)
 }
 
 // NewPostgresStore creates and initializes a PostgreSQL memory store.

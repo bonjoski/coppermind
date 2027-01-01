@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/bonjoski/kit/redact"
 )
 
 const (
@@ -42,7 +44,7 @@ func sanitizeOpenAIErrorExcerpt(s string) string {
 type OpenAIEmbedder struct {
 	client    *http.Client
 	baseURL   string
-	apiKey    string
+	apiKey    redact.Secret[string]
 	model     string
 	dimension int
 }
@@ -80,7 +82,7 @@ func NewOpenAIEmbedder(baseURL, apiKey, model string, dim int) *OpenAIEmbedder {
 			Timeout: 8 * time.Second,
 		},
 		baseURL:   baseURL,
-		apiKey:    apiKey,
+		apiKey:    redact.NewSecret(apiKey),
 		model:     model,
 		dimension: dim,
 	}
@@ -108,8 +110,8 @@ func (e *OpenAIEmbedder) Embed(ctx context.Context, text string) ([]float32, err
 		return nil, fmt.Errorf("failed to create http request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if e.apiKey != "" {
-		httpReq.Header.Set("Authorization", fmt.Sprintf("Bearer %s", e.apiKey))
+	if !e.apiKey.IsEmpty() {
+		httpReq.Header.Set("Authorization", fmt.Sprintf("Bearer %s", e.apiKey.Reveal()))
 	}
 
 	resp, err := e.client.Do(httpReq)

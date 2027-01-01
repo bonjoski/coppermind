@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
+	"github.com/bonjoski/kit/redact"
 )
 
 const (
@@ -72,7 +73,7 @@ type ModelRouter interface {
 // LiteLLMRouter provides an HTTP client adapter to LiteLLM Proxy / Ollama / OpenAI-compatible APIs.
 type LiteLLMRouter struct {
 	endpoint     string
-	apiKey       string
+	apiKey       redact.Secret[string]
 	defaultModel string
 	client       *http.Client
 }
@@ -112,7 +113,7 @@ func NewLiteLLMRouterWithModel(endpoint, apiKey, defaultModel string) *LiteLLMRo
 	}
 	return &LiteLLMRouter{
 		endpoint:     strings.TrimRight(endpoint, "/"),
-		apiKey:       apiKey,
+		apiKey:       redact.NewSecret(apiKey),
 		defaultModel: defaultModel,
 		client: &http.Client{
 			Timeout: 30 * time.Second,
@@ -149,8 +150,8 @@ func (r *LiteLLMRouter) Complete(ctx context.Context, req *CompletionRequest) (*
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if r.apiKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+r.apiKey)
+	if !r.apiKey.IsEmpty() {
+		httpReq.Header.Set("Authorization", "Bearer "+r.apiKey.Reveal())
 	}
 
 	resp, err := r.client.Do(httpReq)

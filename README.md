@@ -159,6 +159,7 @@ In MCP:
 * **UB-MCP-v1 Structured Errors**: Quarantine, memory firewall, validation, and receipt policy denials return MCP `CallToolResult` (`isError: true`) with ANSI-sanitized calm `<=3`-line text in `content[0].text` and machine-readable `structuredContent` conforming to `ub-mcp-v1-error.schema.json` (`schema_version: "ub-cli-v2"`, `tool: "coppermind"`, `exit_code: 10`).
 * `coppermind_dispatch_task` accepts `task="reflect"` with optional `lens` argument.
 * On `coppermind mcp` startup, the active project's scratchpad is automatically seeded with the top 3 unresolved `high`/`critical` observations.
+* `coppermind mcp` and `coppermind daemon start|restart` accept `--log-format=json|text` and `--log-level=debug|info|warn|error` (emitted strictly to `stderr` so `stdout` stays pure JSON-RPC on `coppermind mcp`).
 
 ---
 

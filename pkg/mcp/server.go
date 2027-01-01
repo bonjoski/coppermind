@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/scratchpad"
 	"github.com/bonjoski/coppermind/pkg/version"
 	"github.com/bonjoski/coppermind/pkg/worker"
+	"github.com/bonjoski/kit/logging"
 )
 
 // ProjectStoreOpener opens a persistent MemoryStore for a non-default project vault path.
@@ -42,6 +44,7 @@ type Server struct {
 	broker             queue.Broker
 	worker             *worker.CognitiveWorker
 	writer             io.Writer
+	logger             *slog.Logger
 	startTime          time.Time
 
 	streamReadTimeout  time.Duration
@@ -76,7 +79,15 @@ func NewServer(manager *brain.Manager, out io.Writer) *Server {
 		hostEval:         hostEv,
 		digestEval:       digestEv,
 		writer:           out,
+		logger:           logging.NewStdioMCPLogger(slog.LevelInfo),
 		startTime:        time.Now(),
+	}
+}
+
+// SetLogger sets the structured logger used by the MCP server.
+func (s *Server) SetLogger(l *slog.Logger) {
+	if l != nil {
+		s.logger = l
 	}
 }
 
@@ -182,6 +193,9 @@ func (s *Server) ServeStream(ctx context.Context, in io.Reader, out io.Writer) e
 
 		var msg JSONRPCMessage
 		if err := json.Unmarshal(line, &msg); err != nil {
+			if s.logger != nil {
+				s.logger.DebugContext(ctx, "invalid json-rpc payload", slog.String("error", err.Error()))
+			}
 			errResp := NewErrorResponse(nil, ErrCodeParseError, "Invalid JSON-RPC 2.0 payload")
 			data, _ := json.Marshal(errResp)
 			writeMu.Lock()

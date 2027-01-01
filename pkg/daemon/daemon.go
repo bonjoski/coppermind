@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -29,6 +30,7 @@ import (
 	"github.com/bonjoski/coppermind/pkg/pqc"
 	"github.com/bonjoski/coppermind/pkg/queue"
 	"github.com/bonjoski/coppermind/pkg/worker"
+	"github.com/bonjoski/kit/redact"
 )
 
 var (
@@ -60,6 +62,20 @@ type Config struct {
 	WriteTimeout    time.Duration
 }
 
+// LogValue redacts AuthToken when logging Config via slog.
+func (c Config) LogValue() slog.Value {
+	tokAttr := slog.String("auth_token", "")
+	if c.AuthToken != "" {
+		tokAttr = slog.Any("auth_token", redact.NewSecret(c.AuthToken))
+	}
+	return slog.GroupValue(
+		slog.String("socket_path", c.SocketPath),
+		slog.String("tcp_addr", c.TCPAddr),
+		slog.Bool("tls_enabled", c.TLSCertFile != "" && c.TLSKeyFile != ""),
+		tokAttr,
+	)
+}
+
 // StatusInfo describes the live or cleaned-up state of a Coppermind UDS daemon.
 type StatusInfo struct {
 	Running      bool   `json:"running"`
@@ -74,7 +90,7 @@ type StatusInfo struct {
 // Daemon manages background listeners accepting MCP connections over Unix Domain Sockets and TCP.
 type Daemon struct {
 	cfg                Config
-	authToken          string
+	authToken          redact.Secret[string]
 	manager            *brain.Manager
 	broker             queue.Broker
 	worker             *worker.CognitiveWorker
@@ -109,9 +125,11 @@ func NewDaemon(cfg Config, mgr *brain.Manager, broker queue.Broker, w *worker.Co
 	if writeTimeout <= 0 {
 		writeTimeout = DefaultWriteTimeout
 	}
+	authSecret := redact.NewSecret(strings.TrimSpace(cfg.AuthToken))
+	cfg.AuthToken = ""
 	return &Daemon{
 		cfg:          cfg,
-		authToken:    strings.TrimSpace(cfg.AuthToken),
+		authToken:    authSecret,
 		manager:      mgr,
 		broker:       broker,
 		worker:       w,
@@ -149,7 +167,7 @@ func (d *Daemon) RejectedConns() int64 {
 func (d *Daemon) AuthToken() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.authToken
+	return d.authToken.Reveal()
 }
 
 // BoundTCPAddr returns the actual bound TCP address (useful when binding ephemeral port :0).
@@ -196,16 +214,16 @@ func (d *Daemon) Start(ctx context.Context) error {
 		hasTLS := strings.TrimSpace(d.cfg.TLSCertFile) != "" && strings.TrimSpace(d.cfg.TLSKeyFile) != ""
 		hasClientCA := strings.TrimSpace(d.cfg.TLSClientCAFile) != ""
 		if !loopback {
-			if !hasTLS || (d.authToken == "" && !hasClientCA) {
+			if !hasTLS || (d.authToken.IsEmpty() && !hasClientCA) {
 				return fmt.Errorf("%w (listen=%s)", ErrUnsafeTCPBind, d.cfg.TCPAddr)
 			}
-		} else if d.authToken == "" {
+		} else if d.authToken.IsEmpty() {
 			// Loopback TCP always gets a 256-bit CSPRNG token.
 			tok, err := generateCSPRNGToken()
 			if err != nil {
 				return fmt.Errorf("failed generating CSPRNG TCP auth token: %w", err)
 			}
-			d.authToken = tok
+			d.authToken = redact.NewSecret(tok)
 		}
 
 		if hasTLS {
@@ -284,7 +302,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		d.tcpListener = l
 
 		d.wg.Add(1)
-		go d.acceptLoop(ctx, l, d.authToken != "", d.tcpSem)
+		go d.acceptLoop(ctx, l, !d.authToken.IsEmpty(), d.tcpSem)
 	}
 
 	return nil
@@ -361,7 +379,7 @@ func (d *Daemon) acceptLoop(ctx context.Context, l net.Listener, requireToken bo
 				// Refresh deadline for the first MCP frame rather than clearing it indefinitely.
 				_ = c.SetReadDeadline(time.Now().Add(d.readTimeout))
 				provided := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "AUTH "))
-				if subtle.ConstantTimeCompare([]byte(provided), []byte(d.authToken)) != 1 {
+				if subtle.ConstantTimeCompare([]byte(provided), []byte(d.authToken.Reveal())) != 1 {
 					_ = c.SetWriteDeadline(time.Now().Add(d.writeTimeout))
 					_, _ = c.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32001,"message":"unauthorized: valid bearer token required"}}` + "\n"))
 					return

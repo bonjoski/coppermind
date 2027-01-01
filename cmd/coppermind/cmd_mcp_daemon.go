@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,15 +18,24 @@ import (
 	"github.com/bonjoski/coppermind/pkg/queue"
 	"github.com/bonjoski/coppermind/pkg/storage"
 	"github.com/bonjoski/coppermind/pkg/worker"
+	"github.com/bonjoski/kit/logging"
 )
 
 func runMCP(args []string) int {
 	fs := newFlagSet("mcp")
 	dataDir := fs.String("data-dir", "", "Data directory for database files")
 	projectFlag := fs.String("project", "", "Target project vault (e.g. github, personal, work)")
-	if code := parseFlagsOrExit(fs, args, "Usage: coppermind mcp [--project <vault>] [--data-dir <dir>]\n\nStart the Model Context Protocol (MCP) JSON-RPC 2.0 server over STDIO."); code >= 0 {
+	logFormat := fs.String("log-format", "json", "Structured log format on stderr (json|text)")
+	logLevel := fs.String("log-level", "info", "Structured log level (debug|info|warn|error)")
+	if code := parseFlagsOrExit(fs, args, "Usage: coppermind mcp [--project <vault>] [--data-dir <dir>] [--log-format json|text] [--log-level debug|info|warn|error]\n\nStart the Model Context Protocol (MCP) JSON-RPC 2.0 server over STDIO."); code >= 0 {
 		return code
 	}
+
+	logger, logErr := newCoppermindLogger(*logFormat, *logLevel, true)
+	if logErr != nil {
+		return exitError(ExitUsage, "INVALID_LOG_FLAG", logErr.Error(), "Use --log-format=json|text and --log-level=debug|info|warn|error.", false)
+	}
+	slog.SetDefault(logger)
 
 	mgr, activeProj, err := initManager(*dataDir, *projectFlag)
 	if err != nil {
@@ -35,7 +45,7 @@ func runMCP(args []string) int {
 
 	broker, err := initBroker()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to initialize RabbitMQ broker (%v), using embedded broker\n", err)
+		logger.Warn("failed to initialize RabbitMQ broker, using embedded broker", slog.String("error", err.Error()))
 		broker = queue.NewEmbeddedBroker(256)
 	}
 	defer func() { _ = broker.Close() }()
@@ -54,7 +64,7 @@ func runMCP(args []string) int {
 	cw.SetLensEngine(lensEngine)
 
 	if err := cw.Start(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to start cognitive worker: %v\n", err)
+		logger.WarnContext(ctx, "failed to start cognitive worker", slog.String("error", err.Error()))
 	}
 	defer cw.Stop()
 
@@ -78,14 +88,44 @@ func runMCP(args []string) int {
 	}
 
 	server := mcp.NewServer(mgr, os.Stdout)
+	server.SetLogger(logger)
 	server.SetWorker(broker, cw)
 	server.SetDefaultProject(activeProj)
 	server.SetProjectStoreOpener(cli.OpenSQLiteMemoryStore)
 
+	logger.InfoContext(ctx, "starting coppermind stdio mcp server", slog.String("project", activeProj))
 	if err := server.ServeSTDIO(ctx, os.Stdin); err != nil {
 		return exitForError(err, "", false)
 	}
 	return ExitOK
+}
+
+func newCoppermindLogger(rawFormat, rawLevel string, stdioMCP bool) (*slog.Logger, error) {
+	format := strings.ToLower(strings.TrimSpace(rawFormat))
+	if format != "json" && format != "text" {
+		return nil, fmt.Errorf("invalid --log-format %q (allowed: json, text)", rawFormat)
+	}
+	var lvl slog.Level
+	switch strings.ToLower(strings.TrimSpace(rawLevel)) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "info":
+		lvl = slog.LevelInfo
+	case "warn":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		return nil, fmt.Errorf("invalid --log-level %q (allowed: debug, info, warn, error)", rawLevel)
+	}
+	if stdioMCP && format == "json" {
+		return logging.NewStdioMCPLogger(lvl), nil
+	}
+	return logging.NewLogger(logging.Config{
+		Format: format,
+		Level:  lvl,
+		Writer: os.Stderr,
+	}), nil
 }
 
 func runDaemon(args []string) int {
@@ -196,9 +236,17 @@ Actions:
 		tlsCert := fs.String("tls-cert", "", "Path to TLS server certificate PEM (required for non-loopback TCP)")
 		tlsKey := fs.String("tls-key", "", "Path to TLS server private key PEM (required for non-loopback TCP)")
 		tlsClientCA := fs.String("tls-client-ca", "", "Optional mTLS client CA certificate bundle PEM")
+		logFormat := fs.String("log-format", "json", "Structured log format on stderr (json|text)")
+		logLevel := fs.String("log-level", "info", "Structured log level (debug|info|warn|error)")
 		if code := parseFlagsOrExit(fs, flagArgs, helpText); code >= 0 {
 			return code
 		}
+
+		logger, logErr := newCoppermindLogger(*logFormat, *logLevel, false)
+		if logErr != nil {
+			return exitError(ExitUsage, "INVALID_LOG_FLAG", logErr.Error(), "Use --log-format=json|text and --log-level=debug|info|warn|error.", hasJSONFlag(flagArgs))
+		}
+		slog.SetDefault(logger)
 
 		sock := *socketPath
 		if sock == "" {
@@ -248,7 +296,7 @@ Actions:
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		if err := cognitiveWorker.Start(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: worker start: %v\n", err)
+			logger.WarnContext(ctx, "worker start failed", slog.String("error", err.Error()))
 		}
 
 		d := daemon.NewDaemon(daemon.Config{
