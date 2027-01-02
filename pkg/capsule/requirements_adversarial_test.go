@@ -403,12 +403,13 @@ func TestRequirements_ConcurrentN8ReadSafety(t *testing.T) {
 	p99 := latencies[p99Idx]
 	p50 := latencies[len(latencies)/2]
 	t.Logf("N=8 requirements lens (%d reads): p50=%v p99=%v max=%v", len(latencies), p50, p99, latencies[len(latencies)-1])
-	maxP99 := 5 * time.Millisecond
+	maxP50 := 5 * time.Millisecond * raceSLAMultiplier
+	maxP99 := 5 * time.Millisecond * raceSLAMultiplier
 	if os.Getenv("CI") != "" {
-		maxP99 = 100 * time.Millisecond
+		maxP99 = 100 * time.Millisecond * raceSLAMultiplier
 	}
-	if p50 > 5*time.Millisecond || p99 >= maxP99 {
-		t.Fatalf("N=8 latency exceeded SLA: p50=%v p99=%v (maxP99=%v)", p50, p99, maxP99)
+	if p50 > maxP50 || p99 >= maxP99 {
+		t.Fatalf("N=8 latency exceeded SLA: p50=%v p99=%v (maxP50=%v maxP99=%v)", p50, p99, maxP50, maxP99)
 	}
 }
 

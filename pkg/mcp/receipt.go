@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/gitscope"
@@ -483,10 +482,8 @@ func validateReceiptDir(rawDir string) (string, error) {
 	if !fi.IsDir() {
 		return "", fmt.Errorf("%w: FABRIAL_RECEIPT_DIR is not a directory", ErrReceiptPolicyDeny)
 	}
-	if statT, ok := fi.Sys().(*syscall.Stat_t); ok {
-		if int(statT.Uid) != os.Geteuid() {
-			return "", fmt.Errorf("%w: FABRIAL_RECEIPT_DIR owner UID mismatch", ErrReceiptPolicyDeny)
-		}
+	if err := verifyReceiptDirOwner(fi); err != nil {
+		return "", err
 	}
 
 	return cleanDir, nil

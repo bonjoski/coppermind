@@ -347,8 +347,9 @@ func TestBrief_Slot4GuardrailsScopeTokenAndLatencySLA(t *testing.T) {
 	if res.EstimatedTokens > HardMaxTokens || len(res.Markdown) > HardMaxTokens*4 {
 		t.Fatalf("brief exceeded <=800-token ceiling: est=%d chars=%d", res.EstimatedTokens, len(res.Markdown))
 	}
-	if best >= 8*time.Millisecond {
-		t.Fatalf("brief exceeded <8ms warm SLA: best=%v", best)
+	maxWarmSLA := 8 * time.Millisecond * raceSLAMultiplier
+	if best >= maxWarmSLA {
+		t.Fatalf("brief exceeded <%v warm SLA: best=%v", maxWarmSLA, best)
 	}
 	if !strings.Contains(res.Markdown, "## Guardrails") {
 		t.Fatalf("expected Slot 4 '## Guardrails' heading, got:\n%s", res.Markdown)
