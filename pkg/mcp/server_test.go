@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bonjoski/coppermind/pkg/brain"
@@ -35,6 +36,7 @@ func TestMCPServer_EndToEndSTDIO(t *testing.T) {
 	embedder := embedding.NewLocalHashEmbedder(128)
 	sp := scratchpad.NewMemoryScratchpad()
 	manager := brain.NewManager(store, embedder, sp)
+	defer func() { _ = manager.Close() }()
 
 	// Prepare simulated STDIO interaction
 	var inBuf bytes.Buffer
@@ -119,6 +121,7 @@ func TestMCPServer_MentorRecallEndToEnd(t *testing.T) {
 	embedder := embedding.NewLocalHashEmbedder(128)
 	sp := scratchpad.NewMemoryScratchpad()
 	manager := brain.NewManager(store, embedder, sp)
+	defer func() { _ = manager.Close() }()
 
 	var inBuf bytes.Buffer
 	var outBuf bytes.Buffer
@@ -176,6 +179,7 @@ func TestMCPServer_RequirementsRecallEndToEnd(t *testing.T) {
 	embedder := embedding.NewLocalHashEmbedder(128)
 	sp := scratchpad.NewMemoryScratchpad()
 	manager := brain.NewManager(store, embedder, sp)
+	defer func() { _ = manager.Close() }()
 
 	var inBuf bytes.Buffer
 	var outBuf bytes.Buffer
@@ -240,6 +244,7 @@ func TestMCPServer_CoppermindBriefEndToEnd(t *testing.T) {
 	defer store.Close()
 
 	manager := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = manager.Close() }()
 	_, err = manager.Remember(ctx, brain.RememberRequest{
 		Category: "architecture",
 		Scope:    "platform/core",
@@ -283,54 +288,57 @@ func TestMCPServer_CoppermindBriefEndToEnd(t *testing.T) {
 }
 
 func TestMCPServer_ServeStreamDeadlinesRefreshAndTimeout(t *testing.T) {
-	const readTimeout = 120 * time.Millisecond
-	srv := NewServer(nil, nil)
-	srv.SetStreamDeadlines(readTimeout, 500*time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		const readTimeout = 120 * time.Millisecond
+		srv := NewServer(nil, nil)
+		srv.SetStreamDeadlines(readTimeout, 500*time.Millisecond)
 
-	serverConn, clientConn := net.Pipe()
-	defer func() { _ = clientConn.Close() }()
+		serverConn, clientConn := net.Pipe()
+		defer func() { _ = clientConn.Close() }()
 
-	serveErrCh := make(chan error, 1)
-	go func() {
-		serveErrCh <- srv.ServeStream(context.Background(), serverConn, serverConn)
-		_ = serverConn.Close()
-	}()
+		serveErrCh := make(chan error, 1)
+		go func() {
+			serveErrCh <- srv.ServeStream(context.Background(), serverConn, serverConn)
+			_ = serverConn.Close()
+		}()
 
-	reader := bufio.NewReader(clientConn)
-	pingReq := `{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\n"
-	for i := 1; i <= 3; i++ {
-		if i > 1 {
-			time.Sleep(65 * time.Millisecond)
+		reader := bufio.NewReader(clientConn)
+		pingReq := `{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\n"
+		for i := 1; i <= 3; i++ {
+			if i > 1 {
+				// Virtualized by synctest.
+				time.Sleep(65 * time.Millisecond)
+			}
+			_ = clientConn.SetDeadline(time.Now().Add(time.Second))
+			if _, err := clientConn.Write([]byte(pingReq)); err != nil {
+				t.Fatalf("ping %d write: %v", i, err)
+			}
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("ping %d read (deadline should refresh per frame): %v", i, err)
+			}
+			var resp JSONRPCMessage
+			if err := json.Unmarshal([]byte(line), &resp); err != nil || resp.Error != nil {
+				t.Fatalf("ping %d invalid resp %q err=%v", i, line, err)
+			}
 		}
-		_ = clientConn.SetDeadline(time.Now().Add(time.Second))
-		if _, err := clientConn.Write([]byte(pingReq)); err != nil {
-			t.Fatalf("ping %d write: %v", i, err)
-		}
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("ping %d read (deadline should refresh per frame): %v", i, err)
-		}
-		var resp JSONRPCMessage
-		if err := json.Unmarshal([]byte(line), &resp); err != nil || resp.Error != nil {
-			t.Fatalf("ping %d invalid resp %q err=%v", i, line, err)
-		}
-	}
 
-	// Send partial frame without newline and stall past readTimeout.
-	_ = clientConn.SetWriteDeadline(time.Now().Add(time.Second))
-	if _, err := clientConn.Write([]byte(`{"jsonrpc":"2.0"`)); err != nil {
-		t.Fatalf("write partial frame: %v", err)
-	}
-
-	select {
-	case err := <-serveErrCh:
-		var netErr net.Error
-		if !errors.As(err, &netErr) || !netErr.Timeout() {
-			t.Fatalf("expected ServeStream read timeout error, got %v", err)
+		// Send partial frame without newline and stall past readTimeout.
+		_ = clientConn.SetWriteDeadline(time.Now().Add(time.Second))
+		if _, err := clientConn.Write([]byte(`{"jsonrpc":"2.0"`)); err != nil {
+			t.Fatalf("write partial frame: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("ServeStream did not time out on stalled partial frame")
-	}
+
+		select {
+		case err := <-serveErrCh:
+			var netErr net.Error
+			if !errors.As(err, &netErr) || !netErr.Timeout() {
+				t.Fatalf("expected ServeStream read timeout error, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("ServeStream did not time out on stalled partial frame")
+		}
+	})
 }
 
 type singleReadTailErrorReader struct {

@@ -106,7 +106,6 @@ func TestBrief_Slot2StrictScopeIsolationBeforeLimit(t *testing.T) {
 	seedObs("bonjoski/demo/sub", "high", "CHILD_OBS: nested subpackage alert")
 	for i := 0; i < 12; i++ {
 		seedObs("bonjoski/other-repo", "critical", "SIBLING_LEAK_OBS: secret sibling finding")
-		time.Sleep(time.Millisecond)
 	}
 
 	// Seed 12 older sibling inbox tickets: half with explicit ticket.Scope, half legacy (empty t.Scope)

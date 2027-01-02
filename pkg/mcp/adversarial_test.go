@@ -33,6 +33,7 @@ func newTestMCPServer(t *testing.T) (*Server, *brain.Manager, *bytes.Buffer) {
 	embedder := embedding.NewLocalHashEmbedder(128)
 	sp := scratchpad.NewMemoryScratchpad()
 	mgr := brain.NewManager(store, embedder, sp)
+	t.Cleanup(func() { _ = mgr.Close() })
 
 	var outBuf bytes.Buffer
 	return NewServer(mgr, &outBuf), mgr, &outBuf

@@ -118,12 +118,14 @@ func TestRadar_MultiAgentConcurrency_N8(t *testing.T) {
 	// Concurrently query radar while another goroutine performs active sync ingestion
 	syncStop := make(chan struct{})
 	go func() {
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
 		counter := 5000
 		for {
 			select {
 			case <-syncStop:
 				return
-			default:
+			case <-ticker.C:
 				counter++
 				_, _ = mgr.Remember(ctx, brain.RememberRequest{
 					SessionID:     "radar-live",
@@ -133,7 +135,6 @@ func TestRadar_MultiAgentConcurrency_N8(t *testing.T) {
 					AuthorityTier: authz.TierName3Episodic,
 					Deduplicate:   true,
 				})
-				time.Sleep(5 * time.Millisecond)
 			}
 		}
 	}()

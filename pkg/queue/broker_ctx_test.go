@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -62,33 +63,35 @@ func TestEmbeddedBrokerPublishNilContext(t *testing.T) {
 
 	// Nil ctx on an active broker with a full buffer must NOT be treated as re-entrant (ErrQueueFull);
 	// instead it blocks until Close() stops the broker.
-	broker := NewEmbeddedBroker(1)
-	// Fill the 1-slot buffer before any subscriber or before dispatcher drains it, or use a blocked handler.
-	blockCh := make(chan struct{})
-	if err := broker.Subscribe(context.Background(), "ctx.nil", func(ctx context.Context, task *TaskEnvelope) error {
-		<-blockCh
-		return nil
-	}); err != nil {
-		t.Fatalf("Subscribe: %v", err)
-	}
-	// Publish with nil ctx must not return ErrQueueFull even if buffer is full; closing broker unblocks it.
-	pubDone := make(chan error, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			//nolint:staticcheck // SA1012: intentionally testing nil-ctx fallback
-			pubDone <- broker.Publish(nil, "ctx.nil", &TaskEnvelope{Type: TaskSummarizeSession})
-		}()
-	}
-	time.Sleep(30 * time.Millisecond)
-	close(blockCh)
-	if err := broker.Close(); err != nil {
-		t.Fatalf("broker.Close: %v", err)
-	}
-	for i := 0; i < 2; i++ {
-		if err := <-pubDone; errors.Is(err, ErrQueueFull) {
-			t.Fatalf("nil-ctx Publish must not be treated as re-entrant ErrQueueFull: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		broker := NewEmbeddedBroker(1)
+		// Fill the 1-slot buffer before any subscriber or before dispatcher drains it, or use a blocked handler.
+		blockCh := make(chan struct{})
+		if err := broker.Subscribe(context.Background(), "ctx.nil", func(ctx context.Context, task *TaskEnvelope) error {
+			<-blockCh
+			return nil
+		}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
 		}
-	}
+		// Publish with nil ctx must not return ErrQueueFull even if buffer is full; closing broker unblocks it.
+		pubDone := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				//nolint:staticcheck // SA1012: intentionally testing nil-ctx fallback
+				pubDone <- broker.Publish(nil, "ctx.nil", &TaskEnvelope{Type: TaskSummarizeSession})
+			}()
+		}
+		synctest.Wait()
+		close(blockCh)
+		if err := broker.Close(); err != nil {
+			t.Fatalf("broker.Close: %v", err)
+		}
+		for i := 0; i < 2; i++ {
+			if err := <-pubDone; errors.Is(err, ErrQueueFull) {
+				t.Fatalf("nil-ctx Publish must not be treated as re-entrant ErrQueueFull: %v", err)
+			}
+		}
+	})
 }
 
 func TestNewEmbeddedBrokerWithContextNilSafe(t *testing.T) {

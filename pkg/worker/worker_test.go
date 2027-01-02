@@ -31,6 +31,7 @@ func TestCognitiveWorker_ReflectionPipeline(t *testing.T) {
 	embedder := embedding.NewLocalHashEmbedder(128)
 	sp := scratchpad.NewMemoryScratchpad()
 	mgr := brain.NewManager(store, embedder, sp)
+	defer func() { _ = mgr.Close() }()
 
 	broker := queue.NewEmbeddedBroker(32)
 	defer broker.Close()
@@ -74,8 +75,7 @@ func TestCognitiveWorker_ReflectionPipeline(t *testing.T) {
 
 	// Allow worker goroutine to process
 	var reflectionResults []*brain.SearchResult
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForCondition(t, 3*time.Second, "worker to synthesize and store reflection", func() bool {
 		reflectionResults, _ = mgr.Recall(ctx, brain.RecallRequest{
 			SessionID: sessionID,
 			Category:  "reflection",
@@ -83,15 +83,8 @@ func TestCognitiveWorker_ReflectionPipeline(t *testing.T) {
 			Limit:     1,
 			MinScore:  0.0,
 		})
-		if len(reflectionResults) > 0 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-
-	if len(reflectionResults) == 0 {
-		t.Fatalf("worker failed to synthesize and store reflection within deadline")
-	}
+		return len(reflectionResults) > 0
+	})
 
 	content := reflectionResults[0].Node.Content
 	if !strings.Contains(content, "Autonomous Reflection") {
@@ -116,8 +109,7 @@ func TestCognitiveWorker_ReflectionPipeline(t *testing.T) {
 	}
 
 	var decResults []*brain.SearchResult
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForCondition(t, 3*time.Second, "worker to extract decisions", func() bool {
 		decResults, _ = mgr.Recall(ctx, brain.RecallRequest{
 			SessionID: sessionID,
 			Category:  "decision",
@@ -125,14 +117,8 @@ func TestCognitiveWorker_ReflectionPipeline(t *testing.T) {
 			Limit:     1,
 			MinScore:  0.0,
 		})
-		if len(decResults) > 0 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if len(decResults) == 0 {
-		t.Fatalf("worker failed to extract decisions within deadline")
-	}
+		return len(decResults) > 0
+	})
 
 	// Test TaskDefragMemory
 	defragTask := &queue.TaskEnvelope{
@@ -143,16 +129,10 @@ func TestCognitiveWorker_ReflectionPipeline(t *testing.T) {
 		t.Fatalf("failed to publish defrag task: %v", err)
 	}
 
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if val, ok := sp.Get(ctx, "last_defrag_time"); ok && val != "" {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if val, ok := sp.Get(ctx, "last_defrag_time"); !ok || val == "" {
-		t.Fatalf("expected last_defrag_time to be populated by defrag task")
-	}
+	waitForCondition(t, 3*time.Second, "defrag task to populate last_defrag_time", func() bool {
+		val, ok := sp.Get(ctx, "last_defrag_time")
+		return ok && val != ""
+	})
 
 	// Test TaskIndexGitTree
 	codeFile := filepath.Join(tmpDir, "sample.go")
@@ -170,21 +150,35 @@ func TestCognitiveWorker_ReflectionPipeline(t *testing.T) {
 	}
 
 	var indexResults []*brain.SearchResult
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForCondition(t, 3*time.Second, "worker to index git tree", func() bool {
 		indexResults, _ = mgr.Recall(ctx, brain.RecallRequest{
 			Category: "code",
 			Query:    "indexed_successfully",
 			Limit:    1,
 			MinScore: 0.0,
 		})
-		if len(indexResults) > 0 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+		return len(indexResults) > 0
+	})
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
 	}
-	if len(indexResults) == 0 {
-		t.Fatalf("worker failed to index git tree within deadline")
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", desc)
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		}
 	}
 }
 
@@ -198,6 +192,7 @@ func TestCognitiveWorker_AggregatesRedactsAndPersistsFailures(t *testing.T) {
 	defer store.Close()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = mgr.Close() }()
 	broker := queue.NewEmbeddedBroker(16)
 	defer broker.Close()
 	rtr := router.NewLiteLLMRouter("http://127.0.0.1:54321/v1", "")

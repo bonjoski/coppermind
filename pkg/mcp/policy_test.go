@@ -36,6 +36,7 @@ func TestMCP_PolicyPropagatesAcrossProjects(t *testing.T) {
 	defer store.Close()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = mgr.Close() }()
 	mgr.SetPolicy(epvp.Policy{
 		RequireMemguardPrewrite: true,
 		BlockRawSecrets:         true,

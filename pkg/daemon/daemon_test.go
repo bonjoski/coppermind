@@ -37,6 +37,7 @@ func TestDaemon_UnixDomainSocket(t *testing.T) {
 	embedder := embedding.NewLocalHashEmbedder(128)
 	sp := scratchpad.NewMemoryScratchpad()
 	mgr := brain.NewManager(store, embedder, sp)
+	defer func() { _ = mgr.Close() }()
 
 	d := daemon.NewDaemon(daemon.Config{
 		SocketPath: sockPath,
@@ -123,6 +124,7 @@ func TestDaemon_TCPListener(t *testing.T) {
 	embedder := embedding.NewLocalHashEmbedder(128)
 	sp := scratchpad.NewMemoryScratchpad()
 	mgr := brain.NewManager(store, embedder, sp)
+	defer func() { _ = mgr.Close() }()
 
 	d := daemon.NewDaemon(daemon.Config{
 		TCPAddr: "127.0.0.1:0", // ephemeral port
@@ -133,8 +135,9 @@ func TestDaemon_TCPListener(t *testing.T) {
 	}
 	defer func() { _ = d.Stop() }()
 
-	// Give listener a moment to bind
-	time.Sleep(10 * time.Millisecond)
+	if d.BoundTCPAddr() == "" {
+		t.Fatalf("expected non-empty bound TCP address after Start")
+	}
 }
 
 func TestDaemon_StopStaleAndSymlinkRefusal(t *testing.T) {
@@ -184,6 +187,7 @@ func TestDaemonSetProjectStoreOpenerConcurrentSafe(t *testing.T) {
 	defer func() { _ = store.Close() }()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = mgr.Close() }()
 	d := daemon.NewDaemon(daemon.Config{TCPAddr: "127.0.0.1:0"}, mgr, nil, nil)
 	if err := d.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -234,6 +238,7 @@ func TestDaemonPropagatesDefaultProjectToMCPServer(t *testing.T) {
 	defer func() { _ = store.Close() }()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = mgr.Close() }()
 	d := daemon.NewDaemon(daemon.Config{TCPAddr: "127.0.0.1:0"}, mgr, nil, nil)
 	d.SetDefaultProject("github")
 	// Deliberately leave projectStoreOpener nil: calls targeting the warm defaultProject must succeed,

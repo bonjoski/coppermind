@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -134,8 +136,7 @@ func TestDaemon_OverloadRejectionBurst(t *testing.T) {
 	}
 	held = nil
 
-	deadline := time.Now().Add(time.Second)
-	for {
+	waitForDaemonCondition(t, time.Second, "daemon to recover after releasing slots", func() bool {
 		c, err := net.DialTimeout("unix", sockPath, time.Second)
 		if err != nil {
 			t.Fatalf("recovery dial: %v", err)
@@ -144,14 +145,8 @@ func TestDaemon_OverloadRejectionBurst(t *testing.T) {
 		_, _ = c.Write([]byte(pingReq))
 		line, rErr := bufio.NewReader(c).ReadString('\n')
 		_ = c.Close()
-		if rErr == nil && len(line) > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("daemon did not recover after releasing slots: last err=%v", rErr)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return rErr == nil && len(line) > 0
+	})
 }
 
 func TestDaemon_TCPPerFrameReadDeadlineRefreshesAndExpires(t *testing.T) {
@@ -181,6 +176,7 @@ func TestDaemon_TCPPerFrameReadDeadlineRefreshesAndExpires(t *testing.T) {
 	// If SetReadDeadline were cleared or pinned to accept/auth time, either idle would never expire or ping 3 would fail.
 	for i := 1; i <= 3; i++ {
 		if i > 1 {
+			// Real OS TCP socket SetReadDeadline requires real wall-clock spacing between frames.
 			time.Sleep(75 * time.Millisecond)
 		}
 		req := mcp.JSONRPCMessage{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "ping"}
@@ -199,10 +195,9 @@ func TestDaemon_TCPPerFrameReadDeadlineRefreshesAndExpires(t *testing.T) {
 	}
 
 	// Remain idle longer than readTimeout: server must close the socket rather than leaving deadline cleared.
-	time.Sleep(readTimeout + 150*time.Millisecond)
-	_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	if _, err := reader.ReadString('\n'); err == nil {
-		t.Fatalf("expected idle TCP connection to be closed after per-frame readTimeout")
+	_ = conn.SetReadDeadline(time.Now().Add(readTimeout + 500*time.Millisecond))
+	if _, err := reader.ReadString('\n'); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected idle TCP connection to close with io.EOF after per-frame readTimeout, got %v", err)
 	}
 }
 
@@ -258,8 +253,7 @@ func TestDaemon_StalledClientReadDeadlineReleasesPermit(t *testing.T) {
 
 	// Verify the semaphore permit was released cleanly and a new client succeeds immediately.
 	pingReq := `{"jsonrpc":"2.0","id":2,"method":"ping"}` + "\n"
-	deadline := time.Now().Add(time.Second)
-	for {
+	waitForDaemonCondition(t, time.Second, "permit to be released after stalled-client read timeout", func() bool {
 		c, err := net.DialTimeout("unix", sockPath, time.Second)
 		if err != nil {
 			t.Fatalf("recovery dial: %v", err)
@@ -268,14 +262,8 @@ func TestDaemon_StalledClientReadDeadlineReleasesPermit(t *testing.T) {
 		_, _ = c.Write([]byte(pingReq))
 		line, rErr := bufio.NewReader(c).ReadString('\n')
 		_ = c.Close()
-		if rErr == nil && len(line) > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("permit not released after stalled-client read timeout: last err=%v", rErr)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return rErr == nil && len(line) > 0
+	})
 }
 
 func TestDaemon_TCPPreAuthBurstDoesNotStarveUDS(t *testing.T) {
@@ -306,17 +294,16 @@ func TestDaemon_TCPPreAuthBurstDoesNotStarveUDS(t *testing.T) {
 	}
 
 	// Shed an extra TCP connection to confirm TCP pool is saturated.
-	deadline := time.Now().Add(time.Second)
-	for d.RejectedConns() == 0 {
+	waitForDaemonCondition(t, time.Second, "extra TCP dial to be rejected under saturation", func() bool {
+		if d.RejectedConns() > 0 {
+			return true
+		}
 		extra, err := net.DialTimeout("tcp", d.BoundTCPAddr(), time.Second)
 		if err == nil {
 			_ = extra.Close()
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("expected extra TCP dial to be rejected under saturation")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return d.RejectedConns() > 0
+	})
 
 	// UDS CheckStatus and direct UDS ping must still succeed immediately without starvation.
 	st, err := daemon.CheckStatus(sockPath, false)
@@ -325,6 +312,27 @@ func TestDaemon_TCPPreAuthBurstDoesNotStarveUDS(t *testing.T) {
 	}
 	if !st.Running || !st.Healthy {
 		t.Fatalf("expected healthy UDS daemon under TCP saturation, got %+v", st)
+	}
+}
+
+func waitForDaemonCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", desc)
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		}
 	}
 }
 

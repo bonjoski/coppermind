@@ -4,34 +4,37 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestMemoryScratchpad_BasicAndTTL(t *testing.T) {
-	ctx := context.Background()
-	sp := NewMemoryScratchpad()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		sp := NewMemoryScratchpad()
 
-	// Set & Get
-	err := sp.Set(ctx, "session:1:intent", "refactor auth logic", 0)
-	if err != nil {
-		t.Fatalf("unexpected set error: %v", err)
-	}
+		// Set & Get
+		err := sp.Set(ctx, "session:1:intent", "refactor auth logic", 0)
+		if err != nil {
+			t.Fatalf("unexpected set error: %v", err)
+		}
 
-	val, ok := sp.Get(ctx, "session:1:intent")
-	if !ok || val != "refactor auth logic" {
-		t.Fatalf("expected 'refactor auth logic', got %q (ok=%v)", val, ok)
-	}
+		val, ok := sp.Get(ctx, "session:1:intent")
+		if !ok || val != "refactor auth logic" {
+			t.Fatalf("expected 'refactor auth logic', got %q (ok=%v)", val, ok)
+		}
 
-	// Short TTL
-	err = sp.Set(ctx, "temp_key", "ephemeral", 50*time.Millisecond)
-	if err != nil {
-		t.Fatalf("unexpected set error: %v", err)
-	}
-	time.Sleep(75 * time.Millisecond)
-	_, ok = sp.Get(ctx, "temp_key")
-	if ok {
-		t.Errorf("expected temp_key to expire after 50ms")
-	}
+		// Short TTL (virtualized by synctest)
+		err = sp.Set(ctx, "temp_key", "ephemeral", 50*time.Millisecond)
+		if err != nil {
+			t.Fatalf("unexpected set error: %v", err)
+		}
+		time.Sleep(75 * time.Millisecond)
+		_, ok = sp.Get(ctx, "temp_key")
+		if ok {
+			t.Errorf("expected temp_key to expire after 50ms")
+		}
+	})
 }
 
 func TestMemoryScratchpad_LockConcurrency(t *testing.T) {

@@ -63,11 +63,24 @@ func TestLenses_LoopPrevention(t *testing.T) {
 	defer broker.Close()
 
 	var eventPublishCount int64
+	eventSeen := make(chan struct{}, 16)
+	sentinelSeen := make(chan struct{}, 1)
 
 	// Subscribe to all topics on the broker to record emitted tasks
 	err = broker.Subscribe(ctx, "#", func(taskCtx context.Context, task *queue.TaskEnvelope) error {
 		t.Logf(">>> Received broker task: Type=%s, SessionID=%s, Payload=%+v", task.Type, task.SessionID, task.Payload)
 		atomic.AddInt64(&eventPublishCount, 1)
+		if task.ID == "sentinel-flush" {
+			select {
+			case sentinelSeen <- struct{}{}:
+			default:
+			}
+			return nil
+		}
+		select {
+		case eventSeen <- struct{}{}:
+		default:
+		}
 		return nil
 	})
 	if err != nil {
@@ -97,8 +110,14 @@ func TestLenses_LoopPrevention(t *testing.T) {
 		t.Fatalf("canonical node must have Derived=false")
 	}
 
-	// 2. Allow event bus and subscriber to process
-	time.Sleep(200 * time.Millisecond)
+	// 2. Wait for event bus and subscriber to process both canonical events (ingest.code + episodic.commit).
+	for i := 0; i < 2; i++ {
+		select {
+		case <-eventSeen:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for published events for canonical node (got %d/2)", i)
+		}
+	}
 
 	// Verify events were emitted for the canonical node (e.g. ingest.code, episodic.commit)
 	countBefore := atomic.LoadInt64(&eventPublishCount)
@@ -125,12 +144,23 @@ func TestLenses_LoopPrevention(t *testing.T) {
 		t.Fatalf("derivedNode.Derived must be true")
 	}
 
-	// Wait again to ensure no background task was scheduled
-	time.Sleep(100 * time.Millisecond)
+	// Publish a sentinel task through the FIFO broker and wait for it to flush so any
+	// wrongly emitted derived event ahead of it would be observed on eventPublishCount.
+	if err := broker.Publish(ctx, "sentinel.flush", &queue.TaskEnvelope{
+		ID:        "sentinel-flush",
+		SessionID: "session-audit",
+	}); err != nil {
+		t.Fatalf("publish sentinel: %v", err)
+	}
+	select {
+	case <-sentinelSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for sentinel flush event")
+	}
 
-	// The count MUST remain exactly equal to countBefore because derived records never emit events
+	// The count MUST equal countBefore + 1 (only the sentinel), because derived records never emit events.
 	finalCount := atomic.LoadInt64(&eventPublishCount)
-	if finalCount != countBefore {
+	if finalCount != countBefore+1 {
 		t.Errorf("anti-recursion violated: derived record emitted event! countBefore=%d, finalCount=%d", countBefore, finalCount)
 	}
 }
@@ -800,9 +830,9 @@ func TestLens_SecurityArchitect_DifferentialAuth(t *testing.T) {
     item := s.db.FindOne(tenantID, id)
 }`
 	_, err = mgr.Remember(ctx, brain.RememberRequest{
-		SessionID: "sess-diff-auth",
-		Category:  "code",
-		Content:   siblingCode,
+		SessionID:  "sess-diff-auth",
+		Category:   "code",
+		Content:    siblingCode,
 		Provenance: brain.ProvenanceLocalWorkspace,
 		Metadata: map[string]string{
 			"file_path": "pkg/server/items.go",
@@ -820,9 +850,9 @@ func TestLens_SecurityArchitect_DifferentialAuth(t *testing.T) {
     s.db.Delete(id)
 }`
 	candidateNode, err := mgr.Remember(ctx, brain.RememberRequest{
-		SessionID: "sess-diff-auth",
-		Category:  "code",
-		Content:   candidateCode,
+		SessionID:  "sess-diff-auth",
+		Category:   "code",
+		Content:    candidateCode,
 		Provenance: brain.ProvenanceLocalWorkspace,
 		Metadata: map[string]string{
 			"file_path": "pkg/server/items.go",

@@ -257,8 +257,7 @@ func TestCalibration_CAL01_To_CAL08_EngineGuarantees(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("insert critical obs: %v", err)
 		}
-		time.Sleep(5 * time.Millisecond)
-		// Flood with 10 newer INFO observations
+		// Flood with 10 newer INFO observations (SQLiteStore enforces monotonic UnixNano ordering).
 		for i := 0; i < 10; i++ {
 			if _, err := mgr.Remember(ctx, brain.RememberRequest{
 				SessionID:     "cal07",

@@ -151,8 +151,10 @@ func (s *MemoryScratchpad) AcquireLock(ctx context.Context, lockName string, ttl
 	case ch <- struct{}{}:
 		// Lock acquired!
 		var once sync.Once
+		released := make(chan struct{})
 		unlock := func() {
 			once.Do(func() {
+				close(released)
 				select {
 				case <-ch:
 				default:
@@ -163,11 +165,14 @@ func (s *MemoryScratchpad) AcquireLock(ctx context.Context, lockName string, ttl
 		// If TTL is specified, auto-release on timeout
 		if ttl > 0 {
 			go func() {
+				timer := time.NewTimer(ttl)
+				defer timer.Stop()
 				select {
-				case <-time.After(ttl):
+				case <-timer.C:
 					unlock()
 				case <-ctx.Done():
 					unlock()
+				case <-released:
 				}
 			}()
 		}

@@ -90,6 +90,7 @@ func TestMCP_CoverageSummaryToolAndScopeIsolation(t *testing.T) {
 	}
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = mgr.Close() }()
 	mgr.SetPolicy(epvp.Policy{
 		RequireMemguardPrewrite: true,
 		BlockRawSecrets:         true,
@@ -167,6 +168,7 @@ func TestMCP_CoverageSummaryToolAndScopeIsolation(t *testing.T) {
 	// Narrow policy AllowedVaultScopes=["bonjoski/alpha"] must filter out "", "bonjoski", and "bonjoski/alpha/restricted"
 	// even under scope_mode=ancestors|lineage|subtree.
 	narrowMgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = narrowMgr.Close() }()
 	narrowMgr.SetPolicy(epvp.Policy{
 		RequireMemguardPrewrite: true,
 		BlockRawSecrets:         true,
@@ -206,6 +208,7 @@ func TestMCP_StatusTestHealthAndPolicy(t *testing.T) {
 
 	ctx := context.Background()
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = mgr.Close() }()
 	mgr.SetPolicy(epvp.Policy{
 		RequireMemguardPrewrite: true,
 		BlockRawSecrets:         true,

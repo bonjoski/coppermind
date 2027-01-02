@@ -27,6 +27,7 @@ func TestGetManagerForProjectReusesWarmDefaultProject(t *testing.T) {
 	defer func() { _ = store.Close() }()
 
 	warmMgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = warmMgr.Close() }()
 	srv := NewServer(warmMgr, &bytes.Buffer{})
 	srv.projectMgr = project.NewManager(filepath.Join(baseDir, "projects"))
 	srv.SetDefaultProject("github")
@@ -71,6 +72,7 @@ func TestCallLensSubmitRespectsExplicitDefaultProjectWhenServerDefaultsToGitHub(
 	defer ghStore.Close()
 
 	ghMgr := brain.NewManager(ghStore, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = ghMgr.Close() }()
 	srv := NewServer(ghMgr, &bytes.Buffer{})
 	srv.projectMgr = project.NewManager(filepath.Join(baseDir, "projects"))
 	srv.SetDefaultProject("github")
@@ -127,6 +129,7 @@ func TestPresetGate2AndDeltaRoundCircuitBreaker(t *testing.T) {
 	defer func() { _ = store.Close() }()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = mgr.Close() }()
 	srv := NewServer(mgr, &bytes.Buffer{})
 	srv.SetDefaultProject("github")
 
@@ -229,6 +232,7 @@ func TestGetManagerForProjectNilOpenerReturnsError(t *testing.T) {
 	defer func() { _ = store.Close() }()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = mgr.Close() }()
 	srv := NewServer(mgr, &bytes.Buffer{})
 	srv.projectMgr = project.NewManager(filepath.Join(baseDir, "projects"))
 	srv.SetDefaultProject("github")
@@ -269,6 +273,7 @@ func TestGetManagerForProjectNilStoreFromOpenerReturnsError(t *testing.T) {
 	defer func() { _ = store.Close() }()
 
 	mgr := brain.NewManager(store, embedding.NewLocalHashEmbedder(128), scratchpad.NewMemoryScratchpad())
+	defer func() { _ = mgr.Close() }()
 	srv := NewServer(mgr, &bytes.Buffer{})
 	srv.projectMgr = project.NewManager(filepath.Join(baseDir, "projects"))
 	srv.SetDefaultProject("github")
